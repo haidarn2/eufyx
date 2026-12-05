@@ -239,7 +239,8 @@ private fun Header(f: HbFacts, name: String, route: String?, stage: ConnectStage
         val chips = listOfNotNull(
             f.guard?.let { "Guard: $it" },
             if (cameras > 0) plural(cameras, "camera") else null,
-            storage?.disks?.firstOrNull()?.let { d -> d.freeMb?.let { "${size(it)} free" } },
+            // The drive recordings go to (the hard drive when there is one), not the small built-in storage.
+            (storage?.disks?.firstOrNull { it.kind == "hdd" } ?: storage?.disks?.firstOrNull())?.let { d -> d.freeMb?.let { "${size(it)} free" } },
             f.firmware?.let { "Firmware $it" },
         )
         if (chips.isNotEmpty()) {
@@ -394,9 +395,9 @@ private fun Disk(d: StorageDisk) {
             }
         }
         Spacer(Modifier.height(6.dp))
-        d.health?.let { h -> MiniRow("Health", if (h == 1 || h == 2) "Good" else "Needs attention ($h)", if (h == 1 || h == 2) C.ok else C.warn) }
+        d.health?.let { h -> MiniRow("Health", if (h in 0..2) "No problems reported" else "Needs attention ($h)", if (h in 0..2) C.ok else C.warn) }
         d.partedStatus?.let { MiniRow("Drive status", partedName(it)) }
-        d.workStatus?.let { MiniRow("Work status", it.toString()) }
+        d.workStatus?.takeIf { it != 0 }?.let { MiniRow("Work status", it.toString()) }
     }
 }
 
@@ -562,15 +563,11 @@ internal class HbFacts(
             status.add("Alarm tone", p(1281)?.let { "Tone $it" })
             status.add("Alarm volume", p(1508))
             status.add("Prompt volume", p(1292))
-            status.add("Alarm notifications", p(1282)?.let { yesNo(it) })
-            status.add("Notification mode", p(1283))
-            status.add("Recording off", p(1284)?.let { yesNo(it) })
-            status.add("Live view blocked", p(1285)?.let { yesNo(it) })
             status.add("Cloud connection", p(1182)?.let { yesNo(it, "Connected", "Not connected") })
             status.add("Firmware update", (r("needUpdate", "need_update") ?: p(1133))?.let { yesNo(it, "Available", "Up to date") })
-            status.add("Time zone", r("time_zone") ?: p(1215))
-            status.add("Added to the account", r("create_time")?.let { date(it) })
-            status.add("Cloud record updated", r("update_time")?.let { date(it) })
+            status.add("Time zone", (r("time_zone") ?: p(1215))?.substringBefore('|')?.substringBefore(','))
+            status.add("Added to the account", r("create_time")?.takeIf { (it.toLongOrNull() ?: 1) > 0 }?.let { date(it) })
+            status.add("Cloud record updated", r("update_time")?.takeIf { (it.toLongOrNull() ?: 1) > 0 }?.let { date(it) })
             status.add("Bound", r("bind_time")?.let { date(it) })
 
             val network = mutableListOf<Fact>()
