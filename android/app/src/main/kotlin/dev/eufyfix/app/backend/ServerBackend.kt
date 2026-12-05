@@ -56,11 +56,12 @@ class ServerBackend(baseUrl: String) : EufyBackend {
         .build()
     private val json = Json { ignoreUnknownKeys = true }
 
-    private suspend fun get(path: String): Response = withContext(Dispatchers.IO) {
-        http.newCall(Request.Builder().url(base + path).build()).execute()
+    /** A GET, run and read entirely on the IO dispatcher. */
+    private suspend fun <T> get(path: String, read: (Response) -> T): T = withContext(Dispatchers.IO) {
+        http.newCall(Request.Builder().url(base + path).build()).execute().use(read)
     }
 
-    private suspend fun getJson(path: String): JsonElement = get(path).use { r ->
+    private suspend fun getJson(path: String): JsonElement = get(path) { r ->
         val body = r.body.string()
         if (!r.isSuccessful) throw IOException(errorOf(body) ?: "HTTP ${r.code}")
         json.parseToJsonElement(body)
@@ -130,9 +131,8 @@ class ServerBackend(baseUrl: String) : EufyBackend {
 
     override suspend fun snapshot(sn: String): Picture? = picture("/api/devices/$sn/snapshot?live=1")
 
-    private suspend fun picture(path: String): Picture? = get(path).use { r ->
-        if (!r.isSuccessful) return null
-        Picture(r.body.bytes(), r.header("x-event-time"))
+    private suspend fun picture(path: String): Picture? = get(path) { r ->
+        if (r.isSuccessful) Picture(r.body.bytes(), r.header("x-event-time")) else null
     }
 
     override suspend fun ptz(sn: String, op: PtzOp) {

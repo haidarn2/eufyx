@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Plain HTTP is allowed because the optional eufy-fix server mode talks to a PC on the LAN (any address the
+  user types). eufy's own cloud is always HTTPS; the HomeBase link is P2P UDP with its own encryption.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

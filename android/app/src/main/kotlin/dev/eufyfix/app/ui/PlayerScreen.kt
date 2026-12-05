@@ -230,12 +230,11 @@ private fun PlaybackPanel(ctl: PlayerController, st: StreamPlayer.State) {
             RoundIcon(Ic.left, "Back 10 s", plain = true) { ctl.skip(-10) }
             RoundIcon(Ic.right, "Forward 10 s", plain = true) { ctl.skip(10) }
             Column(Modifier.padding(start = 6.dp).weight(1f)) {
-                Text(playClock(ctl, st), color = C.text, fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
-                Text("${dayLabel(ctl.day)} · ${if (ctl.mode == "clip") "event" else if (ctl.mode == "cont") "24/7" else ""}", color = C.muted, fontSize = 11.5.sp)
+                Text(playClock(ctl, st), color = C.text, fontWeight = FontWeight.SemiBold, fontSize = 17.sp, maxLines = 1, softWrap = false)
+                Text("${dayLabel(ctl.day)} · ${if (ctl.mode == "clip") "event" else if (ctl.mode == "cont") "24/7" else ""}", color = C.muted, fontSize = 11.5.sp, maxLines = 1)
             }
-            if (ctl.mode != "clip") Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                for (s in listOf(1, 2, 4, 8, 16)) Chip("$s×", ctl.speed == s, small = true) { ctl.changeSpeed(s) }
-            }
+            RoundIcon(Ic.left, "Previous event", plain = true) { ctl.nextEvent(false) }
+            RoundIcon(Ic.right, "Next event", plain = true) { ctl.nextEvent(true) }
         }
         Timeline(
             ranges = ctl.ranges,
@@ -248,16 +247,11 @@ private fun PlaybackPanel(ctl: PlayerController, st: StreamPlayer.State) {
             onScrub = { ctl.scrub(it) },
             onScrubEnd = { ctl.scrubEnd(it) },
         )
-        // day nav + zoom presets
-        Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            RoundIcon(Ic.left, "Previous day", plain = true) { ctl.setDay(ctl.day.minusDays(1), auto = "latest") }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Ic.calendar, null, tint = C.muted, modifier = Modifier.size(15.dp))
-                Spacer(Modifier.width(6.dp))
-                Text(dayLabel(ctl.day), color = C.text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        // speed + zoom presets
+        Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (ctl.mode != "clip") Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                for (s in listOf(1, 2, 4, 8, 16)) Chip("$s×", ctl.speed == s, small = true) { ctl.changeSpeed(s) }
             }
-            if (!ctl.isToday()) RoundIcon(Ic.right, "Next day", plain = true) { ctl.setDay(ctl.day.plusDays(1), auto = "latest") }
-            if (ctl.loading) CircularProgressIndicator(Modifier.padding(start = 8.dp).size(14.dp), strokeWidth = 2.dp, color = C.muted)
             Spacer(Modifier.weight(1f))
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 for ((span, label) in listOf(86400f to "24h", 21600f to "6h", 3600f to "1h", 600f to "10m")) {
@@ -267,6 +261,19 @@ private fun PlaybackPanel(ctl: PlayerController, st: StreamPlayer.State) {
                     }
                 }
             }
+        }
+        // day nav
+        Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            RoundIcon(Ic.left, "Previous day", plain = true) { ctl.setDay(ctl.day.minusDays(1), auto = "latest") }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Ic.calendar, null, tint = C.muted, modifier = Modifier.size(15.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(dayLabel(ctl.day), color = C.text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            }
+            if (!ctl.isToday()) RoundIcon(Ic.right, "Next day", plain = true) { ctl.setDay(ctl.day.plusDays(1), auto = "latest") }
+            if (ctl.loading) CircularProgressIndicator(Modifier.padding(start = 8.dp).size(14.dp), strokeWidth = 2.dp, color = C.muted)
+            Spacer(Modifier.weight(1f))
+            Text("${ctl.events.size} events" + if (ctl.ranges.isNotEmpty()) " · 24/7 ${"%.1f".format(ctl.ranges.sumOf { it.second - it.first } / 3600.0)} h" else "", color = C.muted, fontSize = 12.sp)
         }
         // the day's events
         if (ctl.events.isNotEmpty()) {

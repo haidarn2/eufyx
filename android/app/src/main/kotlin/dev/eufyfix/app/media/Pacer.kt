@@ -12,12 +12,19 @@ package dev.eufyfix.app.media
  * Not thread safe: call from one thread.
  */
 class Pacer {
+    private companion object {
+        const val WARMUP = 20
+    }
+
     private var baseNs = Long.MIN_VALUE // presentation(ts) = baseNs + ts / speed + jitter
     private var anchorTs = 0L
     private var speed = 1.0
     private val lateness = LongArray(120)
     private var lateCount = 0
     private var lateIdx = 0
+    private var warmMin = 0L
+    private var sinceShift = 0
+    private var seen = 0 // frames since reset: startup bursts (stream catching up, decoder warm-up) aren't jitter
     private val scratch = LongArray(120)
     var jitterMs = 120.0
         private set
@@ -27,6 +34,7 @@ class Pacer {
         speed = newSpeed
         lateCount = 0
         lateIdx = 0
+        seen = 0
     }
 
     /** Record a frame's arrival. Returns its presentation time (System.nanoTime() scale). */
@@ -42,6 +50,11 @@ class Pacer {
             baseNs += late
             late = 0
         }
+        if (++seen <= WARMUP) {
+            warmMin = if (seen == 1) late else minOf(warmMin, late)
+            if (seen == WARMUP && warmMin > 0) baseNs += warmMin // anchor to the best-case path, not the first frame
+            return baseNs + mediaNs + (jitterMs * 1_000_000).toLong()
+        }
         lateness[lateIdx] = late
         lateIdx = (lateIdx + 1) % lateness.size
         if (lateCount < lateness.size) lateCount++
@@ -51,6 +64,16 @@ class Pacer {
             val p95 = scratch[(lateCount * 0.95).toInt().coerceAtMost(lateCount - 1)] / 1_000_000.0
             val target = (p95 + 30).coerceIn(60.0, 1500.0)
             jitterMs += (target - jitterMs) * (if (target > jitterMs) 0.2 else 0.01)
+            // Every full window: if even the best frame arrived late, the mapping is stale (a stall or clock
+            // drift); move it later so lateness measures jitter again, not a permanent offset.
+            if (++sinceShift >= lateness.size && lateCount == lateness.size) {
+                sinceShift = 0
+                val min = scratch[0]
+                if (min > 0) {
+                    baseNs += min
+                    for (i in 0 until lateCount) lateness[i] -= min
+                }
+            }
         }
         return baseNs + mediaNs + (jitterMs * 1_000_000).toLong()
     }

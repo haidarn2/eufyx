@@ -14,4 +14,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "eufy-fix-android"
-include(":core", ":app")
+include(":api", ":core", ":app")

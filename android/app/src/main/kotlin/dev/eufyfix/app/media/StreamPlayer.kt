@@ -127,7 +127,8 @@ class StreamPlayer : MediaSink {
     // ---- MediaSink (network thread) ------------------------------------------------------------
 
     override fun onVideo(codec: VideoCodec, keyframe: Boolean, timestampMs: Long, width: Int, height: Int, data: ByteArray) {
-        val presentNs = synchronized(pacer) { pacer.onArrival(timestampMs, System.nanoTime()) }
+        val nowNs = System.nanoTime()
+        val presentNs = synchronized(pacer) { pacer.onArrival(timestampMs, nowNs) }
         audio.targetDelayMs = pacer.jitterMs
         video.submit(codec, keyframe, timestampMs, width, height, data, presentNs)
     }

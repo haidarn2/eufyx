@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -116,7 +117,8 @@ fun VideoSurface(player: StreamPlayer, videoW: Int, videoH: Int, lens: String, m
                     v.translationX = tx
                     v.translationY = baseY * zoom + ty
                 },
-                modifier = Modifier.requiredSize(with(density) { boxW.toDp() }, with(density) { surfH.toDp() }).align(Alignment.TopStart),
+                // Taller than the box for a lens crop: pin it to the top-left (a plain oversize would be centred).
+                modifier = Modifier.wrapContentSize(Alignment.TopStart, unbounded = true).requiredSize(with(density) { boxW.toDp() }, with(density) { surfH.toDp() }),
             )
         }
         if (zoom > 1.01f) {

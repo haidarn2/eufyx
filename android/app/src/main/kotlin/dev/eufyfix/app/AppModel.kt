@@ -77,7 +77,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
             val devices = try {
                 backend.devices(refresh = true)
             } catch (e: Exception) {
-                _home.update { it.copy(loading = false, error = e.message ?: e.toString()) }
+                _home.update { it.copy(loading = false, error = e.message ?: e.toString(), activity = it.activity ?: emptyList()) }
                 return@launch
             }
             val sorted = devices.sortedBy { it.name.lowercase() }

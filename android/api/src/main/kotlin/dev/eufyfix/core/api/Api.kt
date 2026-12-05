@@ -117,3 +117,32 @@ interface EufyBackend : AutoCloseable {
 
     suspend fun setProperty(sn: String, name: String, value: Any)
 }
+
+// ---- Sign-in (the native backend; the server backend signs in on the PC) ----------------------------
+
+sealed interface AuthState {
+    data object SignedOut : AuthState
+    data object Working : AuthState
+    /** eufy wants a captcha: show `image` (PNG/JPEG bytes) and send the characters to [EufyAuth.captcha]. */
+    data class NeedCaptcha(val image: ByteArray, val retry: Boolean) : AuthState
+    /** A one-time code was sent (`method`: "email" | "sms" | …): send it to [EufyAuth.verify]. */
+    data class NeedCode(val method: String?) : AuthState
+    data class SignedIn(val email: String?) : AuthState
+    data class Failed(val message: String) : AuthState
+}
+
+/** Where a signed-in session (tokens, keys) is kept between launches. */
+interface SessionStore {
+    fun load(): String?
+    fun save(json: String)
+    fun clear()
+}
+
+interface EufyAuth {
+    /** From a saved session if there is one (no network sign-in). */
+    suspend fun resume(): AuthState
+    suspend fun signIn(email: String, password: String, country: String): AuthState
+    suspend fun captcha(answer: String): AuthState
+    suspend fun verify(code: String): AuthState
+    suspend fun signOut()
+}

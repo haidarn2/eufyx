@@ -102,7 +102,7 @@ fun HomeScreen(model: AppModel, onOpen: (sn: String, tab: String, event: Recorde
                     onSnapshot = { model.snapshot(d.sn) },
                 )
             }
-            item(span = { GridItemSpan(maxLineSpan) }, key = "today") {
+            if (state.cameras.isNotEmpty()) item(span = { GridItemSpan(maxLineSpan) }, key = "today") {
                 TodayFeed(state.activity, state.activityError, model) { e -> onOpen(e.sn, "playback", e) }
             }
             if (state.others.isNotEmpty()) {
