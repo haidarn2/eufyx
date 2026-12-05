@@ -150,11 +150,21 @@ label { display: block; margin-bottom: 12px; color: var(--muted); }
   place-items: center;
   padding: 16px;
   z-index: 10;
+  overflow: auto;
 }
-.player-box { width: min(1200px, 100%); background: var(--panel); border-radius: var(--radius); overflow: hidden; }
+/* The player always fits the window: header and controls keep their height, the picture shrinks. */
+.player-box {
+  width: min(1200px, 100%);
+  max-height: calc(100dvh - 32px);
+  background: var(--panel);
+  border-radius: var(--radius);
+  overflow: hidden auto;
+}
+/* --stage-max (set by app.js) is the height left for the picture once the header and controls fit. */
+.player-box > .stage { display: flex; justify-content: center; }
 .player-head { display: flex; align-items: center; gap: 10px; padding: 10px 12px; }
 .player-head .spacer { flex: 1; }
-#player-video, #player-canvas { width: 100%; display: block; background: black; max-height: 80vh; object-fit: contain; }
+#player-video, #player-canvas, #pb-video { width: 100%; display: block; background: black; max-height: min(80vh, var(--stage-max, 80vh)); object-fit: contain; }
 
 .ptz {
   display: grid;
@@ -225,8 +235,6 @@ select {
   to { outline: 1.5px solid rgb(255 255 255 / 0); outline-offset: 10px; }
 }
 .stage.aiming #player-canvas, .stage.aiming #player-video { cursor: crosshair; }
-.stage:fullscreen { display: grid; place-items: center; }
-.stage:fullscreen #player-canvas, .stage:fullscreen #player-video { max-height: 100vh; height: 100vh; }
 .ptz-dual { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
 .switch { display: flex; align-items: center; gap: 8px; margin: 0; color: var(--text); cursor: pointer; font-size: 13px; }
 .switch input { width: auto; margin: 0; accent-color: var(--accent); cursor: pointer; }
@@ -235,16 +243,10 @@ select {
 
 /* Playback: transport, timeline, day navigation, event list */
 #player-tabs button { padding: 5px 12px; }
-#pb-video { width: 100%; display: block; background: black; max-height: 80vh; }
-.stage:fullscreen #pb-video { max-height: 100vh; height: 100vh; }
 .stage-busy { position: absolute; inset: 0; display: grid; place-items: center; pointer-events: none; background: rgb(0 0 0 / 0.18); }
 .stage-busy span { width: 34px; height: 34px; border-radius: 50%; border: 3px solid rgb(255 255 255 / 0.25); border-top-color: #fff; animation: spin 0.8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
-/* In playback, leave room under the picture for the controls on short windows. */
-.player-box:has(#pb:not([hidden])) #player-canvas,
-.player-box:has(#pb:not([hidden])) #pb-video { max-height: max(200px, calc(100vh - 330px)); }
-.stage:fullscreen #player-canvas, .stage:fullscreen #pb-video { max-height: 100vh !important; }
 .pb { padding: 10px 14px 12px; border-top: 1px solid #22262f; display: flex; flex-direction: column; gap: 8px; user-select: none; }
 .pb .spacer { flex: 1; }
 
@@ -311,3 +313,25 @@ select {
 .pb-msg { font-size: 12px; color: var(--muted); min-height: 1em; }
 .pb-msg:empty { display: none; }
 #pb-video:not([src]) { aspect-ratio: 16 / 9; }
+
+/* Fullscreen: the whole player goes fullscreen; the picture fills the screen and the header and controls
+   float over it, shown while the pointer is near them (.ui-top / .ui-bottom) and faded out otherwise. */
+.player-box:fullscreen { width: 100vw; max-height: none; height: 100vh; border-radius: 0; background: #000; display: block; position: relative; }
+.player-box:fullscreen > .stage { position: absolute; inset: 0; min-height: 0; align-items: center; }
+.player-box:fullscreen #player-video,
+.player-box:fullscreen #player-canvas,
+.player-box:fullscreen #pb-video { max-height: none; height: 100%; }
+.player-box:fullscreen > .player-head,
+.player-box:fullscreen > .pb,
+.player-box:fullscreen > .ptz {
+  position: absolute; left: 0; right: 0; z-index: 3;
+  background: rgb(15 17 21 / 0.82); backdrop-filter: blur(10px);
+  opacity: 0; pointer-events: none; transition: opacity 0.2s ease;
+}
+.player-box:fullscreen > .player-head { top: 0; border-bottom: 1px solid rgb(255 255 255 / 0.06); }
+.player-box:fullscreen > .pb,
+.player-box:fullscreen > .ptz { bottom: 0; border-top: 1px solid rgb(255 255 255 / 0.06); }
+.player-box:fullscreen.ui-top > .player-head,
+.player-box:fullscreen.ui-bottom > .pb,
+.player-box:fullscreen.ui-bottom > .ptz { opacity: 1; pointer-events: auto; }
+.player-box:fullscreen.idle { cursor: none; }

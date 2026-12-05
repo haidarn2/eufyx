@@ -1202,8 +1202,51 @@ new ResizeObserver(() => aim.update()).observe($("#stage"));
 setInterval(() => !$("#player").hidden && !aim.dragging && aim.update(), 1000); // frame size changes
 
 // Fullscreen the stage (not just the video) so the bullseye comes along.
-$("#player-full").addEventListener("click", () => $("#stage").requestFullscreen?.());
-document.addEventListener("fullscreenchange", () => setTimeout(() => aim.update(), 50));
+// Fullscreen takes the whole player; header and controls float over the picture and show while the
+// pointer is near them (or using them), fading out when it moves away.
+const playerBox = $(".player-box");
+const fsUi = { idleTimer: 0 };
+
+// Keep the whole player inside the window: the picture gets whatever height the header and the visible
+// controls leave (the controls change height with the tab, wrapping, presets…).
+function fitStage() {
+  let used = 32; // overlay padding
+  for (const el of playerBox.children) if (el.id !== "stage" && !el.hidden) used += el.offsetHeight;
+  playerBox.style.setProperty("--stage-max", `${Math.max(140, window.innerHeight - used)}px`);
+}
+const fitObserver = new ResizeObserver(() => fitStage());
+for (const el of playerBox.children) if (el.id !== "stage") fitObserver.observe(el);
+window.addEventListener("resize", fitStage);
+function fsReveal(e) {
+  fsUi.last = { clientY: e.clientY, target: e.target };
+  if (document.fullscreenElement !== playerBox) return;
+  const h = window.innerHeight;
+  const bottom = [$("#pb"), $("#ptz")].find((el) => !el.hidden);
+  const over = (el) => el && !el.hidden && el.contains(e.target);
+  const nearBottom = e.clientY > h - Math.max(140, (bottom?.offsetHeight ?? 0) + 40) || over(bottom) || pb.tl?.drag;
+  const nearTop = e.clientY < 90 || over($(".player-head"));
+  playerBox.classList.toggle("ui-bottom", !!nearBottom);
+  playerBox.classList.toggle("ui-top", !!nearTop);
+  // Hide the pointer after a moment of stillness over the picture.
+  playerBox.classList.remove("idle");
+  clearTimeout(fsUi.idleTimer);
+  if (!nearBottom && !nearTop) fsUi.idleTimer = setTimeout(() => playerBox.classList.add("idle"), 2000);
+}
+playerBox.addEventListener("pointermove", fsReveal);
+playerBox.addEventListener("pointerdown", fsReveal);
+playerBox.addEventListener("pointerleave", () => playerBox.classList.remove("ui-top", "ui-bottom"));
+$("#player-full").addEventListener("click", () => {
+  if (document.fullscreenElement) document.exitFullscreen();
+  else playerBox.requestFullscreen?.();
+});
+document.addEventListener("fullscreenchange", () => {
+  const fs = document.fullscreenElement === playerBox;
+  $("#player-full").textContent = fs ? "Exit fullscreen" : "Fullscreen";
+  playerBox.classList.remove("idle");
+  playerBox.classList.toggle("ui-bottom", fs); // show the controls briefly on entry
+  if (fs) setTimeout(() => (fsUi.last ? fsReveal(fsUi.last) : playerBox.classList.remove("ui-bottom")), 2500);
+  setTimeout(() => aim.update(), 50);
+});
 
 for (const btn of document.querySelectorAll("#ptz [data-dir]")) {
   btn.addEventListener("pointerdown", (e) => {
