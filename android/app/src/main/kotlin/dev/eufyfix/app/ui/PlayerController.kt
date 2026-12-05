@@ -12,6 +12,7 @@ import dev.eufyfix.core.api.RecordedEvent
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import java.time.LocalDate
 import java.time.ZoneId
@@ -79,7 +80,6 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
 
     private var autoplay: Any? = null // true | "latest" | event id
     private var loadJob: Job? = null
-    private var realtime: RealtimeSink? = null
 
     private val zone = ZoneId.systemDefault()
     fun dayStartSec(d: LocalDate = day) = d.atStartOfDay(zone).toEpochSecond()
@@ -136,6 +136,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     }
 
     private var resumeAt: Int? = null
+    private var resumePaused = false
     private var backgrounded = false
 
     /** The app went to the background: stop streaming (battery, camera wake-ups, Wi-Fi). */
@@ -149,6 +150,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
             val st = player.state.value
             playheadSec(st.positionMs) ?: st.seekingTo?.let { ((it / 1000) - dayStartSec()).toInt() } ?: resumeAt
         } else null
+        resumePaused = tab == "playback" && paused
         stopPlayback()
     }
 
@@ -157,7 +159,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         if (!backgrounded) return
         backgrounded = false
         if (tab == "live") showLive()
-        else resumeAt?.let { sec -> if (covered(sec)) seekTo(sec) else events.firstOrNull { sec in it.startSec..it.endSec }?.let { playClip(it) } }
+        else resumeAt?.let { sec -> if (covered(sec)) seekTo(sec, hold = resumePaused) else events.firstOrNull { sec in it.startSec..it.endSec }?.let { playClip(it) } }
     }
 
     // ---- live -----------------------------------------------------------------------------
@@ -180,9 +182,11 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     private fun watchLive() {
         watchJob?.cancel()
         watchJob = scope.launch {
-            player.state.collect { st ->
+            // Once per change of phase (not on every size/handover update while in ERROR, which would burn retries).
+            player.state.distinctUntilChanged { a, b -> a.phase == b.phase }.collect { st ->
                 if (tab != "live" || backgrounded) return@collect
                 if (st.phase != StreamPlayer.Phase.ERROR && st.phase != StreamPlayer.Phase.ENDED) return@collect
+                if (st.handingOver) return@collect // its replacement is on the way
                 val now = System.currentTimeMillis()
                 while (retries.isNotEmpty() && now - retries.first() > 60_000) retries.removeFirst()
                 if (retries.size >= 5) {
@@ -331,7 +335,8 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     /** Seconds since midnight of the picture on screen, for the playhead and clock. */
     fun playheadSec(positionMs: Long): Int? = when (mode) {
         "cont" -> if (positionMs > 0) ((positionMs / 1000) - dayStartSec()).toInt() else null
-        "clip" -> clip?.let { it.startSec + (positionMs / 1000).toInt() }
+        // Clip frames carry the recording's own clock: epoch ms from the HomeBase, else ms from the clip's start.
+        "clip" -> clip?.let { if (positionMs > 1_000_000_000_000L) ((positionMs / 1000) - dayStartSec()).toInt() else it.startSec + (positionMs / 1000).toInt() }
         else -> null
     }
 
@@ -357,22 +362,25 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
             player.seek(ms, hold)
             return
         }
-        stopRealtime()
         mode = "cont"
         clip = null
         player.play(speed, seekingTo = ms) { sink -> model.backend.playback(sn, ms / 1000, sink, speed = speed, audio = !muted).also { if (hold) it.seek(ms, true) } }
     }
 
     fun playClip(e: RecordedEvent) {
-        stopRealtime()
         mode = "clip"
         clip = e
         paused = false
         message = null
         player.play(1) { sink ->
+            // One handle for both, so whoever closes the stream closes the pacing thread too.
             val rt = RealtimeSink(sink)
-            realtime = rt
-            model.backend.eventPlayback(sn, e.id, rt)
+            val inner = model.backend.eventPlayback(sn, e.id, rt)
+            object : dev.eufyfix.core.api.StreamHandle by inner {
+                override fun close() { rt.close(); inner.close() }
+                override fun pause() { rt.paused = true; inner.pause() }
+                override fun resume() { rt.paused = false; inner.resume() }
+            }
         }
     }
 
@@ -399,7 +407,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     fun togglePlay() {
         if (mode == null) return maybeAutoplayFromStart()
         paused = !paused
-        if (paused) { player.pause(); realtime?.paused = true } else { player.resume(); realtime?.paused = false }
+        if (paused) player.pause() else player.resume()
     }
 
     private fun maybeAutoplayFromStart() {
@@ -427,13 +435,8 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         e?.let { playEvent(it) }
     }
 
-    private fun stopRealtime() {
-        realtime?.close()
-        realtime = null
-    }
 
     private fun stopPlayback() {
-        stopRealtime()
         player.stopStream()
         mode = null
         clip = null

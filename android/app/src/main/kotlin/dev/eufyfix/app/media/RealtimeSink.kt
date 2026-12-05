@@ -18,6 +18,8 @@ class RealtimeSink(private val out: MediaSink) : MediaSink, AutoCloseable {
     private val queue = LinkedBlockingQueue<Item>()
     @Volatile private var closed = false
     @Volatile var paused = false
+    /** Set by a flush: the next item starts a new timeline. */
+    @Volatile private var rebase = false
 
     private val thread = Thread({
         var t0 = 0L
@@ -27,6 +29,7 @@ class RealtimeSink(private val out: MediaSink) : MediaSink, AutoCloseable {
             while (!closed) {
                 val item = queue.take()
                 if (item is End) { out.onEnd(item.error); break }
+                if (rebase) { rebase = false; first = Long.MIN_VALUE }
                 if (first == Long.MIN_VALUE) { first = item.ts; t0 = System.nanoTime() }
                 while (!closed) {
                     if (paused) {
@@ -59,6 +62,7 @@ class RealtimeSink(private val out: MediaSink) : MediaSink, AutoCloseable {
 
     override fun onFlush() {
         queue.clear()
+        rebase = true
         out.onFlush()
     }
 

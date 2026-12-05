@@ -178,11 +178,14 @@ fun EventsScreen(model: AppModel, onPlay: (RecordedEvent) -> Unit) {
                 ) {
                     // Grouped by hour: "5 PM".
                     var lastHour = -1
+                    var headers = 0
                     for (e in shown) {
                         val h = e.startSec / 3600
                         if (h != lastHour) {
                             lastHour = h
-                            item(key = "h$h", span = { GridItemSpan(maxLineSpan) }) {
+                            headers++
+                            // Unique even if an hour comes round again (keys must never repeat in a lazy list).
+                            item(key = "h$h#$headers", span = { GridItemSpan(maxLineSpan) }) {
                                 Text(hourLabel(h), color = C.muted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(start = 8.dp, top = 12.dp, bottom = 4.dp))
                             }
                         }

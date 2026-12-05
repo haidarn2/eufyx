@@ -85,6 +85,9 @@ class SplitRenderer(output: Surface) {
     lateinit var input: Surface
         private set
 
+    /** False when GL setup failed (then there's no [input]; show the video on the view's own surface). */
+    val ok: Boolean get() = ::input.isInitialized
+
     init {
         val ready = java.util.concurrent.CountDownLatch(1)
         handler.post {

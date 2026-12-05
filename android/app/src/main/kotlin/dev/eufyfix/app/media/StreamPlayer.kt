@@ -62,8 +62,7 @@ class StreamPlayer {
     private val control = Executors.newSingleThreadExecutor { r -> Thread(r, "stream-control").apply { isDaemon = true } }
     private val generation = AtomicInteger()
     private val pendingSeek = AtomicReference<Pair<Long, Boolean>?>(null)
-    private var startedNs = 0L
-    private var gotFirst = false
+    @Volatile private var startedNs = 0L
     @Volatile private var speed = 1.0
     private var lastUi = 0L
     private var lastOut = 0L
@@ -73,9 +72,9 @@ class StreamPlayer {
         override fun onVideoSize(width: Int, height: Int) = _state.update { it.copy(width = width, height = height) }
         override fun onRendered(timestampMs: Long) {
             val now = System.nanoTime()
-            if (!gotFirst) {
-                gotFirst = true
-                _state.update { it.copy(phase = Phase.PLAYING, firstFrameMs = (now - startedNs) / 1_000_000, decoder = decoderName) }
+            // From the state, not a flag: a late frame of the previous stream can't leave the spinner up.
+            if (_state.value.phase == Phase.CONNECTING) _state.update {
+                if (it.phase == Phase.CONNECTING) it.copy(phase = Phase.PLAYING, error = null, firstFrameMs = (now - startedNs) / 1_000_000, decoder = decoderName) else it
             }
             // The seek has landed once a picture near its target is on screen (not one from before it).
             val target = _state.value.seekingTo
@@ -116,7 +115,6 @@ class StreamPlayer {
         val gen = generation.get()
         this.speed = speed.toDouble()
         synchronized(pacer) { pacer.reset(this.speed) }
-        gotFirst = false
         startedNs = System.nanoTime()
         // The last frame stays on screen until the new stream's first: keep its size, or it's redrawn in a
         // default 16:9 shape (stretched) meanwhile.
@@ -173,7 +171,12 @@ class StreamPlayer {
             pendingFeed = null
             activeFeed = feed
         }
-        _state.update { it.copy(handingOver = false) }
+        // The replacement plays even if the old stream had already failed: clear that error.
+        _state.update {
+            val failed = it.phase == Phase.ERROR || it.phase == Phase.ENDED
+            it.copy(handingOver = false, phase = if (failed) Phase.CONNECTING else it.phase, error = if (failed) null else it.error)
+        }
+        startedNs = System.nanoTime()
         synchronized(pacer) { pacer.reset(speed) } // new timeline: the first frame shows at once
         audio.flush()
         runCatching {
@@ -295,8 +298,6 @@ class StreamPlayer {
         synchronized(pacer) { pacer.reset(speed) }
         video.flush()
         audio.flush()
-        gotFirst = false
-        startedNs = System.nanoTime()
     }
 
     private fun ended(error: Throwable?) {

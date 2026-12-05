@@ -193,7 +193,8 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         authApi = a
         _auth.value = AuthState.Working
         viewModelScope.launch {
-            val st = runCatching { a.resume() }.getOrElse { AuthState.Failed(it.message ?: it.toString()) }
+            // Off the main thread: resuming decrypts the saved session (Keystore) and may touch the network.
+            val st = runCatching { withContext(Dispatchers.IO) { a.resume() } }.getOrElse { AuthState.Failed(it.message ?: it.toString()) }
             onAuth(st)
         }
     }
@@ -315,7 +316,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
                 return@launch
             }
             eventsAt = System.currentTimeMillis()
-            val list = ok.flatten().sortedByDescending { it.start }
+            val list = ok.flatten().distinctBy { it.sn + it.id }.sortedByDescending { it.start }
             _events.update { if (it.day == d) it.copy(events = list, loading = false, error = null) else it }
         }
     }

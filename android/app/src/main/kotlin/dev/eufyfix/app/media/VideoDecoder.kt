@@ -90,7 +90,8 @@ class VideoDecoder(
      * already have taken over), then runs `then` on the decoder thread, once nothing renders into `s`.
      */
     fun releaseSurface(s: Surface, then: () -> Unit = {}) {
-        handler.post {
+        // After release() the thread is gone and nothing posted runs: still run `then` (it frees the renderer).
+        val posted = handler.post {
             if (surface === s) {
                 surface = null
                 // Park the codec on a throwaway surface instead of tearing it down: a view swap (layout change,
@@ -103,10 +104,13 @@ class VideoDecoder(
             }
             then()
         }
+        if (!posted) runCatching(then)
     }
 
     /** Where a parked codec renders (frames are dropped, never shown). */
-    private val parking: Surface by lazy { Surface(android.graphics.SurfaceTexture(false)) }
+    private val parkingTexture = lazy { android.graphics.SurfaceTexture(false) }
+    private val parkingSurface = lazy { Surface(parkingTexture.value) }
+    private val parking: Surface get() = parkingSurface.value
 
     /** Queue one access unit. `presentNs` is when it should be shown (System.nanoTime()). Any thread. */
     fun submit(codecType: VideoCodec, keyframe: Boolean, timestampMs: Long, w: Int, h: Int, data: ByteArray, presentNs: Long) {
@@ -147,6 +151,8 @@ class VideoDecoder(
     fun release() {
         handler.post {
             releaseCodec()
+            if (parkingSurface.isInitialized()) parkingSurface.value.release()
+            if (parkingTexture.isInitialized()) parkingTexture.value.release()
             thread.quitSafely()
         }
     }

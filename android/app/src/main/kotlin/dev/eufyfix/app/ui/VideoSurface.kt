@@ -151,7 +151,9 @@ fun VideoSurface(
                         var dragging = false
                         var multiSeen = false
                         scope.launch { bandX.stop(); bandY.stop(); bandZ.stop() }
-                        do {
+                        // finally: a gesture cut short (the picture's size changed, a fold) must still give the
+                        // controls back, or they'd stay hidden as if a pinch were still going.
+                        try { do {
                             val ev = awaitPointerEvent()
                             val pressed = ev.changes.count { it.pressed }
                             val multi = pressed > 1
@@ -178,8 +180,7 @@ fun VideoSurface(
                                 scope.launch { bandX.snapTo(bx); bandY.snapTo(by); bandZ.snapTo(bzv) }
                                 ev.changes.forEach { if (it.positionChange() != androidx.compose.ui.geometry.Offset.Zero || multi) it.consume() }
                             }
-                        } while (ev.changes.any { it.pressed })
-                        if (multiSeen) twoFinger(false)
+                        } while (ev.changes.any { it.pressed }) } finally { if (multiSeen) twoFinger(false) }
                         // Let go: spring back to the edge (and to 1x).
                         val sp = spring<Float>(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow)
                         scope.launch { bandX.animateTo(0f, sp) }
@@ -196,6 +197,12 @@ fun VideoSurface(
                                 var renderer: SplitRenderer? = null
                                 override fun surfaceCreated(h: SurfaceHolder) {
                                     val r = SplitRenderer(h.surface)
+                                    if (!r.ok) {
+                                        // No GL: the picture straight on the view (no lens crop/zoom) beats a crash.
+                                        r.release()
+                                        player.setSurface(h.surface)
+                                        return
+                                    }
                                     renderer = r
                                     rendererRef[0] = r
                                     if (!split) r.setCrop(crop[0], crop[1], crop[2], crop[3])
@@ -204,7 +211,7 @@ fun VideoSurface(
                                 }
                                 override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, hh: Int) { renderer?.setSize(w, hh) }
                                 override fun surfaceDestroyed(h: SurfaceHolder) {
-                                    val r = renderer ?: return
+                                    val r = renderer ?: run { player.releaseSurface(h.surface); return }
                                     renderer = null
                                     if (rendererRef[0] === r) rendererRef[0] = null
                                     player.releaseSurface(r.input) { r.release() }

@@ -42,7 +42,7 @@ class AudioPlayer {
                 when (codecType) {
                     AudioCodec.AAC_LC -> decodeAdts(data)
                     AudioCodec.G711A -> writePcm(alaw(data), 8000, 1)
-                    AudioCodec.AAC_ELD -> Unit // needs an AudioSpecificConfig the stream doesn't carry yet
+                    AudioCodec.AAC_ELD -> decodeEld(data)
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "audio frame failed", e)
@@ -95,25 +95,58 @@ class AudioPlayer {
             }
             codecKey = key
         }
+        decode(adts, rate, maxOf(1, channels))
+    }
+
+    /** AAC-ELD (raw access units, no ADTS): eufy's fixed AudioSpecificConfig, 16 kHz mono. */
+    private fun decodeEld(au: ByteArray) {
+        if (au.isEmpty()) return
+        if (codec == null || codecKey != "eld") {
+            releaseCodec()
+            val fmt = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, 16_000, 1).apply {
+                setInteger(MediaFormat.KEY_AAC_PROFILE, android.media.MediaCodecInfo.CodecProfileLevel.AACObjectELD)
+                setByteBuffer("csd-0", ByteBuffer.wrap(byteArrayOf(0xF8.toByte(), 0xF0.toByte(), 0x30, 0x00)))
+            }
+            codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_AUDIO_AAC).also {
+                it.configure(fmt, null, null, 0)
+                it.start()
+            }
+            codecKey = "eld"
+        }
+        decode(au, 16_000, 1)
+    }
+
+    private var outRate = 0
+    private var outChannels = 0
+
+    /** Feed one frame to the codec and write out whatever PCM is ready. */
+    private fun decode(frame: ByteArray, rate: Int, channels: Int) {
         val c = codec!!
         val inIdx = c.dequeueInputBuffer(5_000)
         if (inIdx >= 0) {
             val b = c.getInputBuffer(inIdx)!!
             b.clear()
-            b.put(adts)
-            c.queueInputBuffer(inIdx, 0, adts.size, 0, 0)
+            b.put(frame)
+            c.queueInputBuffer(inIdx, 0, frame.size, 0, 0)
         }
+        if (outRate == 0) { outRate = rate; outChannels = channels }
         val info = MediaCodec.BufferInfo()
         while (true) {
             val outIdx = c.dequeueOutputBuffer(info, 0)
-            if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED || outIdx == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED) continue
+            if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                // Read once here, not per buffer (outputFormat builds a new MediaFormat over JNI every call).
+                val fmt = c.outputFormat
+                outRate = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                outChannels = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                continue
+            }
+            if (outIdx == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED) continue
             if (outIdx < 0) break
             val out = c.getOutputBuffer(outIdx)!!
             out.position(info.offset).limit(info.offset + info.size)
             val pcm = ShortArray(info.size / 2)
             out.order(ByteOrder.nativeOrder()).asShortBuffer().get(pcm)
-            val fmt = c.outputFormat
-            writePcm(pcm, fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE), fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT))
+            writePcm(pcm, outRate, outChannels)
             c.releaseOutputBuffer(outIdx, false)
         }
     }
@@ -125,6 +158,8 @@ class AudioPlayer {
         }
         codec = null
         codecKey = ""
+        outRate = 0
+        outChannels = 0
     }
 
     // ---- output --------------------------------------------------------------------------------
