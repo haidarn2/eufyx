@@ -18,7 +18,8 @@ import java.nio.ByteOrder
 import java.nio.FloatBuffer
 
 /**
- * Shows a dual-lens camera's stacked frame (wide lens on top, PTZ lens below) as two pictures side by side.
+ * Shows a dual-lens camera's stacked frame (wide lens on top, PTZ lens below) as two pictures side by side,
+ * or (with [setCrop]) just a zoomed part of any frame.
  *
  * The decoder draws into [input] (a SurfaceTexture); each frame is drawn once onto the output surface with two
  * viewports: the top half on the left, the bottom half on the right. One GPU pass, no copies on the CPU. Each
@@ -38,6 +39,18 @@ class SplitRenderer(output: Surface) {
     @Volatile private var height = 1
     private val matrix = FloatArray(16)
     private var released = false
+
+    /**
+     * Instead of the two-lens split: show only this part of the frame (s0, s1, t0, t1 in texture space, t=1 at
+     * the top) across the whole output. Used for deep zoom, where scaling the view itself would make a layer
+     * bigger than the display compositor can handle (it goes black).
+     */
+    @Volatile private var crop: FloatArray? = null
+
+    fun setCrop(s0: Float, s1: Float, t0: Float, t1: Float) {
+        crop = floatArrayOf(s0, s1, t0, t1)
+        handler.post { if (!released) draw(redrawOnly = true) }
+    }
 
     /** Where the decoder should render. Valid once the constructor returns. */
     lateinit var input: Surface
@@ -122,10 +135,14 @@ class SplitRenderer(output: Surface) {
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, tex)
         GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(program, "uTex"), 1, false, matrix, 0)
-        val half = width / 2
-        // In texture space t=1 is the top of the picture: the top lens is t 0.5..1, the bottom lens 0..0.5.
-        quad(0, half, 0.5f, 1f)
-        quad(half, width - half, 0f, 0.5f)
+        val c = crop
+        if (c != null) quad(0, width, c[2], c[3], c[0], c[1])
+        else {
+            val half = width / 2
+            // In texture space t=1 is the top of the picture: the top lens is t 0.5..1, the bottom lens 0..0.5.
+            quad(0, half, 0.5f, 1f)
+            quad(half, width - half, 0f, 0.5f)
+        }
         if (!redrawOnly) EGLExt.eglPresentationTimeANDROID(display, surface, st.timestamp)
         EGL14.eglSwapBuffers(display, surface)
     }
@@ -133,10 +150,10 @@ class SplitRenderer(output: Surface) {
     private val pos: FloatBuffer = floats(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)
     private val uv: FloatBuffer = ByteBuffer.allocateDirect(8 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
 
-    private fun quad(x: Int, w: Int, t0: Float, t1: Float) {
+    private fun quad(x: Int, w: Int, t0: Float, t1: Float, s0: Float = 0f, s1: Float = 1f) {
         GLES20.glViewport(x, 0, w, height)
         uv.clear()
-        uv.put(floatArrayOf(0f, t0, 1f, t0, 0f, t1, 1f, t1)).position(0)
+        uv.put(floatArrayOf(s0, t0, s1, t0, s0, t1, s1, t1)).position(0)
         val aPos = GLES20.glGetAttribLocation(program, "aPos")
         val aUv = GLES20.glGetAttribLocation(program, "aUv")
         GLES20.glEnableVertexAttribArray(aPos)
