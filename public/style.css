@@ -156,7 +156,8 @@ label { display: block; margin-bottom: 12px; color: var(--muted); }
 }
 .thumb-top .spacer { flex: 1; }
 .chip { font-size: 11px; font-weight: 650; letter-spacing: 0.02em; padding: 3px 8px; border-radius: 6px; backdrop-filter: blur(6px); }
-.chip-off { background: rgb(20 22 28 / 0.75); color: #ff8a83; }
+.chip-off { background: rgb(20 22 28 / 0.75); color: #c7ccd6; }
+.chip-offline { background: rgb(20 22 28 / 0.75); color: #ff8a83; }
 .snap {
   width: 32px; height: 32px; padding: 0; display: grid; place-items: center; border-radius: 9px;
   background: rgb(15 17 22 / 0.55); color: #fff; backdrop-filter: blur(6px);
@@ -196,6 +197,7 @@ label { display: block; margin-bottom: 12px; color: var(--muted); }
 .meta-sub { color: var(--muted); font-size: 12.5px; padding-left: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cam-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); flex: none; box-shadow: 0 0 0 3px rgb(47 191 113 / 0.15); }
 .cam-dot.off { background: #59606e; box-shadow: none; }
+.cam-dot.offline { background: var(--bad); box-shadow: 0 0 0 3px rgb(229 83 75 / 0.15); }
 .stats { display: inline-flex; align-items: center; gap: 10px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .stat { display: inline-flex; align-items: center; gap: 4px; }
 .stat svg.ic { width: 17px; height: 17px; }

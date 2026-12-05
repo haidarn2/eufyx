@@ -129,7 +129,14 @@ $("#logout").addEventListener("click", async () => {
 // ------------------------------------------------------------------------------------------
 
 // Home: camera cards with each camera's latest event picture, other devices, and today's activity.
-const WIRED_MODELS = new Set(["T8172"]); // mains powered: its battery reading means nothing
+const WIRED_MODELS = new Set(["T8172", "T8600"]); // mains powered: their battery reading means nothing
+
+/** "offline" (no link to the HomeBase: it reports no Wi-Fi at all), "off" (switched off in eufy), or "on". */
+function camState(d) {
+  const p = d.properties ?? {};
+  if (typeof p.wifiRssi === "number" && p.wifiRssi <= -100) return "offline";
+  return p.enabled === false ? "off" : "on";
+}
 
 async function loadDevices() {
   const grid = $("#cameras");
@@ -147,8 +154,10 @@ async function loadDevices() {
 
   const cams = devices.filter((d) => d.canLive || d.canSnapshot);
   const others = devices.filter((d) => !(d.canLive || d.canSnapshot));
-  const on = cams.filter((d) => d.properties?.enabled !== false).length;
-  $("#cam-summary").textContent = cams.length ? `${cams.length} camera${cams.length === 1 ? "" : "s"} · ${on} on${on < cams.length ? ` · ${cams.length - on} off` : ""}` : "";
+  const n = (st) => cams.filter((d) => camState(d) === st).length;
+  $("#cam-summary").textContent = cams.length
+    ? [`${cams.length} camera${cams.length === 1 ? "" : "s"}`, `${n("on")} on`, n("off") && `${n("off")} off`, n("offline") && `${n("offline")} offline`].filter(Boolean).join(" · ")
+    : "";
 
   grid.replaceChildren(...cams.map(cameraCard));
   if (!cams.length) grid.append(gridMsg("No cameras on this account."));
@@ -186,8 +195,9 @@ function batteryIcon(pct) {
 const PLUG_ICON = '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 3v5M15 3v5M6.5 8h11v3.5a5.5 5.5 0 0 1-11 0zM12 17v4"/></svg>';
 
 function cameraCard(d) {
-  const off = d.properties?.enabled === false;
-  const card = el("article", `cam${off ? " off" : ""}`);
+  const state = camState(d);
+  const off = state !== "on";
+  const card = el("article", `cam${off ? ` off ${state}` : ""}`);
   card.dataset.sn = d.sn;
 
   const thumb = el("div", "thumb");
@@ -197,11 +207,11 @@ function cameraCard(d) {
   thumb.append(el("div", "skel"), img, el("span", "thumb-msg"));
 
   const top = el("div", "thumb-top");
-  if (off) top.append(el("span", "chip chip-off", "Off"));
+  if (off) top.append(el("span", `chip chip-${state}`, state === "offline" ? "Offline" : "Off"));
   top.append(el("span", "spacer"));
   const snap = el("button", "snap");
   snap.innerHTML = icon("camera");
-  snap.title = off ? "The camera is off" : "Take a fresh snapshot (wakes the camera)";
+  snap.title = off ? `The camera is ${state}` : "Take a fresh snapshot (wakes the camera)";
   snap.setAttribute("aria-label", "Take a fresh snapshot");
   snap.disabled = off;
   snap.addEventListener("click", (e) => {
@@ -212,7 +222,7 @@ function cameraCard(d) {
   thumb.append(top);
 
   if (d.canLive) {
-    thumb.title = off ? "Camera is off: open its recordings" : "Open live view";
+    thumb.title = off ? `Camera is ${state}: open its recordings` : "Open live view";
     thumb.addEventListener("click", () => openPlayer(d.sn, { tab: off ? "playback" : "live" }));
     const actions = el("div", "thumb-actions");
     for (const [tab, ic, text] of off ? [["playback", "history", "Recordings"]] : [["live", "live", "Live"], ["playback", "history", "Playback"]]) {
@@ -231,7 +241,7 @@ function cameraCard(d) {
   const line1 = el("div", "meta-row");
   const name = el("span", "name", d.name);
   name.title = `${d.name} · ${d.model}`;
-  line1.append(el("span", `cam-dot${off ? " off" : ""}`), name);
+  line1.append(el("span", `cam-dot${off ? ` ${state}` : ""}`), name);
   const stats = el("span", "stats");
   const p = d.properties ?? {};
   if (!off && typeof p.wifiRssi === "number" && p.wifiRssi > -100) {
@@ -252,7 +262,7 @@ function cameraCard(d) {
     stats.append(s);
   }
   line1.append(stats);
-  const line2 = el("div", "meta-sub", off ? "Switched off" : " ");
+  const line2 = el("div", "meta-sub", state === "offline" ? "Offline: not connected to the HomeBase" : off ? "Switched off" :" ");
   line2.dataset.off = off ? "1" : "";
   meta.append(line1, line2);
   card.append(thumb, meta);
@@ -1080,6 +1090,7 @@ function startCurrent() {
 }
 
 function closePlayer() {
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
   zoom.reset();
   mse.stop();
   frames?.stop();
