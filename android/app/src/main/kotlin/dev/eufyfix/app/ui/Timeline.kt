@@ -67,6 +67,8 @@ fun Timeline(
     onSpan: (Float) -> Unit,
     onSeek: (Int) -> Unit,
     modifier: Modifier = Modifier,
+    /** A slim strip (under or over the video) instead of the full-height timeline. */
+    compact: Boolean = false,
 ) {
     val text = rememberTextMeasurer()
     val scope = rememberCoroutineScope()
@@ -116,7 +118,7 @@ fun Timeline(
     }
 
     Canvas(
-        modifier.fillMaxWidth().height(84.dp).pointerInput(Unit) {
+        modifier.fillMaxWidth().height(if (compact) 48.dp else 84.dp).pointerInput(Unit) {
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false)
                 motion?.cancel()
@@ -184,7 +186,7 @@ fun Timeline(
         },
     ) {
         widthPx = size.width
-        drawTimeline(ranges, events, nowSec, center, span, touching, text)
+        drawTimeline(ranges, events, nowSec, center, span, touching, text, compact)
     }
 }
 
@@ -196,12 +198,13 @@ private fun DrawScope.drawTimeline(
     s: Float,
     touching: Boolean,
     text: TextMeasurer,
+    compact: Boolean,
 ) {
     val a = center - s / 2
     val w = size.width
     fun x(sec: Float) = (sec - a) / s * w
-    val bandTop = 26.dp.toPx()
-    val bandH = size.height - bandTop - 6.dp.toPx()
+    val bandTop = (if (compact) 19 else 26).dp.toPx()
+    val bandH = size.height - bandTop - (if (compact) 4 else 6).dp.toPx()
     val dayX0 = max(0f, x(0f))
     val dayX1 = min(w, x(DAY.toFloat()))
 
@@ -256,7 +259,7 @@ private fun DrawScope.drawTimeline(
         }
     }
     var t = (lo / major).toInt() * major
-    val style = TextStyle(color = C.muted, fontSize = 10.5.sp)
+    val style = TextStyle(color = C.muted, fontSize = if (compact) 9.5.sp else 10.5.sp)
     while (t <= hi) {
         val tx = x(t.toFloat())
         if (tx >= 0) {
@@ -267,7 +270,7 @@ private fun DrawScope.drawTimeline(
                 else -> clock12(t % DAY).replace(":00 ", " ")
             }
             val layout = text.measure(label, style)
-            drawText(layout, topLeft = Offset(tx - layout.size.width / 2f, 4.dp.toPx()))
+            drawText(layout, topLeft = Offset(tx - layout.size.width / 2f, (if (compact) 2 else 4).dp.toPx()))
         }
         t += major
     }

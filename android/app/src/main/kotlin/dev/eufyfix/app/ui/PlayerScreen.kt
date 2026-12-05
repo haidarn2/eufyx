@@ -104,78 +104,197 @@ fun PlayerScreen(model: AppModel, sn: String, startTab: String, event: RecordedE
         }
     }
 
+    // Playback controls float over the picture and fade out; a tap on the video brings them back.
+    var controls by remember { mutableStateOf(true) }
+    var touched by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(touched, ctl.paused, controls) { if (controls && !ctl.paused) { delay(3500); controls = false } }
+    val toggle = { controls = !controls; touched = System.currentTimeMillis() }
+    val poke = { controls = true; touched = System.currentTimeMillis() }
+
     if (fullscreen) {
-        var controls by remember { mutableStateOf(true) }
-        var touched by remember { mutableLongStateOf(System.currentTimeMillis()) }
-        LaunchedEffect(touched) { delay(3500); controls = false }
         Box(Modifier.fillMaxSize().background(Color.Black)) {
-            VideoSurface(ctl.player, st.width, st.height, ctl.lens, Modifier.fillMaxSize(), onTap = { controls = !controls; touched = System.currentTimeMillis() })
+            VideoSurface(ctl.player, st.width, st.height, ctl.lens, Modifier.fillMaxSize(), onTap = toggle)
+            StatusOverlay(st, ctl, Modifier.align(Alignment.Center))
             if (controls) {
                 Row(Modifier.align(Alignment.TopStart).fillMaxWidth().background(Color(0x66000000)).padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     RoundIcon(Ic.collapse, "Exit fullscreen") { fullscreen = false }
                     Spacer(Modifier.width(8.dp))
-                    Text(ctl.device?.name ?: sn, color = Color.White, fontWeight = FontWeight.SemiBold)
-                    Spacer(Modifier.weight(1f))
-                    if (ctl.tab == "playback") Text(playClock(ctl, st), color = Color.White, fontSize = 13.sp)
-                    Spacer(Modifier.width(8.dp))
-                    RoundIcon(if (ctl.muted) Ic.mute else Ic.sound, "Sound") { ctl.toggleMute() }
+                    Text(ctl.device?.name ?: sn, color = Color.White, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                    MoreMenu(ctl, st, onAny = poke)
                 }
-                if (ctl.tab == "playback") Row(Modifier.align(Alignment.Center), horizontalArrangement = Arrangement.spacedBy(28.dp)) {
-                    RoundIcon(Ic.left, "Back 10 s", big = true) { ctl.skip(-10); touched = System.currentTimeMillis() }
-                    RoundIcon(if (ctl.paused) Ic.play else Ic.pause, "Play or pause", big = true) { ctl.togglePlay(); touched = System.currentTimeMillis() }
-                    RoundIcon(Ic.right, "Forward 10 s", big = true) { ctl.skip(10); touched = System.currentTimeMillis() }
+                if (ctl.tab == "playback") {
+                    PlaybackOverlay(ctl, st, poke, withClock = true)
+                    Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(Color(0x99000000)).padding(horizontal = 10.dp)) {
+                        ThinTimeline(ctl, st, onTouch = poke)
+                    }
                 }
             }
-            StatusOverlay(st, ctl, Modifier.align(Alignment.Center))
         }
         return
     }
 
     androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize().background(C.bg).windowInsetsPadding(WindowInsets.safeDrawing)) {
-        // Wide windows (unfolded, landscape): video beside the controls instead of above them.
-        val twoPane = maxWidth >= 700.dp || (maxWidth > maxHeight && maxWidth >= 560.dp)
-        val paneW = (maxWidth * 0.38f).coerceIn(320.dp, 420.dp)
+        val landscape = maxWidth > maxHeight * 1.15f
+        val wide = maxWidth >= 560.dp
+        val paneW = (maxWidth * 0.36f).coerceIn(300.dp, 400.dp)
         Column(Modifier.fillMaxSize()) {
-            // header
+            // header: back, name, Live/Playback, fullscreen, and a menu for everything occasional
             Row(Modifier.fillMaxWidth().height(52.dp).padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                 RoundIcon(Ic.back, "Back", plain = true, onClick = onClose)
                 Text(ctl.device?.name ?: sn, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = C.text, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(start = 4.dp))
                 Segmented(listOf("live" to "Live", "playback" to "Playback"), ctl.tab) { if (it == "live") ctl.showLive() else ctl.showPlayback() }
-                Spacer(Modifier.width(4.dp))
-                RoundIcon(if (ctl.muted) Ic.mute else Ic.sound, if (ctl.muted) "Unmute" else "Mute", plain = true) { ctl.toggleMute() }
+                Spacer(Modifier.width(2.dp))
                 RoundIcon(Ic.expand, "Fullscreen", plain = true) { fullscreen = true }
+                MoreMenu(ctl, st, onAny = {})
             }
-            if (twoPane) {
-                Row(Modifier.fillMaxWidth().weight(1f)) {
-                    Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.Center) {
-                        VideoSurface(ctl.player, st.width, st.height, ctl.lens, Modifier.fillMaxSize())
+            ctl.message?.let { Text(it, color = C.muted, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)) }
+            if (ctl.tab == "live") {
+                if (landscape && wide) {
+                    Row(Modifier.fillMaxWidth().weight(1f)) {
+                        Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.Center) {
+                            VideoSurface(ctl.player, st.width, st.height, ctl.lens, Modifier.fillMaxSize())
+                            StatusOverlay(st, ctl, Modifier.align(Alignment.Center))
+                        }
+                        Column(Modifier.width(paneW).fillMaxHeight().verticalScroll(rememberScrollState())) { LivePanel(ctl, st) }
+                    }
+                } else {
+                    Box(Modifier.fillMaxWidth().weight(1f, fill = false), contentAlignment = Alignment.Center) {
+                        VideoSurface(ctl.player, st.width, st.height, ctl.lens, Modifier.fillMaxWidth())
                         StatusOverlay(st, ctl, Modifier.align(Alignment.Center))
                     }
-                    Column(Modifier.width(paneW).fillMaxHeight().verticalScroll(rememberScrollState())) { Controls(ctl, st) }
+                    Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) { LivePanel(ctl, st) }
                 }
             } else {
-                // video
-                Box(Modifier.fillMaxWidth().weight(1f, fill = false), contentAlignment = Alignment.Center) {
-                    VideoSurface(ctl.player, st.width, st.height, ctl.lens, Modifier.fillMaxWidth())
+                // Playback, video first: the picture takes everything but a slim strip below it (in landscape the
+                // strip floats over the picture's bottom edge instead).
+                Box(Modifier.fillMaxWidth().weight(1f)) {
+                    VideoSurface(ctl.player, st.width, st.height, ctl.lens, Modifier.fillMaxSize(), onTap = toggle)
                     StatusOverlay(st, ctl, Modifier.align(Alignment.Center))
+                    if (controls) PlaybackOverlay(ctl, st, poke, withClock = landscape)
+                    if (landscape) Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(Color(0x99000000)).padding(horizontal = 10.dp)) {
+                        ThinTimeline(ctl, st, onTouch = poke)
+                    }
                 }
-                Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) { Controls(ctl, st) }
+                if (!landscape) PlaybackStrip(ctl, st, onTouch = poke)
+            }
+        }
+    }
+}
+
+/** Big transport over the picture: -10 s, play/pause, +10 s; event jumps, clock and speed along the bottom. */
+@Composable
+private fun androidx.compose.foundation.layout.BoxScope.PlaybackOverlay(ctl: PlayerController, st: StreamPlayer.State, poke: () -> Unit, withClock: Boolean) {
+    Row(Modifier.align(Alignment.Center), horizontalArrangement = Arrangement.spacedBy(28.dp), verticalAlignment = Alignment.CenterVertically) {
+        RoundIcon(Ic.left, "Back 10 s", big = true) { ctl.skip(-10); poke() }
+        RoundIcon(if (ctl.paused || ctl.mode == null) Ic.play else Ic.pause, "Play or pause", big = true) { ctl.togglePlay(); poke() }
+        RoundIcon(Ic.right, "Forward 10 s", big = true) { ctl.skip(10); poke() }
+    }
+    Row(
+        Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(start = 10.dp, end = 10.dp, bottom = if (withClock) 54.dp else 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        RoundIcon(Ic.left, "Previous event") { ctl.nextEvent(false); poke() }
+        Spacer(Modifier.width(6.dp))
+        RoundIcon(Ic.right, "Next event") { ctl.nextEvent(true); poke() }
+        if (withClock) Text(
+            playClock(ctl, st), color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 15.sp,
+            modifier = Modifier.padding(start = 8.dp).background(Color(0x66000000), RoundedCornerShape(8.dp)).padding(horizontal = 8.dp, vertical = 4.dp),
+        )
+        Spacer(Modifier.weight(1f))
+        if (ctl.mode != "clip") {
+            val speeds = listOf(1, 2, 4, 8, 16)
+            Text(
+                "${ctl.speed}×", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp,
+                modifier = Modifier.clip(RoundedCornerShape(16.dp)).background(Color(0x66000000))
+                    .clickable { ctl.changeSpeed(speeds[(speeds.indexOf(ctl.speed) + 1) % speeds.size]); poke() }
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+            )
+        }
+    }
+}
+
+/** Under the picture (portrait and unfolded): day and clock, the thin timeline, the day's events. */
+@Composable
+private fun PlaybackStrip(ctl: PlayerController, st: StreamPlayer.State, onTouch: () -> Unit) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp)) {
+        Row(Modifier.fillMaxWidth().height(40.dp), verticalAlignment = Alignment.CenterVertically) {
+            RoundIcon(Ic.left, "Previous day", plain = true) { ctl.setDay(ctl.day.minusDays(1), auto = "latest") }
+            Text(dayLabel(ctl.day), color = C.text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            if (!ctl.isToday()) RoundIcon(Ic.right, "Next day", plain = true) { ctl.setDay(ctl.day.plusDays(1), auto = "latest") }
+            if (ctl.loading) CircularProgressIndicator(Modifier.padding(start = 8.dp).size(14.dp), strokeWidth = 2.dp, color = C.muted)
+            Spacer(Modifier.weight(1f))
+            Text(playClock(ctl, st), color = C.text, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, maxLines = 1, modifier = Modifier.padding(end = 4.dp))
+        }
+        ThinTimeline(ctl, st, onTouch)
+        if (ctl.events.isNotEmpty()) {
+            val current = ctl.playheadSec(st.positionMs)
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(top = 6.dp, bottom = 10.dp)) {
+                items(ctl.events.asReversed(), key = { it.id }) { e ->
+                    val on = current != null && current >= e.startSec - 2 && current <= e.endSec
+                    EventChip(e, on) { ctl.playEvent(e) }
+                }
+            }
+        } else Spacer(Modifier.height(10.dp))
+    }
+}
+
+@Composable
+private fun ThinTimeline(ctl: PlayerController, st: StreamPlayer.State, onTouch: () -> Unit) {
+    val nowSec = if (ctl.isToday()) ((System.currentTimeMillis() / 1000) - ctl.dayStartSec()).toInt() else null
+    Timeline(
+        ranges = ctl.ranges,
+        events = ctl.events,
+        nowSec = nowSec,
+        playheadSec = ctl.playheadSec(st.positionMs),
+        span = ctl.span,
+        onSpan = { ctl.span = it; onTouch() },
+        onSeek = { ctl.seekNear(it); onTouch() },
+        compact = true,
+    )
+}
+
+/** The menu: lens, speed, timeline zoom, sound, and the day's totals. */
+@Composable
+private fun MoreMenu(ctl: PlayerController, st: StreamPlayer.State, onAny: () -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        Box(Modifier.size(40.dp).clip(CircleShape).clickable { open = true; onAny() }, contentAlignment = Alignment.Center) {
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) { repeat(3) { Box(Modifier.size(4.dp).clip(CircleShape).background(C.text)) } }
+        }
+        androidx.compose.material3.DropdownMenu(open, onDismissRequest = { open = false }, containerColor = C.panel) {
+            Column(Modifier.padding(horizontal = 14.dp, vertical = 6.dp).width(270.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                val dual = st.width > 0 && st.height > st.width * 0.9f
+                if (dual) MenuRow("Lens") { Segmented(listOf("both" to "Both", "wide" to "Wide", "ptz" to "PTZ"), ctl.lens, small = true) { ctl.chooseLens(it); onAny() } }
+                if (ctl.tab == "playback" && ctl.mode != "clip") MenuRow("Speed") {
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) { for (sp in listOf(1, 2, 4, 8, 16)) Chip("$sp×", ctl.speed == sp, small = true) { ctl.changeSpeed(sp); onAny() } }
+                }
+                if (ctl.tab == "playback") MenuRow("Timeline") {
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        for ((span, label) in listOf(86400f to "24h", 21600f to "6h", 3600f to "1h", 600f to "10m", 60f to "1m")) {
+                            Chip(label, kotlin.math.abs(ctl.span - span) < 1f, small = true) { ctl.span = span; onAny() }
+                        }
+                    }
+                }
+                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable { ctl.toggleMute(); onAny() }.padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Icon(if (ctl.muted) Ic.mute else Ic.sound, null, tint = C.text, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(10.dp))
+                    Text(if (ctl.muted) "Sound off" else "Sound on", color = C.text, fontSize = 14.sp)
+                }
+                if (ctl.tab == "playback") Text(
+                    plural(ctl.events.size, "event") + if (ctl.ranges.isNotEmpty()) " · 24/7 ${"%.1f".format(ctl.ranges.sumOf { it.second - it.first } / 3600.0)} h" else "",
+                    color = C.muted, fontSize = 12.sp,
+                )
             }
         }
     }
 }
 
 @Composable
-private fun Controls(ctl: PlayerController, st: StreamPlayer.State) {
-    val dual = st.width > 0 && st.height > st.width * 0.9f
-    if (dual) {
-        Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("Lens", color = C.muted, fontSize = 12.sp, modifier = Modifier.padding(end = 8.dp))
-            Segmented(listOf("both" to "Both", "wide" to "Wide", "ptz" to "PTZ"), ctl.lens, small = true) { ctl.chooseLens(it) }
-        }
+private fun MenuRow(label: String, content: @Composable () -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(label, color = C.muted, fontSize = 12.sp)
+        content()
     }
-    ctl.message?.let { Text(it, color = C.muted, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)) }
-    if (ctl.tab == "live") LivePanel(ctl, st) else PlaybackPanel(ctl, st)
 }
 
 @Composable
@@ -256,77 +375,6 @@ private fun PadButton(icon: ImageVector, desc: String, onClick: () -> Unit) {
 private fun playClock(ctl: PlayerController, st: StreamPlayer.State): String {
     val sec = ctl.playheadSec(st.positionMs) ?: return "–:––:––"
     return clock12(sec, seconds = true)
-}
-
-@Composable
-private fun PlaybackPanel(ctl: PlayerController, st: StreamPlayer.State) {
-    val nowSec = if (ctl.isToday()) ((System.currentTimeMillis() / 1000) - ctl.dayStartSec()).toInt() else null
-    Column(Modifier.padding(horizontal = 12.dp)) {
-        // transport
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 6.dp)) {
-            Box(Modifier.size(44.dp).clip(CircleShape).background(Color.White).clickable { ctl.togglePlay() }, contentAlignment = Alignment.Center) {
-                Icon(if (ctl.paused || ctl.mode == null) Ic.play else Ic.pause, "Play or pause", tint = Color(0xFF111111), modifier = Modifier.size(20.dp))
-            }
-            Spacer(Modifier.width(6.dp))
-            RoundIcon(Ic.left, "Back 10 s", plain = true) { ctl.skip(-10) }
-            RoundIcon(Ic.right, "Forward 10 s", plain = true) { ctl.skip(10) }
-            Column(Modifier.padding(start = 6.dp).weight(1f)) {
-                Text(playClock(ctl, st), color = C.text, fontWeight = FontWeight.SemiBold, fontSize = 17.sp, maxLines = 1, softWrap = false,
-                    autoSize = androidx.compose.foundation.text.TextAutoSize.StepBased(minFontSize = 11.sp, maxFontSize = 17.sp))
-                Text("${dayLabel(ctl.day)} · ${if (ctl.mode == "clip") "event" else if (ctl.mode == "cont") "24/7" else ""}", color = C.muted, fontSize = 11.5.sp, maxLines = 1)
-            }
-            RoundIcon(Ic.left, "Previous event", plain = true) { ctl.nextEvent(false) }
-            RoundIcon(Ic.right, "Next event", plain = true) { ctl.nextEvent(true) }
-        }
-        Timeline(
-            ranges = ctl.ranges,
-            events = ctl.events,
-            nowSec = nowSec,
-            playheadSec = ctl.playheadSec(st.positionMs),
-            span = ctl.span,
-            onSpan = { ctl.span = it },
-            onSeek = { ctl.seekNear(it) },
-        )
-        // speed + zoom presets
-        @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
-        androidx.compose.foundation.layout.FlowRow(
-            Modifier.fillMaxWidth().padding(top = 8.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            if (ctl.mode != "clip") Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                for (s in listOf(1, 2, 4, 8, 16)) Chip("$s×", ctl.speed == s, small = true) { ctl.changeSpeed(s) }
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                for ((span, label) in listOf(86400f to "24h", 21600f to "6h", 3600f to "1h", 600f to "10m", 60f to "1m")) {
-                    Chip(label, kotlin.math.abs(ctl.span - span) < 1f, small = true) { ctl.span = span }
-                }
-            }
-        }
-        // day nav
-        Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            RoundIcon(Ic.left, "Previous day", plain = true) { ctl.setDay(ctl.day.minusDays(1), auto = "latest") }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Ic.calendar, null, tint = C.muted, modifier = Modifier.size(15.dp))
-                Spacer(Modifier.width(6.dp))
-                Text(dayLabel(ctl.day), color = C.text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-            }
-            if (!ctl.isToday()) RoundIcon(Ic.right, "Next day", plain = true) { ctl.setDay(ctl.day.plusDays(1), auto = "latest") }
-            if (ctl.loading) CircularProgressIndicator(Modifier.padding(start = 8.dp).size(14.dp), strokeWidth = 2.dp, color = C.muted)
-            Spacer(Modifier.weight(1f))
-            Text(plural(ctl.events.size, "event") + if (ctl.ranges.isNotEmpty()) " · 24/7 ${"%.1f".format(ctl.ranges.sumOf { it.second - it.first } / 3600.0)} h" else "", color = C.muted, fontSize = 12.sp)
-        }
-        // the day's events
-        if (ctl.events.isNotEmpty()) {
-            val current = ctl.playheadSec(st.positionMs)
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(bottom = 14.dp)) {
-                items(ctl.events.asReversed(), key = { it.id }) { e ->
-                    val on = current != null && current >= e.startSec - 2 && current <= e.endSec
-                    EventChip(e, on) { ctl.playEvent(e) }
-                }
-            }
-        }
-    }
 }
 
 @Composable
