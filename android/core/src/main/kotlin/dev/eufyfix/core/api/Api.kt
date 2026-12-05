@@ -1,0 +1,114 @@
+package dev.eufyfix.core.api
+
+// The contract between the app and a backend. The app only talks to [EufyBackend]; two implementations:
+//  - the native one (`dev.eufyfix.core.direct`): eufy cloud + P2P straight to the HomeBase, no PC needed
+//  - a client of the eufy-fix Node server (app module), kept as a fallback and for comparison.
+//
+// Times: epoch milliseconds unless the name says otherwise. Days are "yyyy-MM-dd" in the station's zone.
+
+enum class DeviceKind { CAMERA, HOMEBASE, LOCK, OTHER }
+
+enum class CameraState { ON, OFF, OFFLINE }
+
+data class Device(
+    val sn: String,
+    val name: String,
+    val model: String,
+    val kind: DeviceKind,
+    val stationSn: String?,
+    val channel: Int?,
+    val capabilities: Set<String>,
+    /** Readable properties by SDK-style name (battery, wifiRssi, enabled, nightVision, …), primitive values. */
+    val props: Map<String, Any?>,
+) {
+    val battery: Int? get() = (props["battery"] as? Number)?.toInt()
+    val wifiRssi: Int? get() = (props["wifiRssi"] as? Number)?.toInt()
+    val state: CameraState
+        get() = when {
+            (wifiRssi ?: 0) <= -100 -> CameraState.OFFLINE
+            props["enabled"] == false -> CameraState.OFF
+            else -> CameraState.ON
+        }
+    val hasPtz: Boolean get() = "ptz" in capabilities
+}
+
+enum class VideoCodec(val mime: String) { H264("video/avc"), H265("video/hevc") }
+
+/** Receives a stream's media. Called on a background thread; implementations must not block for long. */
+interface MediaSink {
+    /** One complete access unit, Annex-B. A keyframe carries its parameter sets (VPS/SPS/PPS). */
+    fun onVideo(codec: VideoCodec, keyframe: Boolean, timestampMs: Long, width: Int, height: Int, data: ByteArray)
+
+    /** One AAC-LC ADTS frame (header included). */
+    fun onAudio(timestampMs: Long, adts: ByteArray) {}
+
+    /** Before the first frame of a seek: drop anything queued from the old position. */
+    fun onFlush() {}
+
+    /** The stream ended (`error == null`: normally, e.g. the end of recorded footage). */
+    fun onEnd(error: Throwable?) {}
+}
+
+interface StreamHandle : AutoCloseable {
+    /** Live: nothing. Playback: change position (epoch ms); `hold` shows one frame and pauses. */
+    fun seek(timestampMs: Long, hold: Boolean = false) {}
+    fun setSpeed(speed: Int) {}
+    fun setAudio(on: Boolean) {}
+    fun pause() {}
+    fun resume() {}
+}
+
+data class RecordedEvent(
+    val id: String,
+    val sn: String,
+    /** "yyyy-MM-dd HH:mm:ss", station local time. */
+    val start: String,
+    val end: String,
+    val startSec: Int, // seconds since the day's midnight
+    val endSec: Int,
+    /** "person" | "vehicle" | "pet" | "motion" */
+    val types: List<String>,
+)
+
+/** A stretch of 24/7 footage, unix seconds. */
+data class Range(val startSec: Long, val endSec: Long)
+
+data class Picture(val jpeg: ByteArray, /** "yyyy-MM-dd HH:mm:ss" station local, if known */ val takenAt: String?)
+
+sealed interface PtzOp {
+    data class Move(val direction: String) : PtzOp // "left" | "right" | "up" | "down"
+    data class Zoom(val level: Int) : PtzOp
+    data object Home : PtzOp
+    data class Preview(val preset: Int) : PtzOp // moves to a preset WITHOUT overwriting it (never "goto" on the S4)
+    data class Aim(val x: Double, val y: Double) : PtzOp // 0..1 in the wide lens
+}
+
+interface EufyBackend : AutoCloseable {
+    suspend fun devices(refresh: Boolean = false): List<Device>
+
+    fun live(sn: String, sink: MediaSink, audio: Boolean = true): StreamHandle
+
+    /** 24/7 footage from `beginSec` (unix seconds). */
+    fun playback(sn: String, beginSec: Long, sink: MediaSink, speed: Int = 1, audio: Boolean = true): StreamHandle
+
+    /**
+     * One event recording, downloaded from the HomeBase and delivered as frames with their recorded
+     * timestamps (as fast as it arrives: the app paces it). For cameras without 24/7 footage.
+     */
+    fun eventPlayback(sn: String, eventId: String, sink: MediaSink): StreamHandle
+
+    suspend fun continuousRanges(sn: String, fromSec: Long, toSec: Long): List<Range>
+
+    /** That day's finished event recordings, oldest first. `day` = "yyyy-MM-dd". */
+    suspend fun events(sn: String, day: String): List<RecordedEvent>
+
+    /** The picture of the camera's latest event (what the eufy app's device list shows). */
+    suspend fun latestPicture(sn: String): Picture?
+
+    /** A fresh snapshot (wakes a battery camera). */
+    suspend fun snapshot(sn: String): Picture? = null
+
+    suspend fun ptz(sn: String, op: PtzOp)
+
+    suspend fun setProperty(sn: String, name: String, value: Any)
+}
