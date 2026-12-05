@@ -23,8 +23,8 @@ import java.nio.FloatBuffer
  *
  * The decoder draws into [input] (a SurfaceTexture); each frame is drawn once onto the output surface with two
  * viewports: the top half on the left, the bottom half on the right. One GPU pass, no copies on the CPU. Each
- * frame keeps the presentation time the decoder gave it (eglPresentationTimeANDROID), so the jitter buffer's
- * timing is the same as the direct SurfaceView path. Only used while the split layout is on screen.
+ * frame arrives at its display time (the decoder releases it then) and is drawn straight away, so the jitter
+ * buffer's timing holds and redraws (pan, zoom) are never queued behind a frame waiting for its time. Only used while the split layout is on screen.
  */
 class SplitRenderer(output: Surface) {
     private val thread = HandlerThread("split-gl", android.os.Process.THREAD_PRIORITY_DISPLAY).apply { start() }
@@ -48,8 +48,17 @@ class SplitRenderer(output: Surface) {
     @Volatile private var crop: FloatArray? = null
 
     fun setCrop(s0: Float, s1: Float, t0: Float, t1: Float) {
+        val c = crop
+        if (c != null && c[0] == s0 && c[1] == s1 && c[2] == t0 && c[3] == t1) return
         crop = floatArrayOf(s0, s1, t0, t1)
-        handler.post { if (!released) draw(redrawOnly = true) }
+        requestRedraw()
+    }
+
+    private val redrawPending = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /** Redraw the current frame with the latest crop/target; any number of calls before it runs make one draw. */
+    private fun requestRedraw() {
+        if (redrawPending.compareAndSet(false, true)) handler.post { redrawPending.set(false); if (!released) draw(redrawOnly = true) }
     }
 
     /**
@@ -62,7 +71,7 @@ class SplitRenderer(output: Surface) {
         val t = target
         if (t != null && t[0] == x && t[1] == y && t[2] == w && t[3] == h) return
         target = floatArrayOf(x, y, w, h)
-        handler.post { if (!released) draw(redrawOnly = true) }
+        requestRedraw()
     }
 
     /** Where the decoder should render. Valid once the constructor returns. */
@@ -162,7 +171,9 @@ class SplitRenderer(output: Surface) {
             quad(px, py, half, ph, 0.5f, 1f)
             quad(px + half, py, pw - half, ph, 0f, 0.5f)
         }
-        if (!redrawOnly) EGLExt.eglPresentationTimeANDROID(display, surface, st.timestamp)
+        // No presentation timestamp: the decoder hands each frame over at its display time, so everything here is
+        // shown on the next vsync. (Future-stamped frames made the display queue hold back the redraws behind them,
+        // which made panning choppy.)
         EGL14.eglSwapBuffers(display, surface)
     }
 

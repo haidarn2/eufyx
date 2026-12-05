@@ -60,6 +60,7 @@ class VideoDecoder(
     private var maxH = 0
     private var needKey = true
     private var generation = 0 // bumps on every rebuild; stale callbacks are ignored
+    private var flushes = 0 // bumps on every flush; output buffers held for later release are dropped
 
     @Volatile var framesIn = 0L; private set
     @Volatile var framesOut = 0L; private set
@@ -133,6 +134,7 @@ class VideoDecoder(
                 // Same codec, so its callbacks stay valid: `generation` only changes when the codec is replaced
                 // (bumping it here silenced every later callback and froze the picture after a seek).
                 c.flush()
+                flushes++
                 freeInputs.clear()
                 c.start() // async mode: start again after flush to get input buffers back
             } catch (e: Exception) {
@@ -293,9 +295,25 @@ class VideoDecoder(
                     dropped++
                     return
                 }
-                codec.releaseOutputBuffer(index, maxOf(at, now))
-                framesOut++
-                listener.onRendered(info.presentationTimeUs / 1000)
+                // Hand the picture over at its display time (not early with a timestamp): the GL renderer draws what
+                // it gets right away, so a future-stamped buffer would hold its pan/zoom redraws back.
+                val ptsMs = info.presentationTimeUs / 1000
+                val wait = (at - now) / 1_000_000L
+                if (wait <= 2) {
+                    codec.releaseOutputBuffer(index, true)
+                    framesOut++
+                    listener.onRendered(ptsMs)
+                } else {
+                    val gen = generation
+                    val fl = flushes
+                    handler.postDelayed({
+                        if (gen != generation || fl != flushes || this@VideoDecoder.codec !== codec) return@postDelayed
+                        try {
+                            if (surface == null) codec.releaseOutputBuffer(index, false)
+                            else { codec.releaseOutputBuffer(index, true); framesOut++; listener.onRendered(ptsMs) }
+                        } catch (_: IllegalStateException) {}
+                    }, wait)
+                }
             } catch (e: IllegalStateException) {
                 // released or flushed meanwhile
             }
