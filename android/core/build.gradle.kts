@@ -27,3 +27,9 @@ dependencies {
 application {
     mainClass.set("dev.eufyfix.core.tools.ProbeKt")
 }
+
+// The probe talks UDP to the HomeBase; on Windows the JDK running it needs an inbound firewall rule (replies come
+// from the HomeBase's session port, not the one we sent to). `-PprobeJava=<path to java.exe>` picks such a JDK.
+tasks.named<JavaExec>("run") {
+    providers.gradleProperty("probeJava").orNull?.let { setExecutable(it) }
+}
