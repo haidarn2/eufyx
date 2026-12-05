@@ -227,7 +227,8 @@ fun HomeScreen(model: AppModel, onOpen: (sn: String, tab: String, event: Recorde
                     drop()
                 }
             },
-            columns = GridCells.Adaptive(minSize = 300.dp),
+            // A phone on its side: smaller cards (three across) so a whole card fits the short height.
+            columns = GridCells.Adaptive(minSize = if (shortScreen()) 240.dp else 300.dp),
             contentPadding = PaddingValues(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 16.dp + LocalBottomClearance.current),
             horizontalArrangement = Arrangement.spacedBy(14.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -293,6 +294,9 @@ fun HomeScreen(model: AppModel, onOpen: (sn: String, tab: String, event: Recorde
         }
     }
 }
+
+@Composable
+private fun shortScreen(): Boolean = androidx.compose.ui.platform.LocalConfiguration.current.let { it.screenHeightDp < 480 && it.screenWidthDp > it.screenHeightDp }
 
 private fun summary(cams: List<Device>): String {
     if (cams.isEmpty()) return ""

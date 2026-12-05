@@ -106,29 +106,48 @@ fun EventsScreen(model: AppModel, onPlay: (RecordedEvent) -> Unit) {
         listKey = k
     }
 
-    Column(Modifier.fillMaxSize().background(C.bg).windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))) {
-        // Title and refresh.
-        Row(Modifier.fillMaxWidth().height(56.dp).padding(start = 20.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("Events", fontWeight = FontWeight.SemiBold, fontSize = 20.sp, color = C.text, modifier = Modifier.weight(1f))
-            IconButton(onClick = { model.loadEvents() }) { Icon(Ic.refresh, "Refresh", tint = C.text, modifier = Modifier.size(20.dp)) }
-        }
-        // Day: ‹ label ›, the label opens a calendar.
-        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+    androidx.compose.foundation.layout.BoxWithConstraints(
+        Modifier.fillMaxSize().background(C.bg).windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)),
+    ) {
+    // A phone on its side: title and day share one row so the list keeps most of the height.
+    val short = maxHeight < 480.dp
+    Column(Modifier.fillMaxSize().wrapContentWidth(Alignment.CenterHorizontally).widthIn(max = 744.dp)) {
+        val dayPicker: @Composable () -> Unit = {
             IconButton(onClick = { model.loadEvents(st.day.minusDays(1)) }) { Icon(Ic.left, "Previous day", tint = C.text, modifier = Modifier.size(20.dp)) }
             Row(
-                Modifier.clip(RoundedCornerShape(10.dp)).clickable { picking = true }.padding(horizontal = 10.dp, vertical = 8.dp),
+                Modifier.clip(RoundedCornerShape(10.dp)).clickable { picking = true }.padding(horizontal = 10.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Icon(Ic.calendar, null, tint = C.muted, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(8.dp))
-                Text(dayTitle(st.day), color = C.text, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                Text(dayTitle(st.day), color = C.text, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, maxLines = 1)
             }
             val canNext = st.day < LocalDate.now()
             IconButton(onClick = { if (canNext) model.loadEvents(st.day.plusDays(1)) }, enabled = canNext) {
                 Icon(Ic.right, "Next day", tint = if (canNext) C.text else C.line, modifier = Modifier.size(20.dp))
             }
-            Spacer(Modifier.weight(1f))
-            if (shown != null) Text(plural(shown.size, "event"), color = C.muted, fontSize = 12.sp, modifier = Modifier.padding(end = 12.dp))
+        }
+        if (short) {
+            Row(Modifier.fillMaxWidth().height(56.dp).padding(start = 20.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("Events", fontWeight = FontWeight.SemiBold, fontSize = 20.sp, color = C.text)
+                Spacer(Modifier.width(12.dp))
+                dayPicker()
+                Spacer(Modifier.weight(1f))
+                if (shown != null) Text(plural(shown.size, "event"), color = C.muted, fontSize = 12.sp, maxLines = 1)
+                IconButton(onClick = { model.loadEvents() }) { Icon(Ic.refresh, "Refresh", tint = C.text, modifier = Modifier.size(20.dp)) }
+            }
+        } else {
+            // Title and refresh.
+            Row(Modifier.fillMaxWidth().height(56.dp).padding(start = 20.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("Events", fontWeight = FontWeight.SemiBold, fontSize = 20.sp, color = C.text, modifier = Modifier.weight(1f))
+                IconButton(onClick = { model.loadEvents() }) { Icon(Ic.refresh, "Refresh", tint = C.text, modifier = Modifier.size(20.dp)) }
+            }
+            // Day: ‹ label ›, the label opens a calendar.
+            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                dayPicker()
+                Spacer(Modifier.weight(1f))
+                if (shown != null) Text(plural(shown.size, "event"), color = C.muted, fontSize = 12.sp, maxLines = 1, modifier = Modifier.padding(end = 12.dp))
+            }
         }
         // Filters: camera (menu), then what was detected.
         LazyRow(
@@ -174,7 +193,7 @@ fun EventsScreen(model: AppModel, onPlay: (RecordedEvent) -> Unit) {
                     contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 16.dp + LocalBottomClearance.current),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
-                    modifier = Modifier.fillMaxSize().wrapContentWidth(Alignment.CenterHorizontally).widthIn(max = 720.dp),
+                    modifier = Modifier.fillMaxSize(),
                 ) {
                     // Grouped by hour: "5 PM".
                     var lastHour = -1
@@ -193,16 +212,20 @@ fun EventsScreen(model: AppModel, onPlay: (RecordedEvent) -> Unit) {
             if (st.error != null && all != null) {
                 Text(
                     "Couldn't refresh: ${st.error}", color = C.text, fontSize = 12.sp,
-                    modifier = Modifier.align(Alignment.BottomCenter).padding(16.dp).background(C.panel2, RoundedCornerShape(10.dp)).padding(horizontal = 12.dp, vertical = 8.dp),
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 16.dp + LocalBottomClearance.current)
+                        .background(C.panel2, RoundedCornerShape(10.dp)).padding(horizontal = 12.dp, vertical = 8.dp),
                 )
             }
         }
     }
+    }
 
     if (picking) {
         val zone = ZoneOffset.UTC
+        val tall = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp >= 560
         val state = rememberDatePickerState(
             initialSelectedDateMillis = st.day.atStartOfDay(zone).toInstant().toEpochMilli(),
+            initialDisplayMode = if (tall) androidx.compose.material3.DisplayMode.Picker else androidx.compose.material3.DisplayMode.Input,
             selectableDates = object : SelectableDates {
                 override fun isSelectableDate(utcTimeMillis: Long) = Instant.ofEpochMilli(utcTimeMillis).atZone(zone).toLocalDate() <= LocalDate.now()
                 override fun isSelectableYear(year: Int) = year <= LocalDate.now().year

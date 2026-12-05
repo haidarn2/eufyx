@@ -50,6 +50,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -120,6 +121,9 @@ fun PlayerScreen(
         val playback = ctl.tab == "playback"
         val chrome = !pinching
         val narrow = maxWidth < 560.dp
+        val tiny = maxWidth < 420.dp
+        val boxH = maxHeight
+        val boxW = maxWidth
 
         Row(Modifier.fillMaxSize()) {
             Box(Modifier.weight(1f).fillMaxHeight()) {
@@ -142,7 +146,7 @@ fun PlayerScreen(
                                     Icon(Ic.back, "Back", tint = Color.White, modifier = Modifier.size(20.dp))
                                 }
                                 Text(ctl.device?.name ?: sn, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-                                RouteBadge(ctl.route, Modifier.padding(start = 8.dp).clip(RoundedCornerShape(12.dp)).clickable { stats = !stats })
+                                RouteBadge(ctl.route, Modifier.padding(start = 8.dp).clip(RoundedCornerShape(12.dp)).clickable { stats = !stats }, iconOnly = tiny)
                             }
                             Spacer(Modifier.width(8.dp))
                         }
@@ -159,7 +163,8 @@ fun PlayerScreen(
                 }
                 if (stats && chrome) StatsPanel(
                     ctl, st,
-                    Modifier.align(Alignment.TopStart).windowInsetsPadding(WindowInsets.displayCutout).padding(start = 6.dp, top = 64.dp),
+                    Modifier.align(Alignment.TopStart).windowInsetsPadding(WindowInsets.displayCutout).padding(start = 6.dp, top = 64.dp)
+                        .width(minOf(320.dp, boxW - 12.dp)).heightIn(max = boxH - 64.dp - (if (playback) 118.dp else 12.dp)),
                 ) { stats = false }
                 ctl.message?.let {
                     Text(it, color = Color.White, fontSize = 13.sp, modifier = Modifier.align(Alignment.TopCenter).padding(top = 72.dp)
@@ -175,18 +180,18 @@ fun PlayerScreen(
                         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(start = 4.dp)) {
                             Text(playClock(ctl, st), color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                             Spacer(Modifier.width(8.dp))
-                            Text("‹", color = Color.White, fontSize = 18.sp, modifier = Modifier.clickable { ctl.setDay(ctl.day.minusDays(1), auto = "latest") }.padding(horizontal = 6.dp))
-                            Text(dayLabel(ctl.day), color = Color(0xCCFFFFFF), fontSize = 12.sp)
-                            if (!ctl.isToday()) Text("›", color = Color.White, fontSize = 18.sp, modifier = Modifier.clickable { ctl.setDay(ctl.day.plusDays(1), auto = "latest") }.padding(horizontal = 6.dp))
+                            SmallIcon(Ic.left, "Previous day", small = true) { ctl.setDay(ctl.day.minusDays(1), auto = "latest") }
+                            Text(dayLabel(ctl.day), color = Color(0xCCFFFFFF), fontSize = 12.sp, maxLines = 1)
+                            if (!ctl.isToday()) SmallIcon(Ic.right, "Next day", small = true) { ctl.setDay(ctl.day.plusDays(1), auto = "latest") }
                             if (ctl.loading) CircularProgressIndicator(Modifier.padding(start = 8.dp).size(12.dp), strokeWidth = 2.dp, color = Color.White)
                             Spacer(Modifier.weight(1f))
                             if (ctl.mode != "clip") {
                                 val speeds = listOf(1, 2, 4, 8, 16)
                                 Text(
                                     "${ctl.speed}×", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 12.sp,
-                                    modifier = Modifier.clip(RoundedCornerShape(12.dp)).background(Color(0x55FFFFFF))
+                                    modifier = Modifier.clip(RoundedCornerShape(50)).background(Color(0x55FFFFFF))
                                         .clickable { ctl.changeSpeed(speeds[(speeds.indexOf(ctl.speed) + 1) % speeds.size]) }
-                                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                                        .padding(horizontal = 12.dp, vertical = 7.dp),
                                 )
                             }
                         }
@@ -203,10 +208,32 @@ fun PlayerScreen(
                     }
                 }
                 if (!playback && chrome && ctl.device?.hasPtz == true) {
-                    Box(
-                        Modifier.align(Alignment.BottomEnd).windowInsetsPadding(WindowInsets.displayCutout).padding(14.dp)
-                            .background(Color(0x99000000), RoundedCornerShape(14.dp)).padding(horizontal = 10.dp),
-                    ) { PtzPad(ctl) }
+                    // Open by default where there's room for it beside the picture; on a phone it folds into one
+                    // button so it doesn't sit over a third of the view.
+                    val roomy = boxW >= 600.dp && boxH >= 520.dp
+                    var ptzOpen by rememberSaveable(roomy) { mutableStateOf(roomy) }
+                    Box(Modifier.align(Alignment.BottomEnd).windowInsetsPadding(WindowInsets.displayCutout).padding(14.dp)) {
+                        androidx.compose.animation.AnimatedContent(
+                            ptzOpen, label = "ptz",
+                            transitionSpec = {
+                                (androidx.compose.animation.fadeIn() + androidx.compose.animation.scaleIn(initialScale = 0.85f, transformOrigin = androidx.compose.ui.graphics.TransformOrigin(1f, 1f))) togetherWith
+                                    (androidx.compose.animation.fadeOut() + androidx.compose.animation.scaleOut(targetScale = 0.85f, transformOrigin = androidx.compose.ui.graphics.TransformOrigin(1f, 1f)))
+                            },
+                            contentAlignment = Alignment.BottomEnd,
+                        ) { open ->
+                            if (open) Box(Modifier.background(Color(0x99000000), RoundedCornerShape(14.dp)).padding(horizontal = 10.dp)) {
+                                PtzPad(ctl)
+                                Box(
+                                    Modifier.align(Alignment.TopEnd).padding(top = 4.dp).size(32.dp).clip(CircleShape).clickable { ptzOpen = false },
+                                    contentAlignment = Alignment.Center,
+                                ) { Icon(Ic.close, "Hide pan and tilt", tint = Color(0xB3FFFFFF), modifier = Modifier.size(14.dp)) }
+                            } else Box(
+                                Modifier.size(52.dp).clip(CircleShape).background(Color(0x99000000)).border(1.dp, Color(0x33FFFFFF), CircleShape)
+                                    .clickable { ptzOpen = true },
+                                contentAlignment = Alignment.Center,
+                            ) { Icon(Ic.target, "Pan and tilt", tint = Color.White, modifier = Modifier.size(24.dp)) }
+                        }
+                    }
                 }
             }
         }
@@ -300,12 +327,12 @@ private fun StatsPanel(ctl: PlayerController, st: StreamPlayer.State, modifier: 
         else -> "Not connected" to Color(0xFF8A92A3)
     }
     Column(
-        modifier.width(320.dp).clip(RoundedCornerShape(16.dp)).background(Color(0xC0101318))
-            .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(16.dp)).padding(14.dp),
+        modifier.clip(RoundedCornerShape(16.dp)).background(Color(0xC0101318))
+            .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(16.dp)).verticalScroll(rememberScrollState()).padding(14.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("Connection", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp, modifier = Modifier.weight(1f))
-            Box(Modifier.size(28.dp).clip(CircleShape).clickable(onClick = onClose), contentAlignment = Alignment.Center) {
+            Box(Modifier.size(36.dp).clip(CircleShape).clickable(onClick = onClose), contentAlignment = Alignment.Center) {
                 Icon(Ic.close, "Close", tint = Color(0xB3FFFFFF), modifier = Modifier.size(16.dp))
             }
         }
@@ -367,9 +394,9 @@ private fun Graph(label: String, value: String, data: FloatArray, count: Int, co
 }
 
 @Composable
-private fun SmallIcon(icon: ImageVector, desc: String, onClick: () -> Unit) {
-    Box(Modifier.size(36.dp).clip(CircleShape).clickable(onClick = onClick), contentAlignment = Alignment.Center) {
-        Icon(icon, desc, tint = Color.White, modifier = Modifier.size(18.dp))
+private fun SmallIcon(icon: ImageVector, desc: String, small: Boolean = false, onClick: () -> Unit) {
+    Box(Modifier.size(if (small) 32.dp else 40.dp).clip(CircleShape).clickable(onClick = onClick), contentAlignment = Alignment.Center) {
+        Icon(icon, desc, tint = Color.White, modifier = Modifier.size(if (small) 16.dp else 18.dp))
     }
 }
 
@@ -516,9 +543,10 @@ private fun SwitchingOverlay(kind: String, stage: dev.eufyfix.core.api.ConnectSt
         "ethernet" -> Ic.globe to "Switching to Ethernet"
         else -> Ic.globe to "Switching networks"
     }
-    Box(Modifier.fillMaxSize().background(Color(0xA6000000)), contentAlignment = Alignment.Center) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Box(Modifier.size(96.dp), contentAlignment = Alignment.Center) {
+    androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize().background(Color(0xA6000000)), contentAlignment = Alignment.Center) {
+        val short = maxHeight < 440.dp
+        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(top = if (short) 40.dp else 0.dp)) {
+            if (!short) Box(Modifier.size(96.dp), contentAlignment = Alignment.Center) {
                 // Two rings expanding out of the icon, half a cycle apart.
                 for (phase in listOf(0f, 0.5f)) {
                     val p = (pulse + phase) % 1f
