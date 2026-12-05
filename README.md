@@ -13,6 +13,12 @@ Sign in on the page. eufy may ask for a captcha or an emailed 2FA code the first
 session is cached in `.eufy-session.json` and restarts skip login. To log in automatically on start, copy
 `.env.example` to `.env` and fill it in.
 
+## Android app
+
+`android/` is a native Android port (Kotlin, Jetpack Compose, hardware video decoding). It can run on its
+own (signing in to eufy and talking to the HomeBase over the LAN) or use this server. See
+[android/README.md](android/README.md).
+
 ## How it works
 
 ```
