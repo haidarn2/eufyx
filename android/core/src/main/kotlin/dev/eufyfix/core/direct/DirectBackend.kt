@@ -198,6 +198,21 @@ class DirectBackend(
         )
     }
 
+    override fun sessions(sn: String): List<dev.eufyfix.core.api.SessionInfo> {
+        val st = infos.firstOrNull { it.sn == sn }?.stationSn ?: sn
+        return stations.sessionsOf(st).sortedBy { it.createdAtMs }.map { s ->
+            dev.eufyfix.core.api.SessionInfo(
+                label = s.label, path = s.path, peer = s.peer?.let { "${it.address.hostAddress}:${it.port}" },
+                connectedAtMs = s.connectedAtMs, rttMs = s.rttMs, datagrams = s.rxDatagrams, bytes = s.rxBytes,
+                gaps = s.gapsSkipped, level2 = s.hasLevel2Key,
+            )
+        }
+    }
+
+    override suspend fun stationDetails(sn: String): dev.eufyfix.core.api.StationDetails = io { StationInfo.details(info(info(sn).stationSn)) }
+
+    override suspend fun storageInfo(sn: String, fresh: Boolean): dev.eufyfix.core.api.StorageInfo = io { StationInfo.storage(this, sn, fresh) }
+
     override fun connectStage(sn: String): dev.eufyfix.core.api.ConnectStage? {
         val st = infos.firstOrNull { it.sn == sn }?.stationSn ?: sn
         val (stage, path) = stations.connectStage(st) ?: return null

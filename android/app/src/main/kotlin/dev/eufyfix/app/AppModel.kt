@@ -418,4 +418,9 @@ class Settings(context: Context) {
     var cameraOrder: List<String>
         get() = prefs.getString("cameraOrder", "")?.split(',')?.filter { it.isNotBlank() } ?: emptyList()
         set(v) = prefs.edit().putString("cameraOrder", v.joinToString(",")).apply()
+
+    /** The "Other devices" order on the home screen (serials); empty = HomeBases first, then by kind and name. */
+    var otherOrder: List<String>
+        get() = prefs.getString("otherOrder", "")?.split(',')?.filter { it.isNotBlank() } ?: emptyList()
+        set(v) = prefs.edit().putString("otherOrder", v.joinToString(",")).apply()
 }

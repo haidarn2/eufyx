@@ -89,6 +89,68 @@ data class LinkStats(
     val gaps: Long,
 )
 
+/** One open P2P session to a station, for the HomeBase page. */
+data class SessionInfo(
+    /** What it's for, e.g. "1a2b" (control) or "1a2b/live". */
+    val label: String,
+    /** "LAN" | "direct" | "relay" | null (still connecting) */
+    val path: String?,
+    /** The station's address as this session reaches it ("host:port"; null before connecting). */
+    val peer: String?,
+    val connectedAtMs: Long,
+    val rttMs: Int?,
+    val datagrams: Long,
+    val bytes: Long,
+    val gaps: Long,
+    /** Whether the session holds the level-2 (AES-GCM) key. */
+    val level2: Boolean,
+)
+
+/** A station param as the cloud reports it. */
+data class StationParam(
+    val id: Int,
+    /** The SDK's name for it (null when unknown). */
+    val name: String?,
+    /** As text; JSON-encoded params decoded (base64 undone), secrets inside them masked. */
+    val value: String,
+    /** When the cloud last saw it change (epoch seconds), if it says. */
+    val updatedSec: Long?,
+)
+
+/** A station's cloud facts for the HomeBase page. Secrets (keys, passwords, P2P ids, account details) are left out. */
+data class StationDetails(
+    val sn: String,
+    /** The device record's fields, nested objects flattened as "a.b", values as text (params not included). */
+    val record: Map<String, String>,
+    val params: List<StationParam>,
+    /** The LAN address the app tries first (the freshest private IPv4 among the params, else the record's). */
+    val lanIp: String?,
+)
+
+/** One storage device in a station (sizes in MB as the station reports them). */
+data class StorageDisk(
+    /** "emmc" | "hdd" | "removable" */
+    val kind: String,
+    val totalMb: Double?,
+    /** Taken by recordings. */
+    val videoMb: Double?,
+    /** Space recordings can still use. */
+    val freeMb: Double?,
+    /** Kept for the system. */
+    val systemMb: Double?,
+    /** 1 or 2: healthy (eufy app's reading); other values: needs attention. */
+    val health: Int?,
+    val workStatus: Int?,
+    /** HDD: `parted_status` (1 ready, 0 no disk, 2 formatting, 7 bad, …). */
+    val partedStatus: Int?,
+    /** Drive model, when the station names it. */
+    val model: String?,
+    /** Every field the station sent for this disk, as text. */
+    val fields: Map<String, String>,
+)
+
+data class StorageInfo(val disks: List<StorageDisk>, /** the whole answer, flattened */ val raw: Map<String, String>)
+
 /**
  * How far reconnecting to a camera's station has got (since the last network switch).
  * `stage`: "looking" (LAN search / asking the lookup servers) | "punching" (has the HomeBase's address, trying a
@@ -143,6 +205,15 @@ interface EufyBackend : AutoCloseable {
 
     /** Progress of the newest connection to the camera's station since the last network switch (null: none yet). */
     fun connectStage(sn: String): ConnectStage? = null
+
+    /** The open P2P sessions to this device's station (empty when the backend can't tell). */
+    fun sessions(sn: String): List<SessionInfo> = emptyList()
+
+    /** A station's cloud record and params for the HomeBase page (null when the backend can't tell). Read-only. */
+    suspend fun stationDetails(sn: String): StationDetails? = null
+
+    /** A station's storage (eMMC / hard drive), asked over P2P (`fresh`: skip the 30 s cache). Read-only; null when not supported. */
+    suspend fun storageInfo(sn: String, fresh: Boolean = false): StorageInfo? = null
 
     /** One event's picture (the station keeps a snapshot in each event's folder); null if there's none. */
     suspend fun eventPicture(sn: String, eventId: String): Picture? = null

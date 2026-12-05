@@ -22,7 +22,9 @@ import dev.eufyfix.core.api.RecordedEvent
 
 private sealed interface Screen {
     data object Home : Screen
-    data class Player(val sn: String, val tab: String, val event: RecordedEvent?, val at: Long? = null) : Screen
+    /** `back`: where closing the player returns (home, or the HomeBase page it was opened from). `at`: start playback there (unix s). */
+    data class Player(val sn: String, val tab: String, val event: RecordedEvent?, val at: Long? = null, val back: Screen = Home) : Screen
+    data class HomeBase(val sn: String) : Screen
 }
 
 class MainActivity : ComponentActivity() {
@@ -113,11 +115,11 @@ class MainActivity : ComponentActivity() {
                     Screen.Home -> saved.SaveableStateProvider("main") {
                         dev.eufyfix.app.ui.MainTabs(
                             model, tab, onTab = { tab = it },
-                            onOpen = { sn, t, ev -> screen = Screen.Player(sn, t, ev) },
+                            onOpen = { sn, t, ev -> screen = if (t == "homebase") Screen.HomeBase(sn) else Screen.Player(sn, t, ev) },
                         )
                     }
                     is Screen.Player -> PlayerScreen(
-                        model, s.sn, s.tab, s.event, at = s.at, onClose = { screen = Screen.Home },
+                        model, s.sn, s.tab, s.event, at = s.at, onClose = { screen = s.back },
                         onEvents = { sn, day ->
                             model.eventsCamera = sn
                             model.loadEvents(day)
@@ -125,6 +127,15 @@ class MainActivity : ComponentActivity() {
                             screen = Screen.Home
                         },
                     )
+                    // Its scroll position outlives a trip to a camera's player and back.
+                    is Screen.HomeBase -> saved.SaveableStateProvider("homebase:${s.sn}") {
+                        dev.eufyfix.app.ui.HomeBaseScreen(
+                            model, s.sn,
+                            // Opened again later, it starts from the top.
+                            onClose = { saved.removeState("homebase:${s.sn}"); screen = Screen.Home },
+                            onOpenCamera = { cam, t -> screen = Screen.Player(cam, t, null, back = s) },
+                        )
+                    }
                 }
             }
         }
