@@ -54,8 +54,8 @@ internal object EventPlayback {
         val t0 = System.currentTimeMillis()
         val done = CompletableDeferred<Throwable?>()
         val assembler = AccessUnitAssembler(CHUNK)
-        var received = false
-        var lastFrameAt = t0
+        val receivedFlag = java.util.concurrent.atomic.AtomicBoolean(false)
+        val lastFrame = java.util.concurrent.atomic.AtomicLong(t0)
         var codec = VideoCodec.H264
         var params: AnnexB.ParamSets? = null
         var lastTs = 0L
@@ -64,13 +64,13 @@ internal object EventPlayback {
         val l: (P2PFrame) -> Unit = l@{ f ->
             if (done.isCompleted) return@l
             when (f.commandId) {
-                Cmd.DOWNLOAD_VIDEO -> if (f.channel == channel && f.dataType == 0 && !received && f.data.size >= 4 && f.data.i32le(0) == MISSING)
+                Cmd.DOWNLOAD_VIDEO -> if (f.channel == channel && f.dataType == 0 && !receivedFlag.get() && f.data.size >= 4 && f.data.i32le(0) == MISSING)
                     done.complete(NoSuchElementException("the station holds no recording at that path"))
                 Cmd.DOWNLOAD_FINISH -> if (f.channel == channel || f.channel == 255) done.complete(null)
                 Cmd.VIDEO_FRAME, Cmd.AUDIO_FRAME -> {
                     if (f.channel != channel || f.dataType != P2PWire.DT_BINARY) return@l
-                    received = true
-                    lastFrameAt = System.currentTimeMillis()
+                    receivedFlag.set(true)
+                    lastFrame.set(System.currentTimeMillis())
                     if (closed()) return@l
                     val raw = f.raw
                     if (f.commandId == Cmd.VIDEO_FRAME) {
@@ -99,7 +99,11 @@ internal object EventPlayback {
             session.sendStringPair(Cmd.DOWNLOAD_VIDEO, path, session.adminUserId, channel)
             while (!done.isCompleted) {
                 delay(250)
+                // Closed (backed out, another clip): stop waiting so the station's queue is free for the next read.
+                if (closed()) { done.complete(null); break }
                 val now = System.currentTimeMillis()
+                val received = receivedFlag.get()
+                val lastFrameAt = lastFrame.get()
                 if (!received && now - t0 > FIRST_FRAME_WAIT_MS) done.complete(IllegalStateException("the station sent nothing within ${FIRST_FRAME_WAIT_MS} ms"))
                 else if (received && now - lastFrameAt > IDLE_END_MS) done.complete(IllegalStateException("the recording transfer went quiet before its finish frame"))
                 if (!session.isConnected) done.complete(IllegalStateException("P2P session lost"))

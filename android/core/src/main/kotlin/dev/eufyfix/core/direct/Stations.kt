@@ -168,12 +168,17 @@ internal class Stations(
     }
 
     /** Open a spare media session for the station in the background (no-op when one is ready). */
+    private val spareStarting = ConcurrentHashMap.newKeySet<String>()
+
     fun prepareSpare(addr: StationAddr) {
         if (spares.containsKey(addr.sn)) return
+        // One at a time per station (a start and a handover right after it would otherwise open two).
+        if (!spareStarting.add(addr.sn)) return
         scope.launch {
             try {
                 val s = openMedia(addr, "${addr.sn.takeLast(4)}/spare", spare = true)
                 val prev = spares.putIfAbsent(addr.sn, Spare(s, System.currentTimeMillis()))
+                spareStarting.remove(addr.sn)
                 if (prev != null) s.close("a spare already exists")
                 else {
                     kotlinx.coroutines.delay(SPARE_TTL_MS)
@@ -183,6 +188,8 @@ internal class Stations(
             } catch (e: kotlinx.coroutines.CancellationException) {
             } catch (e: Exception) {
                 log("[stations] spare session failed: ${e.message}")
+            } finally {
+                spareStarting.remove(addr.sn)
             }
         }
     }
@@ -223,6 +230,8 @@ internal class Stations(
         control.clear()
         for (s in spares.values) s.session.close("backend closed")
         spares.clear()
+        // Media sessions too (a live stream's own close is scheduled on a scope that's going away).
+        for (s in open.toList()) s.close("backend closed")
         scope.cancel()
     }
 

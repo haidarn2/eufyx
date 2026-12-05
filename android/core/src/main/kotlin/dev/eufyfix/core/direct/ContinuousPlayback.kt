@@ -40,11 +40,11 @@ internal object ContinuousPlayback {
     private const val NO_FOOTAGE_MS = 12_000L
     private const val IDLE_END_MS = 15_000L
     private const val HISTORY_MS = 45_000L
-    private const val HISTORY_BYTES = 80L * 1024 * 1024
+    private const val HISTORY_BYTES = 32L * 1024 * 1024
     private const val PRE_ROLL_S = 2
     /** Footage kept from places a seek left, so going back there is instant (count, total bytes, per place). */
     private const val CACHE_SEGMENTS = 6
-    private const val CACHE_BYTES = 48L * 1024 * 1024
+    private const val CACHE_BYTES = 24L * 1024 * 1024
     private const val SEGMENT_BYTES = 16L * 1024 * 1024
 
     /** stationSn → the playback running there (the station serves one at a time). */
@@ -172,8 +172,12 @@ internal object ContinuousPlayback {
         private var firstMs: Long? = null
         private var assembler = AccessUnitAssembler(AccessUnitAssembler.HB3_CHUNK) { statDropped++ }
         private val tick: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "pb-tick").apply { isDaemon = true } }
-        @Volatile private var stopped = false
+        private val stoppedFlag = java.util.concurrent.atomic.AtomicBoolean(false)
+        private val stopped get() = stoppedFlag.get()
         private val listener: (P2PFrame) -> Unit = { f -> onData(f) }
+        private val closeListener: () -> Unit = { stop(IllegalStateException("P2P session lost"), notify = true) }
+        /** Serialises emitting released frames with a seek's flush (taken before [lock], never inside it). */
+        private val emitLock = Any()
 
         private fun feedFor() = if (speed >= 16) 8 else if (speed == 1 && wantAudio) 1 else 2
         private fun gapMs() = if (feed >= 8 || speed >= 16) 30_000L else 3_000L
@@ -184,7 +188,7 @@ internal object ContinuousPlayback {
         fun start(fromMs: Long) {
             active.put(stationSn, this)?.let { if (it !== this) it.stop(IllegalStateException("another 24/7 playback started on this HomeBase"), notify = true) }
             session.frameListeners += listener
-            session.closeListeners += { stop(IllegalStateException("P2P session lost"), notify = true) }
+            session.closeListeners += closeListener
             synchronized(lock) { startFeed(fromMs, seek = true) }
             tick.scheduleWithFixedDelay({ onTick() }, 8, 8, TimeUnit.MILLISECONDS)
         }
@@ -317,12 +321,14 @@ internal object ContinuousPlayback {
             while (history.isNotEmpty() && (history[0].ts < it.ts - HISTORY_MS || historyBytes > HISTORY_BYTES)) historyBytes -= history.removeAt(0).data.size
         }
 
+        private val out = ArrayList<Item>() // tick thread only
+
         private fun onTick() {
             if (stopped) return
-            val out = ArrayList<Item>()
+            out.clear()
             var end: Throwable? = null
             var ended = false
-            try {
+            try { synchronized(emitLock) {
                 synchronized(lock) {
                     val now = System.currentTimeMillis()
                     var released = 0
@@ -351,7 +357,7 @@ internal object ContinuousPlayback {
                     if (it.video) sink.onVideo(it.codec, it.key, it.ts, it.width, it.height, it.data)
                     else sink.onAudio(it.ts, it.data, AudioCodec.AAC_LC)
                 }
-            } catch (e: Throwable) {
+            } } catch (e: Throwable) {
                 log("$tag tick failed: $e")
             }
             if (ended) stop(end, notify = true)
@@ -368,7 +374,11 @@ internal object ContinuousPlayback {
         }
 
         fun seek(t: Long, hold: Boolean) {
-            if (t >= System.currentTimeMillis()) return
+            if (stopped || t >= System.currentTimeMillis()) return
+            synchronized(emitLock) { seekLocked(t, hold) }
+        }
+
+        private fun seekLocked(t: Long, hold: Boolean) {
             var flush = false
             synchronized(lock) {
                 flush = true
@@ -447,20 +457,24 @@ internal object ContinuousPlayback {
         }
 
         fun setSpeed(v: Int) = synchronized(lock) {
-            if (v in SPEEDS && v != speed) { speed = v; anchored = false; refeed() }
+            if (!stopped && v in SPEEDS && v != speed) { speed = v; anchored = false; refeed() }
         }
 
-        fun setAudio(on: Boolean) = synchronized(lock) { wantAudio = on; refeed() }
+        fun setAudio(on: Boolean) = synchronized(lock) { if (!stopped) { wantAudio = on; refeed() } }
         fun pause() = synchronized(lock) { paused = true; userPaused = true }
-        fun resume() = synchronized(lock) { userPaused = false; paused = false; anchored = false }
+        fun resume() = synchronized(lock) { if (!stopped) { userPaused = false; paused = false; anchored = false } }
 
         fun stop(error: Throwable?, notify: Boolean) {
-            if (stopped) return
-            stopped = true
+            if (!stoppedFlag.compareAndSet(false, true)) return
             tick.shutdown()
             session.frameListeners -= listener
+            session.closeListeners -= closeListener
             active.remove(stationSn, this)
-            synchronized(lock) { halt() }
+            synchronized(lock) {
+                halt()
+                // Let go of the footage now (the handle may outlive us).
+                queue = ArrayList(); history = ArrayList(); historyBytes = 0; segments.clear()
+            }
             log("$tag stopped after ${(System.currentTimeMillis() - t0) / 1000} s: first frame $firstMs ms, $statVideo video, $statAudio audio, $statDropped dropped, $statFeeds feeds${error?.let { ", ${it.message}" } ?: ""}")
             if (notify) try { sink.onEnd(error) } catch (_: Exception) {}
         }

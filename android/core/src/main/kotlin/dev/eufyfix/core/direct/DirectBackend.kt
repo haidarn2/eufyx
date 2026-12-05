@@ -296,6 +296,7 @@ class DirectBackend(
 
     override fun close() {
         stations.closeAll()
+        runCatching { db.close() }
         scope.cancel()
     }
 }

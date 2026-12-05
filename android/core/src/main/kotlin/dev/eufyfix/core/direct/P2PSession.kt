@@ -42,6 +42,8 @@ internal class P2PUnreachableException(message: String) : Exception(message)
  */
 object NetworkBinder {
     @Volatile var bind: ((DatagramSocket) -> Unit)? = null
+    /** Whether the phone is on mobile data (a carrier's 10.x address is no LAN to look for the HomeBase on). */
+    @Volatile var cellular: () -> Boolean = { false }
 
     internal fun pin(s: DatagramSocket) {
         try { bind?.invoke(s) } catch (_: Exception) {}
@@ -105,7 +107,7 @@ internal class P2PSession(
     val hasLevel2Key get() = level2Key != null
     @Volatile var gatewayCipherId: Int? = null
         private set
-    private var level2Negotiating = false
+    @Volatile private var level2Negotiating = false
     @Volatile private var lastPeerAnswerNs = 0L
     @Volatile var connectedAtMs = 0L
         private set
@@ -171,9 +173,15 @@ internal class P2PSession(
         val pkt = DatagramPacket(buf, buf.size)
         connectDeadlineNs = System.nanoTime() + 45_000_000_000L
         // No LAN to try (e.g. on mobile data): no reason to give it a head start.
-        cloudStartNs = System.nanoTime() + if (hasLanAddress()) CLOUD_DELAY_NS else 0L
+        cloudStartNs = System.nanoTime() + if (!NetworkBinder.cellular() && hasLanAddress()) CLOUD_DELAY_NS else 0L
+        var soTimeoutMs = 20
         try {
             while (!closed.get()) {
+                // Connected and nothing to retransmit or reorder: the next timer is the 5 s ping, so wake 5x a
+                // second instead of 50 (a stream's datagrams wake us anyway).
+                val idle = peer != null && reorder.all { it.isEmpty() } && synchronized(sendLock) { unacked.isEmpty() }
+                val want = if (idle) 200 else 20
+                if (want != soTimeoutMs) { soTimeoutMs = want; try { socket.soTimeout = want } catch (_: Exception) {} }
                 var got = false
                 try {
                     pkt.setData(buf, 0, buf.size)
@@ -490,6 +498,7 @@ internal class P2PSession(
         if (path == null) path = if (addr.address.isSiteLocalAddress || addr.address.isLinkLocalAddress) "LAN" else "direct"
         peer = addr
         connectedAtMs = System.currentTimeMillis()
+        lastPeerAnswerNs = System.nanoTime()
         log("[p2p $label] connected ($path) to ${if (path == "LAN") addr.address.hostAddress + ":" + addr.port else "a public address"} after ${System.currentTimeMillis() - createdAt} ms")
         sendCommand(Cmd.GATEWAYINFO)
         pingSentNs = System.nanoTime()
@@ -519,7 +528,8 @@ internal class P2PSession(
         val s = b.u16be(6)
         peer?.let { sendTo(it, P2PWire.frameMessage(P2PWire.ACK, P2PWire.ackPayload(b.u8(5), s))) }
         val prev = lastSeq[dataType]
-        val advance = if (prev < 0) 1 else (s - prev) and 0xffff
+        // Nothing seen yet: the station counts from 0, so an early later piece leaves a hole for 0..s-1.
+        val advance = if (prev < 0) (if (s < 64) s + 1 else 1) else (s - prev) and 0xffff
         if (advance == 0) return
         if (advance > 32768) {
             if (65536 - advance <= 1024) return // a stale retransmit
@@ -601,7 +611,7 @@ internal class P2PSession(
         while (len >= P2PWire.FRAME_HEADER && P2PWire.isFrameStart(b, off, len)) {
             val h = P2PWire.parseFrameHeader(b, off)
             val avail = len - P2PWire.FRAME_HEADER
-            if (h.bytesToRead < 0 || h.bytesToRead > 32 * 1024 * 1024) return
+            if (h.bytesToRead < 0 || h.bytesToRead > 8 * 1024 * 1024) return
             if (avail < h.bytesToRead) {
                 val buf = ByteArray(h.bytesToRead)
                 System.arraycopy(b, off + P2PWire.FRAME_HEADER, buf, 0, avail)
@@ -817,6 +827,10 @@ internal class P2PSession(
      */
     suspend fun readDatabase(table: String?, innerCmd: Int, query: Any?, timeoutMs: Long = 15_000): List<JsonElement> = dbLock.withLockCompat {
         if (level2Key == null) awaitLevel2(8_000)
+        // The last read timed out: its answer may still be on the way. Let it pass before asking again, or this
+        // read would take it for its own.
+        val quiet = dbTimedOutAt + 1_500 - System.currentTimeMillis()
+        if (quiet > 0) kotlinx.coroutines.delay(quiet)
         val done = CompletableDeferred<List<JsonElement>>()
         val acc = java.io.ByteArrayOutputStream()
         dbWaiter = { chunk ->
@@ -833,11 +847,19 @@ internal class P2PSession(
             if (query != null) inner["payload"] = query
             inner["transaction"] = System.currentTimeMillis().toString()
             sendDatabase(jsonString(linkedMapOf("account_id" to adminUserId, "cmd" to Cmd.DATABASE, "mChannel" to 255, "mValue3" to 0, "payload" to inner)), 255)
-            withTimeoutOrNull(timeoutMs) { done.await() } ?: throw IllegalStateException("$stationSn sent no complete $table")
+            withTimeoutOrNull(timeoutMs) { done.await() } ?: run {
+                dbTimedOutAt = System.currentTimeMillis()
+                throw IllegalStateException("$stationSn sent no complete $table")
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            if (!done.isCompleted) dbTimedOutAt = System.currentTimeMillis()
+            throw e
         } finally {
             dbWaiter = null
         }
     }
+
+    @Volatile private var dbTimedOutAt = 0L
 
     /** One stored image (CMD_DATABASE_IMAGE 1308): the answer is JSON `{file, content: base64}`. */
     suspend fun requestImage(file: String, timeoutMs: Long = 15_000): ByteArray {

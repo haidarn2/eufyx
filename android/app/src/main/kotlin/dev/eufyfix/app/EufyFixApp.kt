@@ -22,6 +22,11 @@ class EufyFixApp : Application() {
         // connects over a new network after a switch).
         val cm = getSystemService(android.net.ConnectivityManager::class.java)
         dev.eufyfix.core.direct.NetworkBinder.bind = { s -> cm?.activeNetwork?.bindSocket(s) }
+        dev.eufyfix.core.direct.NetworkBinder.cellular = {
+            val caps = cm?.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+            caps != null && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) &&
+                !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) && !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET)
+        }
         watchMainThread()
     }
 

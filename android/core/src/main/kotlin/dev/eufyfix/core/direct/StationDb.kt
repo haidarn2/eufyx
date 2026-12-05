@@ -2,6 +2,8 @@ package dev.eufyfix.core.direct
 
 import dev.eufyfix.core.api.Picture
 import dev.eufyfix.core.api.RecordedEvent
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.serialization.json.JsonElement
 import java.util.concurrent.ConcurrentHashMap
@@ -26,6 +28,26 @@ internal class StationDb(private val backend: DirectBackend) {
     }
     private val queues = ConcurrentHashMap<String, Mutex>()
 
+    /**
+     * Reads in flight, by what they read. A read runs in our own scope, so a caller that goes away (a day changed
+     * quickly, a row scrolled off) doesn't cut it short: an exchange abandoned mid-answer would hand its rows to the
+     * next read (the station's answers carry nothing to match them by). Callers asking for the same thing share it.
+     */
+    private val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
+    private val inflight = ConcurrentHashMap<String, kotlinx.coroutines.Deferred<Any?>>()
+
+    @Suppress("UNCHECKED_CAST")
+    private suspend fun <T> shared(key: String, block: suspend () -> T): T {
+        var created: kotlinx.coroutines.Deferred<Any?>? = null
+        val d = inflight.computeIfAbsent(key) {
+            scope.async(start = kotlinx.coroutines.CoroutineStart.LAZY) { block() }.also { created = it }
+        }
+        created?.let { c -> c.invokeOnCompletion { inflight.remove(key, c) }; c.start() }
+        return d.await() as T
+    }
+
+    fun close() = scope.cancel()
+
     suspend fun <T> queued(stationSn: String, block: suspend () -> T): T {
         val m = queues.getOrPut(stationSn) { Mutex() }
         m.lock()
@@ -41,8 +63,16 @@ internal class StationDb(private val backend: DirectBackend) {
         val stationSn = backend.info(sn).stationSn
         val key = "$stationSn|$day"
         val today = day == java.time.LocalDate.now().format(java.time.format.DateTimeFormatter.BASIC_ISO_DATE)
-        dayCache[key]?.let { if (!fresh && System.currentTimeMillis() - it.at < if (today) 30_000 else 600_000) return it.rows to it.crops }
+        val maxAge = if (today) 30_000 else 600_000
+        dayCache[key]?.let { if (!fresh && System.currentTimeMillis() - it.at < maxAge) return it.rows to it.crops }
+        val d = shared("day|$key|$fresh") { readDay(sn, stationSn, key, day, fresh, maxAge) }
+        return d.rows to d.crops
+    }
+
+    private suspend fun readDay(sn: String, stationSn: String, key: String, day: String, fresh: Boolean, maxAge: Int): Day {
         val groups = queued(stationSn) {
+            // Another read may have filled it while this one waited its turn.
+            dayCache[key]?.let { if (!fresh && System.currentTimeMillis() - it.at < maxAge) return@queued null }
             backend.controlSession(sn).readDatabase(
                 "history_record_info", ALBUM_QUERY,
                 linkedMapOf(
@@ -51,11 +81,11 @@ internal class StationDb(private val backend: DirectBackend) {
                 ),
                 timeoutMs = 30_000,
             )
-        }
+        } ?: return dayCache.getValue(key)
         fun table(name: String) = groups.firstOrNull { it["table_name"].str == name }?.get("payload").arr ?: emptyList()
         val d = Day(System.currentTimeMillis(), table("history_record_info"), table("record_crop_picture_info"))
         dayCache[key] = d
-        return d.rows to d.crops
+        return d
     }
 
     suspend fun events(sn: String, day: String): List<RecordedEvent> {
@@ -69,7 +99,8 @@ internal class StationDb(private val backend: DirectBackend) {
         return rows.asSequence()
             .filter { r ->
                 r["device_sn"].str == sn && PATH_RE.matches(r["storage_path"].str ?: "") &&
-                    (r["end_time"].str ?: "").let { it.isNotEmpty() && !it.startsWith("0000") }
+                    (r["end_time"].str ?: "").let { it.isNotEmpty() && !it.startsWith("0000") } &&
+                    !r["start_time"].str.isNullOrEmpty()
             }
             .map { r ->
                 val id = recordId(r)
@@ -77,6 +108,7 @@ internal class StationDb(private val backend: DirectBackend) {
                 val end = r["end_time"].str!!
                 RecordedEvent(id, sn, start, end, secOfDay(start), secOfDay(end), detectionTypes(detected[id] ?: 0))
             }
+            .distinctBy { it.id }
             .sortedBy { it.start }
             .toList()
     }
@@ -92,18 +124,23 @@ internal class StationDb(private val backend: DirectBackend) {
         val stationSn = backend.info(sn).stationSn
         var hit = thumbPaths[stationSn]
         if (hit == null || System.currentTimeMillis() - hit.first > 20_000) {
-            val rows = queued(stationSn) { backend.controlSession(sn).readDatabase("history_record_info", EVENT_COUNT_QUERY, emptyMap<String, Any>(), 15_000) }
-            val m = HashMap<String, String>()
-            for (r in rows) {
-                val dsn = r["device_sn"].str ?: continue
-                r["payload"]["crop_hb3_path"].str?.let { m[dsn] = it }
+            hit = shared("thumbs|$stationSn") {
+                queued(stationSn) {
+                    thumbPaths[stationSn]?.takeIf { System.currentTimeMillis() - it.first <= 20_000 } ?: run {
+                        val rows = backend.controlSession(sn).readDatabase("history_record_info", EVENT_COUNT_QUERY, emptyMap<String, Any>(), 15_000)
+                        val m = HashMap<String, String>()
+                        for (r in rows) {
+                            val dsn = r["device_sn"].str ?: continue
+                            r["payload"]["crop_hb3_path"].str?.let { m[dsn] = it }
+                        }
+                        (System.currentTimeMillis() to m).also { thumbPaths[stationSn] = it }
+                    }
+                }
             }
-            hit = System.currentTimeMillis() to m
-            thumbPaths[stationSn] = hit
         }
         val file = hit.second[sn] ?: return null
         if (!THUMB_RE.matches(file)) return null
-        val jpeg = synchronized(images) { images[file] } ?: queued(stationSn) { backend.controlSession(sn).requestImage(file) }.also {
+        val jpeg = synchronized(images) { images[file] } ?: shared("img|$file") { queued(stationSn) { backend.controlSession(sn).requestImage(file) } }.also {
             synchronized(images) { images[file] = it }
         }
         val m = Regex("/(\\d{4})(\\d{2})(\\d{2})(\\d{2})(\\d{2})(\\d{2})/[^/]+$").find(file)
@@ -130,7 +167,7 @@ internal class StationDb(private val backend: DirectBackend) {
         noPicture[file]?.let { if (System.currentTimeMillis() - it < 600_000) return null }
         val stationSn = backend.info(sn).stationSn
         val jpeg = synchronized(images) { images[file] } ?: try {
-            queued(stationSn) { backend.controlSession(sn).requestImage(file, timeoutMs = 6_000) }
+            shared("img|$file") { queued(stationSn) { backend.controlSession(sn).requestImage(file, timeoutMs = 6_000) } }
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {

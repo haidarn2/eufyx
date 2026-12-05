@@ -39,7 +39,8 @@ internal class LiveStream(
     private var height = 0
     @Volatile private var lastMediaAt = 0L
     @Volatile private var flowing = false
-    @Volatile private var stopped = false
+    private val stoppedFlag = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val stopped get() = stoppedFlag.get()
     private val timer = Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "live-ka-$channel").apply { isDaemon = true } }
     private var ka: ScheduledFuture<*>? = null
     val startedAt = System.currentTimeMillis()
@@ -67,16 +68,19 @@ internal class LiveStream(
     }
 
     private var lastStartAt = 0L
+    /** Since when we've been waiting for media: the start, or the last re-assert after a stall. */
+    private var awaitingSince = startedAt
 
     private fun tick() {
         if (stopped) return
         val now = System.currentTimeMillis()
         if (!flowing) {
             if (now - lastStartAt >= 3000) sendStart()
-            if (now - startedAt > 25_000) finish(IllegalStateException("the camera sent no video"))
+            if (now - awaitingSince > 25_000) finish(IllegalStateException("the camera sent no video"))
         } else if (now - lastMediaAt > 6000) {
             log("[live ch$channel] no media for ${now - lastMediaAt} ms: re-asserting the stream")
             flowing = false
+            awaitingSince = now
             sendStart()
         }
         if (!session.isConnected) finish(IllegalStateException("P2P session lost"))
@@ -212,8 +216,8 @@ internal class LiveStream(
     }
 
     private fun finish(error: Throwable?, notify: Boolean = true) {
-        if (stopped) return
-        stopped = true
+        // From the tick thread, the pump (session closed) or the app: only the first one ends it.
+        if (!stoppedFlag.compareAndSet(false, true)) return
         ka?.cancel(false)
         timer.shutdown()
         session.frameListeners -= frameListener
