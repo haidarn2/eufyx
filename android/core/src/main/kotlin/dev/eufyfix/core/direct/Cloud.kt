@@ -71,7 +71,7 @@ class EufyCloud(
         return linkedMapOf(
             "app-name" to "eufy_mega", "app-version" to v, "app_version" to v,
             "os-type" to "android", "os_type" to "android", "os-version" to "36", "os_version" to "36",
-            "phone-model" to model, "phone_model" to model, "model-type" to "PHONE",
+            "phone-model" to model, "phone_model" to model, "model-type" to (s?.modelType ?: "PHONE"),
             "country" to country, "ab_code" to country, "openudid" to (s?.openudid ?: ""),
             "language" to "en", "test-flag" to "false", "user-agent" to "ktor-client",
             "accept" to "application/json", "accept-charset" to "UTF-8",
@@ -285,13 +285,18 @@ class EufyCloud(
                 else -> "us-pr"
             }.also { loginRegion = it }
         }
-        // A provisional identity so the key exchange + signed call carry consistent headers.
-        val identity = session ?: EufySession(
+        // A provisional identity so the key exchange + signed call carry consistent headers. A first step (email +
+        // password) always starts a fresh one; the captcha and code steps continue with it. The device id is random
+        // per sign-in, NOT the SDK's md5(email), which other SDK clients (the eufy-fix server) share.
+        val firstStep = captchaId == null && answer == null && verifyCode == null
+        val identity = session?.takeIf { !firstStep } ?: EufySession(
             userId = "", accountUserId = "", authToken = "", geoKey = null, region = region, countryCode = cc,
-            estimatedDomain = "mega-$region.eufy.com", // A random device id per sign-in, NOT the SDK's md5(email): eufy keeps one session per account and
-            // device id, so sharing the PC server's id would make each sign-in kick the other out.
+            estimatedDomain = "mega-$region.eufy.com",
             openudid = java.util.UUID.randomUUID().toString().replace("-", "").substring(0, 16),
-            phoneModel = "SM-S918B", mediaUserAgent = null, shareKey = "", keyIdent = "", tokenExpiresAt = 0,
+            // The tablet slot (eufy: two phones + one tablet + one web portal per account), so this app doesn't
+            // sign the eufy app (a phone) or the eufy-fix server (a phone) out.
+            phoneModel = "SM-X910", mediaUserAgent = null, shareKey = "", keyIdent = "", tokenExpiresAt = 0,
+            modelType = "PAD",
         )
         session = identity.copy(region = region)
         val ec = Crypto.generateEc()

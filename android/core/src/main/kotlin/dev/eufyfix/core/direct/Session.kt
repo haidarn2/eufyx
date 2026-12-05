@@ -27,6 +27,12 @@ data class EufySession(
     /** Unix seconds; 0 = unknown. */
     val tokenExpiresAt: Long,
     val savedAt: Long = System.currentTimeMillis(),
+    /**
+     * The client kind the token was issued to (`model-type` header): eufy lets one account be signed in on two
+     * phones, one tablet and one web portal at once, so this decides whose slot a sign-in takes. Sessions
+     * without it (older ones, the Node server's) are PHONE.
+     */
+    val modelType: String = "PHONE",
 ) {
     /** The SDK's `isSessionValid` (5-minute skew). */
     fun isUsable(nowMs: Long = System.currentTimeMillis(), skewSec: Long = 300): Boolean {
@@ -40,6 +46,7 @@ data class EufySession(
             "region" to region, "countryCode" to countryCode, "estimatedDomain" to estimatedDomain,
             "openudid" to openudid, "phoneModel" to phoneModel, "mediaUserAgent" to mediaUserAgent,
             "shareKey" to shareKey, "keyIdent" to keyIdent, "tokenExpiresAt" to tokenExpiresAt, "savedAt" to savedAt,
+            "modelType" to modelType,
         ),
     )
 
@@ -64,6 +71,7 @@ data class EufySession(
                 keyIdent = s("keyIdent"),
                 tokenExpiresAt = j["tokenExpiresAt"].long ?: 0,
                 savedAt = j["savedAt"].long ?: 0,
+                modelType = j["modelType"].str ?: "PHONE",
             )
         }
     }
