@@ -1,0 +1,396 @@
+package dev.eufyfix.core.direct
+
+import dev.eufyfix.core.api.AudioCodec
+import dev.eufyfix.core.api.MediaSink
+import dev.eufyfix.core.api.Range
+import dev.eufyfix.core.api.StreamHandle
+import dev.eufyfix.core.api.VideoCodec
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
+
+/**
+ * 24/7 (continuous) recording on a HomeBase 3: ranges and paced playback. A port of this repo's lib/continuous.mjs.
+ *
+ * Wire (verified on a T8030 + S4; ids from eufy's T8030/T8172 plugins):
+ *  - ranges: 1700 wrapper, commandType 6000 `{begin_time, end_time, device_sn, sensor_id:0}` (unix s) → a notify
+ *    `{cmd:6000, payload:{videos:[{start_time, stop_time}]}}`.
+ *  - play: 1700 / 6001 `{play_type:0, cmd:0, begin_time, device_sn, file_path:"", play_speed, session_id:125, index:0,
+ *    sensor_id:0, key:null}`; it starts at the first keyframe at/after begin_time. Media arrives on channel 101: 1300
+ *    video (22-byte header, 6-byte epoch-ms stamp @14, clear Annex-B; units above 400 KiB in 409,600-byte pieces),
+ *    1301 audio (16-byte header + ADTS). Stop: 6001 `cmd:1` (`cmd:3` pauses but nothing resumes it).
+ *  - `play_speed` is the feed rate: 1 ≈ 2× real time with audio; 2–4 every frame, no audio, ~300×; 8+ keyframes only.
+ *
+ * Frames are queued and released to the sink on the recording's clock × speed (8 ms tick), so the sink sees playback
+ * in real time like live. When the queue runs far ahead the feed is cut at its last keyframe and stopped, and
+ * restarted 2 s early when it runs low (skipping to that keyframe); speed/audio changes refeed from the next
+ * keyframe ahead; 45 s / 80 MB of released footage is kept for instant backward seeks. Timestamps given to the sink
+ * are the recorded epoch ms.
+ */
+internal object ContinuousPlayback {
+    const val PLAYBACK_CHANNEL = 101
+    val SPEEDS = listOf(1, 2, 4, 8, 16)
+    private const val CMD_SYNC = 6000
+    private const val CMD_PLAY = 6001
+    private const val NO_FOOTAGE_MS = 12_000L
+    private const val IDLE_END_MS = 15_000L
+    private const val HISTORY_MS = 45_000L
+    private const val HISTORY_BYTES = 80L * 1024 * 1024
+    private const val PRE_ROLL_S = 2
+
+    /** stationSn → the playback running there (the station serves one at a time). */
+    private val active = ConcurrentHashMap<String, Player>()
+
+    private fun control(session: P2PSession, channel: Int, commandType: Int, data: Map<String, Any?>) {
+        if (!session.sendRawLevel2(jsonString(linkedMapOf("commandType" to commandType, "data" to data)), channel, Cmd.CONTROL_PAYLOAD))
+            throw IllegalStateException("HomeBase not connected (or no level-2 key)")
+    }
+
+    suspend fun ranges(b: DirectBackend, sn: String, fromSec: Long, toSec: Long, timeoutMs: Long = 10_000): List<Range> {
+        val channel = b.cameraChannel(sn)
+        val session = b.controlSession(sn)
+        val done = CompletableDeferred<List<Range>>()
+        val l: (P2PFrame) -> Unit = { f ->
+            val j = f.json
+            val p = j["payload"]
+            if (j["cmd"].int == CMD_SYNC && p is kotlinx.serialization.json.JsonObject && (p["begin_time"] == null || p["begin_time"].long == fromSec)) {
+                val vids = p["videos"].arr ?: emptyList()
+                done.complete(vids.mapNotNull { v ->
+                    val s = v["start_time"].long ?: return@mapNotNull null
+                    val e = v["stop_time"].long ?: return@mapNotNull null
+                    if (e > s) Range(s, e) else null
+                })
+            }
+        }
+        session.frameListeners += l
+        try {
+            control(session, channel, CMD_SYNC, linkedMapOf("begin_time" to fromSec, "end_time" to toSec, "device_sn" to sn, "sensor_id" to 0))
+            return withTimeoutOrNull(timeoutMs) { done.await() } ?: throw IllegalStateException("the HomeBase didn't answer the 24/7 range query")
+        } finally {
+            session.frameListeners -= l
+        }
+    }
+
+    fun open(b: DirectBackend, scope: CoroutineScope, sn: String, beginSec: Long, sink: MediaSink, speed: Int, audio: Boolean, log: (String) -> Unit): StreamHandle {
+        val h = Handle()
+        scope.launch {
+            try {
+                val info = b.info(sn)
+                val channel = b.cameraChannel(sn)
+                val session = b.controlSession(sn)
+                synchronized(h) {
+                    if (h.closed) return@launch
+                    val p = Player(session, info.stationSn, sn, channel, sink, if (speed in SPEEDS) speed else 1, audio, log)
+                    h.player = p
+                    p.start(beginSec * 1000)
+                    h.pending.forEach { it(p) }
+                    h.pending.clear()
+                }
+            } catch (e: Throwable) {
+                if (!h.closed) try { sink.onEnd(e) } catch (_: Exception) {}
+            }
+        }
+        return h
+    }
+
+    /** The handle the app holds; calls made before the player exists are replayed onto it. */
+    private class Handle : StreamHandle {
+        @Volatile var player: Player? = null
+        @Volatile var closed = false
+        val pending = ArrayList<(Player) -> Unit>()
+
+        private fun run(op: (Player) -> Unit) {
+            synchronized(this) {
+                val p = player
+                if (p == null) { pending += op; return }
+                op(p)
+            }
+        }
+
+        override fun seek(timestampMs: Long, hold: Boolean) = run { it.seek(timestampMs, hold) }
+        override fun setSpeed(speed: Int) = run { it.setSpeed(speed) }
+        override fun setAudio(on: Boolean) = run { it.setAudio(on) }
+        override fun pause() = run { it.pause() }
+        override fun resume() = run { it.resume() }
+        override fun close() {
+            synchronized(this) { closed = true }
+            player?.stop(null, notify = false)
+        }
+    }
+
+    private class Item(
+        val ts: Long, val video: Boolean, val key: Boolean, val data: ByteArray,
+        val codec: VideoCodec = VideoCodec.H264, val width: Int = 0, val height: Int = 0,
+    )
+
+    private class Gate(val from: Long, val at: Long, val seek: Boolean)
+
+    private class Player(
+        val session: P2PSession, val stationSn: String, val sn: String, val channel: Int,
+        val sink: MediaSink, initialSpeed: Int, audio: Boolean, val log: (String) -> Unit,
+    ) {
+        private val lock = Any()
+        private var speed = initialSpeed
+        private val tag = "[24/7 ${sn.takeLast(4)}]"
+        private val t0 = System.currentTimeMillis()
+        private var wantAudio = audio
+        private var userPaused = false
+        private var paused = false
+        private var stepOne = false
+        private var queue = ArrayList<Item>()
+        private var history = ArrayList<Item>()
+        private var historyBytes = 0L
+        private var anchorWall = 0L
+        private var anchorTs = 0L
+        private var anchored = false
+        private var lastReleased: Long? = null
+        private var lastQueuedTs = Long.MIN_VALUE
+        private var lastVideoTs: Long? = null
+        private var dropAudio = false
+        private var configured = false
+        private var lastCodec = VideoCodec.H264
+        private var feed = 0
+        private var heldResume: Long? = null
+        private var gate: Gate? = null
+        private var lastFrameAt = 0L
+        private var awaitingSince = t0
+        private var statVideo = 0; private var statAudio = 0; private var statDropped = 0; private var statFeeds = 0
+        private var firstMs: Long? = null
+        private var assembler = AccessUnitAssembler(AccessUnitAssembler.HB3_CHUNK) { statDropped++ }
+        private val tick: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "pb-tick").apply { isDaemon = true } }
+        @Volatile private var stopped = false
+        private val listener: (P2PFrame) -> Unit = { f -> onData(f) }
+
+        private fun feedFor() = if (speed >= 16) 8 else if (speed == 1 && wantAudio) 1 else 2
+        private fun gapMs() = if (feed >= 8 || speed >= 16) 30_000L else 3_000L
+        private fun ahead(): Long = if (queue.isEmpty()) 0 else queue.last().ts - (lastReleased ?: queue.first().ts)
+        private fun lowMs() = maxOf(15_000L, 4_000L * speed)
+        private fun highMs() = lowMs() + (30_000L * maxOf(1.0, speed / 2.0)).toLong()
+
+        fun start(fromMs: Long) {
+            active.put(stationSn, this)?.let { if (it !== this) it.stop(IllegalStateException("another 24/7 playback started on this HomeBase"), notify = true) }
+            session.frameListeners += listener
+            session.closeListeners += { stop(IllegalStateException("P2P session lost"), notify = true) }
+            synchronized(lock) { startFeed(fromMs, seek = true) }
+            tick.scheduleWithFixedDelay({ onTick() }, 8, 8, TimeUnit.MILLISECONDS)
+        }
+
+        private fun halt() {
+            if (feed == 0) return
+            feed = 0
+            try {
+                control(session, channel, CMD_PLAY, linkedMapOf("cmd" to 1, "play_type" to 0, "device_sn" to sn, "play_speed" to 1, "session_id" to 125, "sensor_id" to 0))
+            } catch (_: Exception) {}
+        }
+
+        private fun startFeed(fromTs: Long, seek: Boolean = false) {
+            halt()
+            heldResume = null
+            feed = feedFor()
+            statFeeds++
+            gate = Gate(fromTs, System.currentTimeMillis(), seek)
+            awaitingSince = System.currentTimeMillis(); lastFrameAt = awaitingSince
+            assembler.discard()
+            assembler = AccessUnitAssembler(AccessUnitAssembler.HB3_CHUNK) { statDropped++ }
+            control(session, channel, CMD_PLAY, linkedMapOf(
+                "play_type" to 0, "cmd" to 0, "begin_time" to Math.floorDiv(fromTs, 1000L) - (if (seek) 0 else PRE_ROLL_S),
+                "device_sn" to sn, "file_path" to "", "play_speed" to feed, "session_id" to 125, "index" to 0, "sensor_id" to 0, "key" to null,
+            ))
+        }
+
+        private fun lastQueuedVideoTs(): Long = queue.lastOrNull { it.video }?.ts ?: lastReleased ?: Long.MIN_VALUE
+
+        private fun cutAtLastKey(): Long? {
+            var k = queue.size - 1
+            while (k >= 0 && !queue[k].key) k--
+            if (k < 0) return null
+            val ts = queue[k].ts
+            while (queue.size > k) queue.removeAt(queue.size - 1)
+            lastQueuedTs = lastQueuedVideoTs()
+            return ts
+        }
+
+        private fun refeed() {
+            if (gate != null || (feedFor() == feed && heldResume == null)) return
+            val lead = lastReleased?.let { it + if (feedFor() == 1) 1500 else 300 } ?: 0
+            val k = queue.indexOfFirst { it.key && it.ts >= lead }
+            val resume: Long
+            if (k >= 0) {
+                resume = queue[k].ts
+                while (queue.size > k) queue.removeAt(queue.size - 1)
+                lastQueuedTs = lastQueuedVideoTs()
+            } else if (heldResume != null) resume = heldResume!!
+            else if (lastQueuedTs > Long.MIN_VALUE) resume = lastQueuedTs + 1
+            else return
+            startFeed(resume)
+        }
+
+        private fun throttle() {
+            if (heldResume == null && feed != 0 && gate == null && ahead() > highMs()) {
+                val k = cutAtLastKey() ?: return
+                halt()
+                heldResume = k
+            } else if (heldResume != null && ahead() < lowMs()) {
+                startFeed(heldResume!!)
+            }
+        }
+
+        private fun onData(f: P2PFrame) {
+            if (f.channel != PLAYBACK_CHANNEL || stopped) return
+            if (f.commandId != Cmd.VIDEO_FRAME && f.commandId != Cmd.AUDIO_FRAME) return
+            synchronized(lock) {
+                if (heldResume != null || feed == 0) return
+                val raw = f.raw
+                if (f.commandId == Cmd.VIDEO_FRAME) {
+                    if (raw.size < 22) return
+                    val ts = raw.uleN(14, 6)
+                    val u = assembler.push(raw) { p ->
+                        val end = 22 + VideoHeader.payloadLength(p)
+                        if (p.size >= end && end > 22) p.copyOfRange(22, end) else null
+                    }
+                    if (u != null) {
+                        val g = gate
+                        var accept = true
+                        if (g != null) {
+                            // Frames of the feed this one replaced can still be in flight.
+                            if (!u.keyframe || ts < g.from) accept = false
+                            else if (g.seek && ts > g.from + 15_000 && System.currentTimeMillis() - g.at < 600) accept = false
+                            else {
+                                gate = null
+                                if (firstMs == null) firstMs = System.currentTimeMillis() - t0
+                                if (feedFor() != feed) tick.execute { synchronized(lock) { refeed() } }
+                            }
+                        }
+                        if (accept) {
+                            if (ts <= lastQueuedTs) dropAudio = true // a duplicate from an old feed
+                            else {
+                                dropAudio = false
+                                lastFrameAt = System.currentTimeMillis()
+                                lastQueuedTs = ts; lastVideoTs = ts
+                                statVideo++
+                                if (u.keyframe) {
+                                    val c = AnnexB.sniffCodec(u.data) ?: lastCodec
+                                    lastCodec = c
+                                    queue += Item(ts, true, true, u.data, c, u.width, u.height)
+                                } else queue += Item(ts, true, false, u.data, lastCodec, u.width, u.height)
+                            }
+                        }
+                    }
+                } else {
+                    val lv = lastVideoTs
+                    if (gate != null || dropAudio || lv == null || raw.size <= 16 || raw[5] != 0.toByte()) return // AAC-LC only
+                    statAudio++
+                    queue += Item(lv, false, false, raw.copyOfRange(16, raw.size))
+                }
+                throttle()
+            }
+        }
+
+        private fun remember(it: Item) {
+            history += it
+            historyBytes += it.data.size
+            while (history.isNotEmpty() && (history[0].ts < it.ts - HISTORY_MS || historyBytes > HISTORY_BYTES)) historyBytes -= history.removeAt(0).data.size
+        }
+
+        private fun onTick() {
+            if (stopped) return
+            val out = ArrayList<Item>()
+            var end: Throwable? = null
+            var ended = false
+            try {
+                synchronized(lock) {
+                    val now = System.currentTimeMillis()
+                    var released = 0
+                    while (queue.isNotEmpty() && (!paused || stepOne)) {
+                        val it = queue[0]
+                        val lr = lastReleased
+                        if (!anchored || lr == null || it.ts - lr > gapMs() || it.ts < lr - 1000) { anchorWall = now; anchorTs = it.ts; anchored = true }
+                        val due = anchorWall + ((it.ts - anchorTs) / speed.toDouble()).toLong()
+                        if (due > now && !stepOne) break
+                        if (now - due > 1000) { anchorWall = now; anchorTs = it.ts } // starved: don't burst to catch up
+                        queue.removeAt(0)
+                        released++
+                        remember(it)
+                        lastReleased = it.ts
+                        if (shouldEmit(it)) out += it
+                        if (stepOne && it.video) { stepOne = false; anchored = false }
+                    }
+                    throttle()
+                    if (feed != 0 && gate != null && now - awaitingSince > NO_FOOTAGE_MS) {
+                        end = IllegalStateException("the HomeBase sent no footage for that time"); ended = true
+                    } else if (feed != 0 && gate == null && !paused && queue.isEmpty() && now - lastFrameAt > IDLE_END_MS) {
+                        ended = true
+                    }
+                }
+                for (it in out) {
+                    if (it.video) sink.onVideo(it.codec, it.key, it.ts, it.width, it.height, it.data)
+                    else sink.onAudio(it.ts, it.data, AudioCodec.AAC_LC)
+                }
+            } catch (e: Throwable) {
+                log("$tag tick failed: $e")
+            }
+            if (ended) stop(end, notify = true)
+        }
+
+        /** Under lock: whether a released item goes to the sink. */
+        private fun shouldEmit(it: Item): Boolean {
+            if (it.video) {
+                if (it.key) configured = true
+                else if (!configured) return false // nothing decodable before the first keyframe
+                return true
+            }
+            return speed == 1 // no audio off 1×
+        }
+
+        fun seek(t: Long, hold: Boolean) {
+            if (t >= System.currentTimeMillis()) return
+            var flush = false
+            synchronized(lock) {
+                flush = true
+                configured = false
+                paused = hold || userPaused
+                stepOne = true
+                anchored = false
+                val all = ArrayList<Item>(history.size + queue.size).apply { addAll(history); addAll(queue) }
+                var k = -1
+                for (i in all.indices.reversed()) if (all[i].key && all[i].ts <= t) { k = i; break }
+                if (k >= 0 && all[k].ts >= t - 6_000 && lastQueuedTs >= t && gate == null) {
+                    history = ArrayList(all.subList(0, k))
+                    historyBytes = history.sumOf { it.data.size.toLong() }
+                    queue = ArrayList(all.subList(k, all.size))
+                    lastReleased = null
+                    throttle()
+                } else {
+                    queue = ArrayList(); history = ArrayList(); historyBytes = 0
+                    lastReleased = null; lastQueuedTs = Long.MIN_VALUE; lastVideoTs = null
+                    startFeed((Math.floorDiv(t, 1000L) - PRE_ROLL_S) * 1000, seek = true)
+                }
+            }
+            if (flush) try { sink.onFlush() } catch (_: Exception) {}
+        }
+
+        fun setSpeed(v: Int) = synchronized(lock) {
+            if (v in SPEEDS && v != speed) { speed = v; anchored = false; refeed() }
+        }
+
+        fun setAudio(on: Boolean) = synchronized(lock) { wantAudio = on; refeed() }
+        fun pause() = synchronized(lock) { paused = true; userPaused = true }
+        fun resume() = synchronized(lock) { userPaused = false; paused = false; anchored = false }
+
+        fun stop(error: Throwable?, notify: Boolean) {
+            if (stopped) return
+            stopped = true
+            tick.shutdown()
+            session.frameListeners -= listener
+            active.remove(stationSn, this)
+            synchronized(lock) { halt() }
+            log("$tag stopped after ${(System.currentTimeMillis() - t0) / 1000} s: first frame $firstMs ms, $statVideo video, $statAudio audio, $statDropped dropped, $statFeeds feeds${error?.let { ", ${it.message}" } ?: ""}")
+            if (notify) try { sink.onEnd(error) } catch (_: Exception) {}
+        }
+    }
+}

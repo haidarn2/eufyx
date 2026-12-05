@@ -1,5 +1,6 @@
 package dev.eufyfix.core.direct
 
+import dev.eufyfix.core.api.SessionStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
@@ -37,12 +38,23 @@ class EufyCloud(
     private val http = http ?: OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS).callTimeout(25, TimeUnit.SECONDS).build()
 
-    @Volatile var session: EufySession? = store.load()
-        private set
+    @Volatile private var held: EufySession? = store.loadSession()
+
+    /** The session in use; re-read from the store while none is held (e.g. after a sign-in elsewhere). */
+    var session: EufySession?
+        get() = held ?: store.loadSession()?.also { s -> held = s; synchronized(lock) { megaKey = KeyEntry(s.keyIdent, s.shareKey) } }
+        private set(v) { held = v }
+
+    /** Forget the session (sign-out); the store is cleared too. */
+    fun clearSession() {
+        held = null
+        synchronized(lock) { megaKey = null; hostKeys.clear() }
+        store.clear()
+    }
 
     private class KeyEntry(val keyIdent: String, val shareKey: String, val createdAt: Long = System.currentTimeMillis())
 
-    private var megaKey: KeyEntry? = session?.let { KeyEntry(it.keyIdent, it.shareKey) }
+    private var megaKey: KeyEntry? = held?.let { KeyEntry(it.keyIdent, it.shareKey) }
     private val hostKeys = HashMap<String, KeyEntry>()
     private val contentTypeByHost = HashMap<String, String>()
     private val lock = Any()
@@ -122,7 +134,7 @@ class EufyCloud(
             megaKey?.let { if (System.currentTimeMillis() - it.createdAt < 12 * 3600_000L) return it }
             val k = exchangeKey("app-openapi-${region()}.eufy.com", false)
             megaKey = k
-            session?.let { s -> session = s.copy(shareKey = k.shareKey, keyIdent = k.keyIdent, savedAt = System.currentTimeMillis()).also(store::save) }
+            session?.let { s -> session = s.copy(shareKey = k.shareKey, keyIdent = k.keyIdent, savedAt = System.currentTimeMillis()).also(store::saveSession) }
             k
         } else {
             hostKeys[host]?.let { if (System.currentTimeMillis() - it.createdAt < 12 * 3600_000L) return it }
@@ -280,7 +292,6 @@ class EufyCloud(
             phoneModel = "SM-S918B", mediaUserAgent = null, shareKey = "", keyIdent = "", tokenExpiresAt = 0,
         )
         session = identity.copy(region = region)
-        megaKey = null
         val ec = Crypto.generateEc()
         val shared = Crypto.ecdh(ec.privateKey, Crypto.ecPublic(SERVER_STATIC_PUBLIC_KEY_HEX.unhex()))
         val encPw = Base64.getEncoder().encodeToString(Crypto.aesCbcEncrypt(shared, shared.copyOf(16), password.toByteArray()))
@@ -302,18 +313,24 @@ class EufyCloud(
         }
         val userId = res["ap_cloud_user_id"].str ?: res["user_id"].str ?: throw EufyCloudException("login returned no session")
         val token = res["auth_token"].str ?: res["token"].str ?: throw EufyCloudException("login returned no token")
-        val k = megaKey ?: keyFor("app-openapi-$region.eufy.com")
-        val s = session!!.copy(
+        var s = session!!.copy(
             userId = userId, accountUserId = res["user_id"].str ?: userId, authToken = token, geoKey = res["geo_key"].str,
-            tokenExpiresAt = res["token_expires_at"].long ?: 0, shareKey = k.shareKey, keyIdent = k.keyIdent, savedAt = System.currentTimeMillis(),
+            tokenExpiresAt = res["token_expires_at"].long ?: 0, savedAt = System.currentTimeMillis(),
         )
         session = s
-        val twoFactor = res["fa_info"]["info"] != null && verifyCode == null
+        val twoFactor = (res["fa_info"]["info"].let { it != null && it !is kotlinx.serialization.json.JsonNull && it.str != "" }) && verifyCode == null
+        if (!twoFactor) {
+            // SDK: a fresh (authed) key exchange once the token is issued, then persist.
+            synchronized(lock) { megaKey = null }
+            val k = keyFor("app-openapi-$region.eufy.com")
+            s = s.copy(shareKey = k.shareKey, keyIdent = k.keyIdent)
+            session = s
+        }
         if (twoFactor) {
             postSignedBlocking("app-push-$region.eufy.com", "/app/sendmsg/verify_code", mapOf("biz_type" to 1004, "message_type" to 2, "transaction" to System.currentTimeMillis().toString()), true)
             return@withContext LoginResult.TwoFactor
         }
-        store.save(s)
+        store.saveSession(s)
         LoginResult.Ok(s)
     }
 

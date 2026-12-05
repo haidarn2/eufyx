@@ -210,7 +210,7 @@ internal class LiveStream(
         sink.onAudio(if (lastVideoTs > 0) lastVideoTs else System.currentTimeMillis(), body, c)
     }
 
-    private fun finish(error: Throwable?) {
+    private fun finish(error: Throwable?, notify: Boolean = true) {
         if (stopped) return
         stopped = true
         ka?.cancel(false)
@@ -221,14 +221,11 @@ internal class LiveStream(
             if (session.isConnected) session.sendMediaPayloadLevel2(Cmd.STOP_REALTIME_MEDIA, channel, emptyMap<String, Any>())
         } catch (_: Exception) {}
         log("[live ch$channel] stopped: ${videoUnits} video, ${audioFrames} audio, first frame ${firstFrameMs} ms${error?.let { ", error: ${it.message}" } ?: ""}")
-        try { sink.onEnd(error) } catch (_: Exception) {}
+        if (notify) try { sink.onEnd(error) } catch (_: Exception) {}
         onStopped()
     }
 
-    fun stop() = finish(null)
+    /** Stop at the app's request (the sink is not told: it asked). */
+    fun stop() = finish(null, notify = false)
 
-    companion object {
-        val ELD_CONFIG: ByteArray get() = Audio.AAC_ELD_ASC
-        @Suppress("unused") private val unusedAudioCodec = AudioCodec.AAC_LC
-    }
 }

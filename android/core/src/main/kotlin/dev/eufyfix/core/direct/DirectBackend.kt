@@ -8,6 +8,7 @@ import dev.eufyfix.core.api.Picture
 import dev.eufyfix.core.api.PtzOp
 import dev.eufyfix.core.api.Range
 import dev.eufyfix.core.api.RecordedEvent
+import dev.eufyfix.core.api.SessionStore
 import dev.eufyfix.core.api.StreamHandle
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers

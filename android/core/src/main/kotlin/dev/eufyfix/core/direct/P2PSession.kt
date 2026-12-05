@@ -599,7 +599,7 @@ internal class P2PSession(
                 val content = j["content"].str
                 val name = j["file"].str ?: ""
                 if (content != null && (name.isEmpty() || name == file)) {
-                    try { done.complete(java.util.Base64.getDecoder().decode(content)) } catch (e: Exception) { done.completeExceptionally(e) }
+                    try { done.complete(base64Lenient(content)) } catch (e: Exception) { done.completeExceptionally(e) }
                 }
             }
         }

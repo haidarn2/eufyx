@@ -16,7 +16,7 @@ fun main(args: Array<String>) {
     println("eufy-fix core probe: ${args.joinToString(" ")}")
     val sessionFile = File(System.getenv("EUFY_SESSION") ?: "C:/Users/you/Documents/eufy-fix/.eufy-session.json")
     // Read-only: resumed into memory, never written back to the Node server's file.
-    val store = MemorySessionStore(FileSessionStore(sessionFile).load())
+    val store = FileSessionStore(sessionFile, readOnly = true)
     val cloud = EufyCloud(store, log = { System.err.println(it) })
     when (args.firstOrNull()) {
         "raw" -> runBlocking {
@@ -70,7 +70,75 @@ fun main(args: Array<String>) {
                 sink.report("live", System.currentTimeMillis() - t0)
             }
         }
-        else -> println("commands: raw <out> | devices [out.json] | connect [seconds] | live <sn> <seconds> [outfile]")
+        "auth" -> runBlocking {
+            println("resume: ${dev.eufyfix.core.direct.DirectAuth(store).resume()}")
+        }
+        "events" -> DirectBackend(store, log = { System.err.println(it) }).use { b ->
+            runBlocking {
+                val t0 = System.currentTimeMillis()
+                val ev = b.events(args[1], args[2])
+                println("${ev.size} events in ${System.currentTimeMillis() - t0} ms")
+                for (e in ev) println("  ${e.id} ${e.start} → ${e.end.takeLast(8)} ${e.startSec}-${e.endSec} ${e.types}")
+                args.getOrNull(3)?.let { f -> File(f).writeText(dev.eufyfix.core.direct.toJson(ev.map { mapOf("id" to it.id, "start" to it.start, "end" to it.end, "startSec" to it.startSec, "endSec" to it.endSec, "types" to it.types) }).toString()) }
+            }
+        }
+        "thumb" -> DirectBackend(store, log = { System.err.println(it) }).use { b ->
+            runBlocking {
+                val t0 = System.currentTimeMillis()
+                val p = b.latestPicture(args[1])
+                println("picture: ${p?.jpeg?.size} bytes, taken ${p?.takenAt}, ${System.currentTimeMillis() - t0} ms, jpeg=${p?.jpeg?.let { it.size > 3 && it[0] == 0xFF.toByte() && it[1] == 0xD8.toByte() }}")
+                args.getOrNull(2)?.let { f -> p?.let { File(f).writeBytes(it.jpeg) } }
+            }
+        }
+        "ranges" -> DirectBackend(store, log = { System.err.println(it) }).use { b ->
+            runBlocking {
+                val from = args[2].toLong(); val to = args[3].toLong()
+                val t0 = System.currentTimeMillis()
+                val r = b.continuousRanges(args[1], from, to)
+                println("${r.size} ranges in ${System.currentTimeMillis() - t0} ms: ${r.joinToString { "${it.startSec}-${it.endSec}" }}")
+            }
+        }
+        "playback" -> DirectBackend(store, log = { System.err.println(it) }).use { b ->
+            // playback <sn> <unixSec> <script> [outfile]; script = comma list of steps:
+            //   w<sec> wait · s<n> speed · a0/a1 audio · p pause · r resume · k<sec> seek to t+sec (relative to start) · h<sec> seek+hold
+            val sn = args[1]; val t = args[2].toLong()
+            val script = args.getOrNull(3) ?: "w8"
+            val out = args.getOrNull(4)
+            runBlocking { b.devices() }
+            val sink = CaptureSink(out)
+            var phaseStart = System.currentTimeMillis()
+            var phaseFirstTs = 0L; var phaseFrames = 0; var phaseLastTs = 0L; var phaseFirstAt = 0L
+            sink.onVideoHook = { _, ts, _, _, _ ->
+                if (phaseFrames == 0) { phaseFirstTs = ts; phaseFirstAt = System.currentTimeMillis() }
+                phaseFrames++; phaseLastTs = ts
+            }
+            fun endPhase(name: String) {
+                val wall = System.currentTimeMillis() - phaseStart
+                val rate = if (phaseLastTs > phaseFirstTs && phaseFirstAt > 0) (phaseLastTs - phaseFirstTs).toDouble() / (System.currentTimeMillis() - phaseFirstAt) else 0.0
+                println("  [$name] ${wall} ms: $phaseFrames frames, first after ${if (phaseFirstAt > 0) phaseFirstAt - phaseStart else -1} ms at ${if (phaseFirstTs > 0) (phaseFirstTs / 1000 - t) else -1} s, recorded ${(phaseLastTs - phaseFirstTs)} ms → ${"%.2f".format(rate)}× real time")
+                phaseStart = System.currentTimeMillis(); phaseFrames = 0; phaseFirstAt = 0
+            }
+            val t0 = System.currentTimeMillis()
+            sink.t0 = t0
+            val h = b.playback(sn, t, sink, speed = 1, audio = true)
+            var name = "start"
+            for (step in script.split(",")) {
+                val arg = step.drop(1)
+                when (step[0]) {
+                    'w' -> { Thread.sleep((arg.toDouble() * 1000).toLong()); endPhase(name); name = "after $step" }
+                    's' -> { h.setSpeed(arg.toInt()); name = "speed $arg" }
+                    'a' -> { h.setAudio(arg == "1"); name = "audio $arg" }
+                    'p' -> { h.pause(); name = "paused" }
+                    'r' -> { h.resume(); name = "resumed" }
+                    'k' -> { h.seek((t + arg.toLong()) * 1000); name = "seek +$arg" }
+                    'h' -> { h.seek((t + arg.toLong()) * 1000, hold = true); name = "hold +$arg" }
+                }
+            }
+            h.close()
+            Thread.sleep(500)
+            sink.report("playback", System.currentTimeMillis() - t0)
+        }
+        else -> println("commands: playback <sn> <unixSec> <script> [out] | raw <out> | devices [out.json] | connect [seconds] | live <sn> <seconds> [outfile] | events <sn> <yyyy-MM-dd> [out.json] | thumb <sn> [out.jpg] | ranges <sn> <from> <to>")
     }
 }
 

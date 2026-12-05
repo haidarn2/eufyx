@@ -1,6 +1,7 @@
 package dev.eufyfix.core.direct
 
 import kotlinx.serialization.json.JsonElement
+import dev.eufyfix.core.api.SessionStore
 import java.io.File
 
 /**
@@ -68,41 +69,26 @@ data class EufySession(
     }
 }
 
-/** Where a session is kept. The app implements it on its private storage; the probe uses a file. */
-interface SessionStore {
-    fun load(): EufySession?
-    fun save(session: EufySession)
-    fun clear()
-}
+/** A [SessionStore] on a file (the probe reads the Node server's .eufy-session.json this way, read-only if wanted). */
+class FileSessionStore(private val file: File, private val readOnly: Boolean = false) : SessionStore {
+    override fun load(): String? = try { file.readText() } catch (e: Exception) { null }
 
-class FileSessionStore(private val file: File) : SessionStore {
-    override fun load(): EufySession? = try {
-        EufySession.fromJson(file.readText())
-    } catch (e: Exception) {
-        null
-    }
-
-    override fun save(session: EufySession) {
+    override fun save(json: String) {
+        if (readOnly) return
         val tmp = File(file.parentFile, file.name + ".tmp")
-        tmp.writeText(session.toJsonString())
-        if (!tmp.renameTo(file)) {
-            file.writeText(session.toJsonString()); tmp.delete()
-        }
+        tmp.writeText(json)
+        if (!tmp.renameTo(file)) { file.writeText(json); tmp.delete() }
     }
 
-    override fun clear() {
-        file.delete()
-    }
+    override fun clear() { if (!readOnly) file.delete() }
 }
 
-/** Keeps the session in memory only (e.g. resuming a session the app was handed, without writing it back). */
-class MemorySessionStore(private var s: EufySession? = null) : SessionStore {
-    override fun load() = s
-    override fun save(session: EufySession) {
-        s = session
-    }
-
-    override fun clear() {
-        s = null
-    }
+/** Keeps the session JSON in memory only. */
+class MemorySessionStore(@Volatile private var json: String? = null) : SessionStore {
+    override fun load() = json
+    override fun save(json: String) { this.json = json }
+    override fun clear() { json = null }
 }
+
+internal fun SessionStore.loadSession(): EufySession? = load()?.let { try { EufySession.fromJson(it) } catch (e: Exception) { null } }
+internal fun SessionStore.saveSession(s: EufySession) = save(s.toJsonString())

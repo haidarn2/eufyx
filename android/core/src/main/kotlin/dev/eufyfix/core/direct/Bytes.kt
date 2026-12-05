@@ -75,3 +75,18 @@ internal fun ByteArray.cString(off: Int = 0, len: Int = size - off): String {
 
 /** Mask a secret for logs: never print tokens/keys. */
 internal fun mask(s: String?): String = if (s.isNullOrEmpty()) "∅" else "***(${s.length})"
+
+/** Base64 the way Node's `Buffer.from(s, "base64")` reads it: either alphabet, padding optional, junk skipped. */
+internal fun base64Lenient(s: String): ByteArray {
+    val sb = StringBuilder(s.length + 3)
+    for (c in s) when (c) {
+        in 'A'..'Z', in 'a'..'z', in '0'..'9', '+', '/' -> sb.append(c)
+        '-' -> sb.append('+')
+        '_' -> sb.append('/')
+        '=' -> break
+    }
+    while (sb.length % 4 != 0) {
+        if (sb.length % 4 == 1) sb.setLength(sb.length - 1) else sb.append('=')
+    }
+    return java.util.Base64.getDecoder().decode(sb.toString())
+}
