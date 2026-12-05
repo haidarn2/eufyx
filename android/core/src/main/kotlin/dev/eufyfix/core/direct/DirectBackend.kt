@@ -166,6 +166,8 @@ class DirectBackend(
 
     override suspend fun latestPicture(sn: String): Picture? = io { db.latestPicture(sn) }
 
+    override suspend fun eventPicture(sn: String, eventId: String): Picture? = io { db.eventPicture(sn, eventId) }
+
     override suspend fun snapshot(sn: String): Picture? = null
 
     override suspend fun ptz(sn: String, op: PtzOp) = io { Control.ptz(this, sn, op) }

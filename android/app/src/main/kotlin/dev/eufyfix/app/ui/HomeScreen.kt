@@ -282,9 +282,6 @@ fun HomeScreen(model: AppModel, onOpen: (sn: String, tab: String, event: Recorde
                     )
                 }
             }
-            if (state.cameras.isNotEmpty()) item(span = { GridItemSpan(maxLineSpan) }, key = "today") {
-                TodayFeed(state.activity, state.activityError, model) { e -> onOpen(e.sn, "playback", e) }
-            }
             if (state.others.isNotEmpty()) {
                 item(span = { GridItemSpan(maxLineSpan) }, key = "othersHead") {
                     Text("Other devices", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = C.text, modifier = Modifier.padding(top = 8.dp))
@@ -457,48 +454,6 @@ private fun SkeletonCard() {
             Spacer(Modifier.height(8.dp))
             Shimmer(Modifier.width(90.dp).height(10.dp).clip(RoundedCornerShape(5.dp)))
         }
-    }
-}
-
-@Composable
-private fun TodayFeed(events: List<RecordedEvent>?, error: String?, model: AppModel, onPlay: (RecordedEvent) -> Unit) {
-    val shape = RoundedCornerShape(14.dp)
-    Column(Modifier.fillMaxWidth().padding(top = 8.dp).clip(shape).background(C.panel).border(1.dp, C.line, shape).padding(bottom = 8.dp)) {
-        Row(Modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, top = 16.dp, bottom = 10.dp), verticalAlignment = Alignment.Bottom) {
-            Text("Today", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = C.text, modifier = Modifier.weight(1f))
-            if (!events.isNullOrEmpty()) Text(plural(events.size, "event"), fontSize = 12.sp, color = C.muted)
-        }
-        when {
-            events == null && error == null -> Box(Modifier.fillMaxWidth().padding(18.dp), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp, color = C.muted)
-            }
-            error != null && events == null -> Text("Couldn't load today's activity: $error", fontSize = 13.sp, color = C.muted, modifier = Modifier.padding(horizontal = 18.dp))
-            events!!.isEmpty() -> Text("Nothing recorded yet today.", fontSize = 13.sp, color = C.muted, modifier = Modifier.padding(horizontal = 18.dp, vertical = 4.dp))
-            else -> {
-                // A plain column (not lazy): this sits inside the grid and is capped at the newest 60.
-                val names = remember(events) { events.associate { it.sn to (model.device(it.sn)?.name ?: it.sn) } }
-                for (e in events.take(60)) FeedItem(e, names[e.sn] ?: e.sn) { onPlay(e) }
-            }
-        }
-    }
-}
-
-@Composable
-private fun FeedItem(e: RecordedEvent, camera: String, onClick: () -> Unit) {
-    val t = e.types.firstOrNull() ?: "motion"
-    Row(
-        Modifier.fillMaxWidth().padding(horizontal = 8.dp).clip(RoundedCornerShape(10.dp)).clickable(onClick = onClick).padding(horizontal = 10.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Box(Modifier.size(34.dp).clip(RoundedCornerShape(10.dp)).background(C.eventColor(t).copy(alpha = 0.15f)), contentAlignment = Alignment.Center) {
-            Icon(Ic.event(t), null, tint = if (t == "motion") Color(0xFFA9B1C0) else C.eventColor(t), modifier = Modifier.size(18.dp))
-        }
-        Spacer(Modifier.width(12.dp))
-        Column(Modifier.weight(1f)) {
-            Text(e.types.joinToString(" · ") { EVENT_LABEL[it] ?: it }, fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp, color = C.text, maxLines = 1)
-            Text(camera, fontSize = 12.sp, color = C.muted, maxLines = 1)
-        }
-        Text(clock12(e.startSec), fontSize = 12.sp, color = C.muted)
     }
 }
 

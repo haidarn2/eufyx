@@ -60,6 +60,8 @@ class MainActivity : ComponentActivity() {
         setContent {
             EufyTheme {
                 var screen by remember { mutableStateOf<Screen>(Screen.Home) }
+                var tab by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf("cameras") }
+                val saved = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
                 val auth by model.auth.collectAsStateWithLifecycle()
                 val a = auth
                 if (a != null && a !is AuthState.SignedIn && screen != Screen.Settings) {
@@ -67,7 +69,14 @@ class MainActivity : ComponentActivity() {
                     return@EufyTheme
                 }
                 when (val s = screen) {
-                    Screen.Home -> HomeScreen(model, onOpen = { sn, tab, ev -> screen = Screen.Player(sn, tab, ev) }, onSettings = { screen = Screen.Settings })
+                    // Saved state (scroll positions, filters) outlives trips to the player and settings.
+                    Screen.Home -> saved.SaveableStateProvider("main") {
+                        dev.eufyfix.app.ui.MainTabs(
+                            model, tab, onTab = { tab = it },
+                            onOpen = { sn, t, ev -> screen = Screen.Player(sn, t, ev) },
+                            onSettings = { screen = Screen.Settings },
+                        )
+                    }
                     Screen.Settings -> SettingsScreen(model) { screen = Screen.Home }
                     is Screen.Player -> PlayerScreen(model, s.sn, s.tab, s.event) { screen = Screen.Home }
                 }

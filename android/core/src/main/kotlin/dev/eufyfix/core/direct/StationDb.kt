@@ -111,6 +111,35 @@ internal class StationDb(private val backend: DirectBackend) {
         return Picture(jpeg, at)
     }
 
+    /** Paths the station gave no picture for, and when (not asked again for 10 minutes). */
+    private val noPicture = ConcurrentHashMap<String, Long>()
+
+    /**
+     * One event's picture: the snapshot in the event's folder on the station's drive (the same kind of file
+     * [latestPicture] gets for the newest event), named by a .jpg field of the row if it has one, else
+     * `<folder of storage_path>/snapshort.jpg`.
+     */
+    suspend fun eventPicture(sn: String, id: String): Picture? {
+        val row = recordRow(sn, id) ?: return null
+        val named = (row as? kotlinx.serialization.json.JsonObject)?.values
+            ?.mapNotNull { (it as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { p -> p.isString }?.content }
+            ?.firstOrNull { THUMB_RE.matches(it) }
+        val video = row["storage_path"].str ?: return null
+        val file = named ?: (video.substringBeforeLast('/') + "/snapshort.jpg")
+        if (!THUMB_RE.matches(file)) return null
+        noPicture[file]?.let { if (System.currentTimeMillis() - it < 600_000) return null }
+        val stationSn = backend.info(sn).stationSn
+        val jpeg = synchronized(images) { images[file] } ?: try {
+            queued(stationSn) { backend.controlSession(sn).requestImage(file, timeoutMs = 6_000) }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            noPicture[file] = System.currentTimeMillis()
+            return null
+        }.also { synchronized(images) { images[file] = it } }
+        return Picture(jpeg, row["start_time"].str)
+    }
+
     companion object {
         const val ALBUM_QUERY = 10011
         const val EVENT_COUNT_QUERY = 10013

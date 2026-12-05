@@ -26,6 +26,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -41,11 +42,17 @@ data class HomeState(
     val others: List<Device> = emptyList(),
     val pictures: Map<String, CardPicture> = emptyMap(),
     val noPicture: Set<String> = emptySet(),
-    val activity: List<RecordedEvent>? = null,
-    val activityError: String? = null,
 )
 
-/** Everything the screens share: the backend, the device list, card pictures and today's activity. */
+/** The events page: one day's events across all cameras, newest first (null while the first load runs). */
+data class EventsState(
+    val day: LocalDate = LocalDate.now(),
+    val events: List<RecordedEvent>? = null,
+    val error: String? = null,
+    val loading: Boolean = false,
+)
+
+/** Everything the screens share: the backend, the device list, card pictures and the events page. */
 class AppModel(app: Application) : AndroidViewModel(app) {
     val settings = Settings(app)
     var backend: EufyBackend = Backends.create(app, settings)
@@ -60,7 +67,15 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     val home: StateFlow<HomeState> = _home.asStateFlow()
     private var refreshJob: Job? = null
     @Volatile private var foreground = true
-    private var activityAt = 0L
+    private var eventsAt = 0L
+    private var eventsJob: Job? = null
+    private val _events = MutableStateFlow(EventsState())
+    val events: StateFlow<EventsState> = _events.asStateFlow()
+    /** Event pictures: decoded in memory (by size), JPEGs on disk (they never change). */
+    private val eventPics = object : android.util.LruCache<String, ImageBitmap>(24 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: ImageBitmap) = value.width * value.height * 4
+    }
+    private val eventDir = java.io.File(app.cacheDir, "events")
     /** Cameras whose picture failed to load (network), retried when the app comes back. */
     private val pictureFailed = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
@@ -72,10 +87,14 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             while (isActive) {
                 delay(120_000)
-                if (foreground) loadActivity()
+                if (foreground && eventsWatched && _events.value.day == LocalDate.now()) loadEvents()
             }
         }
+        viewModelScope.launch(Dispatchers.IO) { trimEventPictures() }
     }
+
+    /** Whether the events page is on screen (only then is today's list kept fresh). */
+    @Volatile var eventsWatched = false
 
     /** Draw the home screen as last seen (devices + pictures from disk) while the live data loads. */
     private fun showCached() {
@@ -91,7 +110,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** The app came to the front: reconnect early, retry pictures that failed, freshen a stale activity list. */
+    /** The app came to the front: reconnect early, retry pictures that failed, freshen a stale events list. */
     fun onForeground() {
         android.util.Log.d("eufy-app", "foreground (was ${if (foreground) "foreground" else "background"})")
         if (foreground) return
@@ -100,7 +119,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         if (_auth.value?.let { it is AuthState.SignedIn } != false) {
             viewModelScope.launch {
                 for (sn in pictureFailed.toList()) launch { loadPicture(sn) }
-                if (System.currentTimeMillis() - activityAt > 60_000) loadActivity()
+                if (eventsWatched && System.currentTimeMillis() - eventsAt > 60_000) loadEvents()
             }
         }
     }
@@ -117,6 +136,8 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         runCatching { backend.close() }
         backend = Backends.create(getApplication(), settings)
         _home.value = HomeState()
+        eventsJob?.cancel()
+        _events.value = EventsState()
         startBackend()
     }
 
@@ -160,6 +181,10 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         backend = Backends.create(getApplication(), settings)
         pictureFailed.clear()
         cache.clear()
+        eventsJob?.cancel()
+        _events.value = EventsState()
+        eventPics.evictAll()
+        withContext(Dispatchers.IO) { eventDir.listFiles()?.forEach { it.delete() } }
         _auth.value = AuthState.SignedOut
         _home.value = HomeState()
     }
@@ -177,7 +202,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
             val devices = try {
                 backend.devices(refresh = true)
             } catch (e: Exception) {
-                _home.update { it.copy(loading = false, error = e.message ?: e.toString(), activity = it.activity ?: emptyList()) }
+                _home.update { it.copy(loading = false, error = e.message ?: e.toString()) }
                 return@launch
             }
             val sorted = devices.sortedBy { it.name.lowercase() }
@@ -191,7 +216,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
             }
             // Pictures in parallel (the HomeBase serialises them anyway; the first ones show quickly).
             for (d in sorted.filter { it.kind == DeviceKind.CAMERA }) launch { loadPicture(d.sn) }
-            loadActivity()
+            if (eventsWatched) loadEvents()
         }
     }
 
@@ -226,21 +251,55 @@ class AppModel(app: Application) : AndroidViewModel(app) {
 
     fun snapshot(sn: String) = viewModelScope.launch { loadPicture(sn, live = true) }
 
-    suspend fun loadActivity() {
-        val cams = _home.value.cameras
-        if (cams.isEmpty()) return
-        val day = LocalDate.now().toString()
-        try {
-            val all = coroutineScopeEvents(cams.map { it.sn }, day)
-            activityAt = System.currentTimeMillis()
-            _home.update { it.copy(activity = all.sortedByDescending { e -> e.start }, activityError = null) }
-        } catch (e: Exception) {
-            _home.update { it.copy(activityError = e.message ?: e.toString()) }
+    /** Load a day's events for every camera (`day` null = the day shown). Keeps the old list up meanwhile. */
+    fun loadEvents(day: LocalDate? = null) {
+        val d = day ?: _events.value.day
+        eventsJob?.cancel()
+        _events.update { if (it.day == d) it.copy(loading = true, error = null) else EventsState(d, null, null, true) }
+        eventsJob = viewModelScope.launch {
+            // Right after launch the device list may still be on its way.
+            val cams = kotlinx.coroutines.withTimeoutOrNull(30_000) { home.first { it.cameras.isNotEmpty() || !it.loading } }?.cameras.orEmpty()
+            val results = kotlinx.coroutines.coroutineScope {
+                cams.map { c -> async { runCatching { backend.events(c.sn, d.toString()) } } }.awaitAll()
+            }
+            val ok = results.mapNotNull { it.getOrNull() }
+            val failed = results.firstNotNullOfOrNull { it.exceptionOrNull() }
+            if (ok.isEmpty() && failed != null) {
+                _events.update { if (it.day == d) it.copy(loading = false, error = failed.message ?: failed.toString()) else it }
+                return@launch
+            }
+            eventsAt = System.currentTimeMillis()
+            val list = ok.flatten().sortedByDescending { it.start }
+            _events.update { if (it.day == d) it.copy(events = list, loading = false, error = null) else it }
         }
     }
 
-    private suspend fun coroutineScopeEvents(sns: List<String>, day: String): List<RecordedEvent> = kotlinx.coroutines.coroutineScope {
-        sns.map { sn -> async { runCatching { backend.events(sn, day) }.getOrDefault(emptyList()) } }.awaitAll().flatten()
+    fun cachedEventPicture(e: RecordedEvent): ImageBitmap? = eventPics.get("${e.sn}_${e.id}")
+
+    /** An event's picture, at list size: memory, else disk, else the HomeBase (then kept on disk). */
+    suspend fun eventPicture(e: RecordedEvent): ImageBitmap? {
+        val key = "${e.sn}_${e.id}"
+        eventPics.get(key)?.let { return it }
+        val f = java.io.File(eventDir, "$key.jpg")
+        val jpeg = withContext(Dispatchers.IO) { if (f.exists()) runCatching { f.readBytes() }.getOrNull() else null }
+            ?: (runCatching { backend.eventPicture(e.sn, e.id) }.getOrNull()?.jpeg ?: return null).also { bytes ->
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        eventDir.mkdirs()
+                        val tmp = java.io.File(eventDir, "$key.tmp")
+                        tmp.writeBytes(bytes)
+                        tmp.renameTo(f)
+                    }
+                }
+            }
+        val bmp = withContext(Dispatchers.Default) { decodeCard(jpeg, targetWidth = 480) } ?: return null
+        return bmp.asImageBitmap().also { eventPics.put(key, it) }
+    }
+
+    /** Keep the newest 500 event pictures on disk. */
+    private fun trimEventPictures() {
+        val files = eventDir.listFiles()?.sortedByDescending { it.lastModified() } ?: return
+        files.drop(500).forEach { it.delete() }
     }
 
     override fun onCleared() {

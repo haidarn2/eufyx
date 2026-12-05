@@ -110,6 +110,9 @@ interface EufyBackend : AutoCloseable {
     /** The picture of the camera's latest event (what the eufy app's device list shows). */
     suspend fun latestPicture(sn: String): Picture?
 
+    /** One event's picture (the station keeps a snapshot in each event's folder); null if there's none. */
+    suspend fun eventPicture(sn: String, eventId: String): Picture? = null
+
     /** A fresh snapshot (wakes a battery camera). */
     suspend fun snapshot(sn: String): Picture? = null
 
