@@ -1,7 +1,10 @@
-// A day timeline on a canvas: 24/7 coverage, event marks, a draggable playhead, smooth zoom and pan.
+// A day timeline on a canvas: 24/7 coverage, event marks, smooth zoom and pan. The white playhead stays fixed
+// in the middle and the day moves under it: drag (with fling) or swipe a trackpad to move through time, wheel
+// or pinch to zoom around the playhead, click a moment to jump there.
 //
 // Times are seconds into the day (0 … 86400). The owner feeds data and the playhead position in and gets
-// callbacks out: onSeek(sec, event) for a click, onScrub(sec) while the playhead is dragged, onScrubEnd(sec).
+// callbacks out: onSeek(sec, event) for a click, onScrubEnd(sec) once a drag or fling comes to rest (or the
+// pointer rests on a spot mid-drag). Nothing is sent while the timeline is moving.
 
 export const DAY = 86400;
 const MIN_SPAN = 60; // most zoomed in: one minute across
@@ -40,8 +43,11 @@ export class Timeline {
     this.canvas = canvas;
     this.ctx = canvas.getContext("2d");
     this.h = handlers;
-    this.view = [0, DAY];
-    this.target = [0, DAY];
+    // The playhead is fixed in the middle; the view is `span` seconds around `center`, and the day moves.
+    this.center = DAY / 2;
+    this.vs = DAY;
+    this.targetCenter = this.center;
+    this.targetSpan = this.vs;
     this.ranges = [];
     this.events = [];
     this.playhead = null;
@@ -49,9 +55,12 @@ export class Timeline {
     this.now = null; // seconds into the day that "now" is, when the day is today
     this.loading = false;
     this.hoverX = null;
-    this.drag = null; // {mode: "pan"|"scrub"|"pinch", …}
+    this.drag = null; // {mode: "pan"|"pinch", …}
     this.velocity = 0; // sec per ms, for pan inertia
-    this.lastUserAt = 0;
+    this.settling = false; // a fling is gliding to a stop; it seeks when it rests
+    this.pending = null; // {sec, at}: a seek was sent, hold the view there until the picture arrives
+    this.stillTimer = 0;
+    this.wheelTimer = 0;
     this.pointers = new Map();
     this.width = 0;
     this.raf = 0;
@@ -87,52 +96,67 @@ export class Timeline {
     this.redraw();
   }
 
+  /** The picture's position. The timeline follows it unless the viewer is moving it or a seek hasn't landed. */
   setPlayhead(sec, highlight = null) {
-    if (this.drag?.mode === "scrub") return; // the finger owns the playhead while scrubbing
     if (sec === this.playhead && highlight === this.highlight) return;
     this.playhead = sec;
     this.highlight = highlight;
-    // Follow playback when it runs off the edge, unless the viewer has just been moving the timeline.
-    if (sec !== null && !this.drag && performance.now() - this.lastUserAt > 4000) {
-      const [a, b] = this.target;
-      const span = b - a;
-      if (sec > a + span * 0.92 || sec < a) this.setView(sec - span * 0.3, span, true);
+    if (sec !== null && this.pending) {
+      if (Math.abs(sec - this.pending.sec) <= 6 || performance.now() - this.pending.at > 10_000) this.pending = null;
+    }
+    if (sec !== null && !this.busy()) {
+      const far = Math.abs(sec - this.targetCenter) > this.targetSpan * 0.25;
+      this.targetCenter = sec;
+      if (far) this.center = sec; // a jump: snap rather than sweep across the day
     }
     this.redraw();
   }
 
-  /** Show `span` seconds starting at `a` (clamped to the day). */
-  setView(a, span, animate = true) {
-    span = Math.min(DAY, Math.max(MIN_SPAN, span));
-    a = Math.min(Math.max(0, a), DAY - span);
-    this.target = [a, a + span];
-    if (!animate) this.view = [...this.target];
+  /** The owner is now playing `sec` (maybe not where the timeline stopped: a gap jumps to the next recording). */
+  hold(sec) {
+    if (this.drag) return;
+    this.pending = { sec, at: performance.now() };
+    this.settling = false;
+    this.velocity = 0;
+    this.targetCenter = this.clampCenter(sec);
     this.redraw();
   }
 
-  /** Zoom to `span`, keeping `center` (default: the playhead, else the middle) where it is on screen. */
-  zoomTo(span, center) {
-    const [a, b] = this.target;
-    const c = center ?? (this.playhead !== null && this.playhead >= a && this.playhead <= b ? this.playhead : (a + b) / 2);
-    const f = (c - a) / (b - a);
+  busy() {
+    return !!this.drag || this.settling || !!this.pending || Math.abs(this.velocity) > 1e-4;
+  }
+
+  /** Show `span` seconds starting at `a` (kept for callers that think in windows): centres on its middle. */
+  setView(a, span, animate = true) {
     span = Math.min(DAY, Math.max(MIN_SPAN, span));
-    this.setView(c - f * span, span, true);
+    this.targetSpan = span;
+    this.targetCenter = this.clampCenter(a + span / 2);
+    if (!animate) [this.center, this.vs] = [this.targetCenter, this.targetSpan];
+    this.redraw();
+  }
+
+  /** Zoom to `span` around the playhead (the middle). */
+  zoomTo(span) {
+    this.targetSpan = Math.min(DAY, Math.max(MIN_SPAN, span));
+    this.redraw();
   }
 
   span() {
-    return this.target[1] - this.target[0];
+    return this.targetSpan;
+  }
+
+  clampCenter(c) {
+    return Math.min(Math.max(c, 0), this.now !== null ? Math.min(this.now, DAY - 1) : DAY - 1);
   }
 
   // ---- geometry ---------------------------------------------------------------------------
 
   x(sec) {
-    const [a, b] = this.view;
-    return ((sec - a) / (b - a)) * this.width;
+    return ((sec - (this.center - this.vs / 2)) / this.vs) * this.width;
   }
 
   sec(x) {
-    const [a, b] = this.view;
-    return a + (x / this.width) * (b - a);
+    return this.center - this.vs / 2 + (x / this.width) * this.vs;
   }
 
   localX(e) {
@@ -141,7 +165,7 @@ export class Timeline {
 
   eventAt(x) {
     const s = this.sec(x);
-    const tol = (5 / this.width) * (this.view[1] - this.view[0]);
+    const tol = (5 / this.width) * this.vs;
     let best = null;
     let bestD = Infinity;
     for (const e of this.events) {
@@ -155,6 +179,16 @@ export class Timeline {
     return this.ranges.some(([a, b]) => sec >= a && sec < b);
   }
 
+  /** Ask for the moment under the playhead (once it differs from the last ask) and hold there until it plays. */
+  settle() {
+    this.settling = false;
+    const s = Math.round(Math.min(Math.max(this.center, 0), DAY - 1));
+    this.targetCenter = this.center;
+    if (this.pending && Math.abs(this.pending.sec - s) <= 1) return;
+    this.pending = { sec: s, at: performance.now() };
+    this.h.onScrubEnd?.(s);
+  }
+
   // ---- interaction ------------------------------------------------------------------------
 
   bind() {
@@ -163,20 +197,15 @@ export class Timeline {
       cv.setPointerCapture(e.pointerId);
       this.pointers.set(e.pointerId, this.localX(e));
       this.velocity = 0;
-      this.lastUserAt = performance.now();
+      this.settling = false;
+      this.targetCenter = this.center;
       if (this.pointers.size === 2) {
         const [x1, x2] = [...this.pointers.values()];
-        this.drag = { mode: "pinch", dist: Math.abs(x2 - x1) || 1, center: this.sec((x1 + x2) / 2), view: [...this.view] };
+        this.drag = { mode: "pinch", dist: Math.abs(x2 - x1) || 1, span: this.vs };
         return;
       }
       const x = this.localX(e);
-      const ph = this.playhead !== null ? this.x(this.playhead) : -1e9;
-      if (Math.abs(x - ph) <= 12) {
-        this.drag = { mode: "scrub" };
-        this.scrubTo(x);
-      } else {
-        this.drag = { mode: "pan", x0: x, view: [...this.view], moved: false, lastX: x, lastT: performance.now() };
-      }
+      this.drag = { mode: "pan", x0: x, c0: this.center, moved: false, lastX: x, lastT: performance.now() };
       this.redraw();
     });
 
@@ -186,34 +215,34 @@ export class Timeline {
       if (this.pointers.has(e.pointerId)) this.pointers.set(e.pointerId, x);
       const d = this.drag;
       if (!d) {
-        const ph = this.playhead !== null ? this.x(this.playhead) : -1e9;
-        cv.style.cursor = Math.abs(x - ph) <= 12 ? "ew-resize" : "pointer";
+        cv.style.cursor = "grab";
         return this.redraw();
       }
-      this.lastUserAt = performance.now();
       if (d.mode === "pinch" && this.pointers.size === 2) {
         const [x1, x2] = [...this.pointers.values()];
-        const span = ((d.view[1] - d.view[0]) * d.dist) / (Math.abs(x2 - x1) || 1);
-        const f = (x1 + x2) / 2 / this.width;
-        this.setView(d.center - f * span, span, false);
-      } else if (d.mode === "scrub") {
-        this.scrubTo(x);
+        const span = Math.min(DAY, Math.max(MIN_SPAN, (d.span * d.dist) / (Math.abs(x2 - x1) || 1)));
+        this.vs = this.targetSpan = span;
+        this.redraw();
       } else if (d.mode === "pan") {
         if (Math.abs(x - d.x0) > 4) d.moved = true;
         if (!d.moved) return;
         cv.style.cursor = "grabbing";
-        const span = d.view[1] - d.view[0];
-        this.setView(d.view[0] - ((x - d.x0) / this.width) * span, span, false);
+        this.center = this.targetCenter = this.clampCenter(d.c0 - ((x - d.x0) / this.width) * this.vs);
         const now = performance.now();
         const dt = now - d.lastT;
-        if (dt > 0) this.velocity = 0.8 * ((-(x - d.lastX) / this.width) * span) / dt + 0.2 * this.velocity;
+        if (dt > 0) this.velocity = 0.8 * ((-(x - d.lastX) / this.width) * this.vs) / dt + 0.2 * this.velocity;
         d.lastX = x;
         d.lastT = now;
+        // Holding still on a spot for a moment: start that seek before the button comes up.
+        clearTimeout(this.stillTimer);
+        this.stillTimer = setTimeout(() => { if (this.drag === d) this.settle(); }, 280);
+        this.redraw();
       }
     });
 
     const end = (e) => {
       this.pointers.delete(e.pointerId);
+      clearTimeout(this.stillTimer);
       const d = this.drag;
       if (!d) return;
       if (d.mode === "pinch") {
@@ -221,18 +250,19 @@ export class Timeline {
         return;
       }
       this.drag = null;
-      this.canvas.style.cursor = "pointer";
+      this.canvas.style.cursor = "grab";
       const x = this.localX(e);
-      if (d.mode === "scrub") {
-        this.h.onScrubEnd?.(this.playhead);
-      } else if (d.mode === "pan") {
-        if (d.moved) {
-          if (performance.now() - d.lastT > 80) this.velocity = 0; // let go after holding still
-          this.redraw();
-        } else if (e.type === "pointerup") {
-          const ev = this.eventAt(x);
-          this.h.onSeek?.(Math.min(Math.max(this.sec(x), 0), DAY - 1), ev);
-        }
+      if (d.moved) {
+        if (performance.now() - d.lastT > 80) this.velocity = 0; // let go after holding still
+        if (Math.abs(this.velocity) > 1e-4) this.settling = true; // the glide seeks when it stops
+        else this.settle();
+      } else if (e.type === "pointerup") {
+        // Click: glide that moment to the playhead and play it now.
+        const ev = this.eventAt(x);
+        const s = Math.min(Math.max(this.sec(x), 0), DAY - 1);
+        this.targetCenter = this.clampCenter(ev ? ev.startSec : s);
+        this.pending = { sec: Math.round(this.targetCenter), at: performance.now() };
+        this.h.onSeek?.(s, ev);
       }
       this.redraw();
     };
@@ -249,30 +279,24 @@ export class Timeline {
       "wheel",
       (e) => {
         e.preventDefault();
-        this.lastUserAt = performance.now();
         const px = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? this.width : 1;
         const dx = e.deltaX * px;
         const dy = e.deltaY * px;
-        const [a, b] = this.target;
-        const span = b - a;
         if (Math.abs(dx) > Math.abs(dy) && !e.ctrlKey) {
-          this.setView(a + (dx / this.width) * span, span, false); // trackpad swipe: pan
+          // Trackpad swipe: move through time, and seek once the swiping stops.
+          this.velocity = 0;
+          this.settling = true;
+          this.center = this.targetCenter = this.clampCenter(this.center + (dx / this.width) * this.vs);
+          clearTimeout(this.wheelTimer);
+          this.wheelTimer = setTimeout(() => { this.wheelTimer = 0; this.settle(); }, 250);
         } else {
-          const c = this.sec(this.localX(e));
-          const f = (c - a) / span;
-          const ns = Math.min(DAY, Math.max(MIN_SPAN, span * Math.exp(dy * (e.ctrlKey ? 0.01 : 0.0018))));
-          this.setView(c - f * ns, ns, true);
+          // Zoom around the playhead.
+          this.targetSpan = Math.min(DAY, Math.max(MIN_SPAN, this.targetSpan * Math.exp(dy * (e.ctrlKey ? 0.01 : 0.0018))));
         }
+        this.redraw();
       },
       { passive: false },
     );
-  }
-
-  scrubTo(x) {
-    const s = Math.min(Math.max(this.sec(x), 0), DAY - 1);
-    this.playhead = s;
-    this.h.onScrub?.(s);
-    this.redraw();
   }
 
   // ---- drawing ----------------------------------------------------------------------------
@@ -296,22 +320,22 @@ export class Timeline {
     const dt = Math.min(50, t - (this.lastFrame || t));
     this.lastFrame = t;
     let moving = false;
-    // Inertia after a flung pan.
+    // Inertia after a fling; it asks for the resting spot when it stops.
     if (!this.drag && Math.abs(this.velocity) > 1e-4) {
-      const [a, b] = this.target;
-      this.setView(a + this.velocity * dt, b - a, false);
+      const c = this.clampCenter(this.center + this.velocity * dt);
+      if (c !== this.center + this.velocity * dt) this.velocity = 0; // hit the start of the day or now
+      this.center = this.targetCenter = c;
       this.velocity *= Math.pow(0.92, dt / 16);
+      if (Math.abs(this.velocity) <= 1e-4) this.velocity = 0;
       moving = true;
-    } else this.velocity = 0;
-    // Ease the view towards its target (zoom steps glide instead of jumping).
-    const k = 1 - Math.pow(1 - 0.3, dt / 16);
-    for (let i = 0; i < 2; i++) {
-      const d = this.target[i] - this.view[i];
-      if (Math.abs(d) > (this.target[1] - this.target[0]) * 1e-4) {
-        this.view[i] += d * k;
-        moving = true;
-      } else this.view[i] = this.target[i];
     }
+    if (this.settling && !this.drag && this.velocity === 0 && !this.wheelTimer) this.settle();
+    // Ease towards the targets (zoom steps and follow glide instead of jumping).
+    const k = 1 - Math.pow(1 - 0.3, dt / 16);
+    const dc = this.targetCenter - this.center;
+    if (Math.abs(dc) > this.vs * 1e-4) { this.center += dc * k; moving = true; } else this.center = this.targetCenter;
+    const ds = this.targetSpan - this.vs;
+    if (Math.abs(ds) > this.vs * 1e-4) { this.vs += ds * k; moving = true; } else this.vs = this.targetSpan;
     this.draw();
     if (moving) this.redraw();
   }
@@ -321,16 +345,19 @@ export class Timeline {
     if (!w) return;
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     ctx.clearRect(0, 0, w, H);
-    const [a, b] = this.view;
-    const span = b - a;
+    const a = this.center - this.vs / 2;
+    const b = this.center + this.vs / 2;
+    const span = this.vs;
     const pps = w / span; // px per second
+    const d0 = Math.max(0, this.x(0));
+    const d1 = Math.min(w, this.x(DAY));
 
-    // Track
-    roundRect(ctx, 0, TRACK_Y, w, TRACK_H, 8);
+    // Track (the day only; before midnight / after the end of the day stays empty)
+    roundRect(ctx, d0, TRACK_Y, Math.max(0, d1 - d0), TRACK_H, 8);
     ctx.fillStyle = "rgb(255 255 255 / 0.035)";
     ctx.fill();
     ctx.save();
-    roundRect(ctx, 0, TRACK_Y, w, TRACK_H, 8);
+    roundRect(ctx, d0, TRACK_Y, Math.max(0, d1 - d0), TRACK_H, 8);
     ctx.clip();
 
     // 24/7 coverage: a soft tint across the track, with a crisp line along its foot.
@@ -349,7 +376,6 @@ export class Timeline {
       const x0 = Math.max(0, this.x(this.now));
       ctx.fillStyle = "rgb(0 0 0 / 0.28)";
       ctx.fillRect(x0, TRACK_Y, w - x0, TRACK_H);
-      // Hatching, clipped to the empty stretch so the slanted lines don't run into recorded time.
       ctx.save();
       ctx.beginPath();
       ctx.rect(x0, TRACK_Y, w - x0, TRACK_H);
@@ -380,7 +406,6 @@ export class Timeline {
       ctx.fillStyle = on ? c.warn : e === hoverEv ? lighten(base) : base;
       roundRect(ctx, x1, ey, wd, eh, Math.min(3, wd / 2));
       ctx.fill();
-      // Its type's glyph, inside the mark once it's wide enough (zoomed in) and not crowding the last one.
       if (wd >= 20 && x1 - lastGlyphX >= 22) {
         drawGlyph(ctx, type, x1 + Math.min(wd / 2, 12), ey + eh / 2, 16, on ? "#111" : "#fff");
         lastGlyphX = x1;
@@ -398,34 +423,33 @@ export class Timeline {
     }
     ctx.restore();
 
-    // Ticks and labels (12-hour).
+    // Ticks and labels (12-hour): labelled majors ~78 px apart, minors down to ~7 px.
     const labelStep = LABEL_STEPS.find((s) => s * pps >= 78) ?? 21600;
     let minor = MINOR_FOR[labelStep];
     if (minor * pps < 7) minor = labelStep;
     ctx.font = `500 11px ${this.font}`;
     ctx.textBaseline = "middle";
     ctx.textAlign = "center";
-    const phX = this.playhead !== null ? this.x(this.playhead) : null;
+    const phX = w / 2;
     const hovX = this.hoverX !== null && !this.drag ? this.hoverX : null;
-    for (let t = Math.ceil(a / minor) * minor; t <= b; t += minor) {
+    for (let t = Math.max(0, Math.ceil(a / minor) * minor); t <= Math.min(b, DAY); t += minor) {
       const x = Math.round(this.x(t)) + 0.5;
       const major = t % labelStep === 0;
       ctx.strokeStyle = major ? "rgb(255 255 255 / 0.22)" : "rgb(255 255 255 / 0.09)";
       ctx.beginPath();
       ctx.moveTo(x, major ? 20 : 23);
-      ctx.lineTo(x, 27);
+      ctx.lineTo(x, major ? TRACK_Y + 10 : 27);
       ctx.stroke();
       if (major) {
-        // Leave room for the playhead / hover readouts.
-        if ((phX !== null && Math.abs(x - phX) < 52) || (hovX !== null && Math.abs(x - hovX) < 52)) continue;
-        const label = t % 3600 === 0 ? clock12(t, { minutes: false }) : clock12(t);
+        if (Math.abs(x - phX) < 52 || (hovX !== null && Math.abs(x - hovX) < 52)) continue;
+        const label = labelStep < 60 ? clock12(t, { seconds: true }) : t % 3600 === 0 ? clock12(t, { minutes: false }) : clock12(t);
         ctx.fillStyle = c.muted;
-        ctx.fillText(label, Math.min(Math.max(x, 22), w - 22), 10);
+        ctx.fillText(label, x, 10);
       }
     }
 
     // Hover line + readout
-    if (hovX !== null && (phX === null || Math.abs(hovX - phX) > 3)) {
+    if (hovX !== null && Math.abs(hovX - phX) > 3) {
       const s = Math.min(Math.max(this.sec(hovX), 0), DAY - 1);
       ctx.fillStyle = "rgb(255 255 255 / 0.35)";
       ctx.fillRect(Math.round(hovX), 22, 1, H - 24);
@@ -437,19 +461,14 @@ export class Timeline {
       pill(ctx, label, hovX, 10, w, "rgb(255 255 255 / 0.12)", c.text);
     }
 
-    // Playhead
-    if (phX !== null && phX >= -10 && phX <= w + 10) {
-      const scrub = this.drag?.mode === "scrub";
-      ctx.fillStyle = "rgb(0 0 0 / 0.45)";
-      ctx.fillRect(Math.round(phX) - 1.5, 21, 4, H - 22);
-      ctx.fillStyle = scrub ? c.warn : "#fff";
-      ctx.fillRect(Math.round(phX) - 1, 21, 2, H - 22);
-      // Knob at the foot, a grab handle.
-      ctx.beginPath();
-      ctx.arc(Math.round(phX), H - 4, 4, 0, Math.PI * 2);
-      ctx.fill();
-      pill(ctx, clock12(this.playhead, { seconds: true }), phX, 10, w, scrub ? c.warn : "#fff", "#111");
-    }
+    // The fixed playhead, with the time under it (the time being moved to while the timeline is moving).
+    const moving = this.busy();
+    ctx.fillStyle = "rgb(0 0 0 / 0.45)";
+    ctx.fillRect(Math.round(phX) - 1.5, 21, 4, H - 22);
+    ctx.fillStyle = moving ? c.warn : "#fff";
+    ctx.fillRect(Math.round(phX) - 1, 21, 2, H - 22);
+    const shown = moving || this.playhead === null ? this.center : this.playhead;
+    pill(ctx, clock12(Math.min(Math.max(shown, 0), DAY - 1), { seconds: true }), phX, 10, w, moving ? c.warn : "#fff", "#111");
   }
 }
 

@@ -1886,7 +1886,6 @@ const pb = {
   init() {
     this.tl = new Timeline($("#pb-tl"), {
       onSeek: (sec, ev) => this.clickAt(sec, ev),
-      onScrub: (sec) => this.scrub(sec),
       onScrubEnd: (sec) => this.scrubEnd(sec),
     });
     try {
@@ -2218,6 +2217,7 @@ const pb = {
   /** Play the 24/7 recording from epoch ms `ms`. `hold`: show that frame and stay paused (scrubbing). */
   seekTo(ms, { hold = false } = {}) {
     ms = Math.min(ms, Date.now() - 4000);
+    this.tl?.hold(ms / 1000 - this.dayStart());
     this.msg("");
     this.target = ms;
     this.busy(true);
@@ -2271,10 +2271,20 @@ const pb = {
     if (this.mode === "clip" && this.clip && this.clip.dayStart === this.dayStart() && sec >= this.clip.startSec && sec <= this.clip.endSec) return;
     if (frames && this.covered(sec)) return this.seekTo((this.dayStart() + sec) * 1000);
     const ev = this.events.find((e) => sec >= e.startSec && sec <= e.endSec);
-    if (ev) this.playClip(ev);
+    if (ev) return this.playClip(ev);
+    // Stopped in a gap: the next recording after it (24/7 or an event), else the last one before it.
+    const nextRange = frames ? this.ranges.find(([a]) => a > sec)?.[0] : undefined;
+    const nextEv = this.events.find((e) => e.startSec > sec);
+    if (nextRange !== undefined && (!nextEv || nextRange <= nextEv.startSec)) return this.seekTo((this.dayStart() + nextRange) * 1000);
+    if (nextEv) return this.playEvent(nextEv);
+    const last = frames ? this.ranges[this.ranges.length - 1] : null;
+    if (last) return this.seekTo((this.dayStart() + Math.max(last[0], last[1] - 10)) * 1000);
+    if (this.events.length) return this.playEvent(this.events[this.events.length - 1]);
+    this.msg(`Nothing recorded at ${clock12(sec)}.`);
   },
 
   playClip(e) {
+    this.tl?.hold(e.startSec);
     this.stopCont();
     this.mode = "clip";
     this.clip = { ...e, dayStart: this.dayStart() };
