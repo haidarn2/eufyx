@@ -78,7 +78,9 @@ internal class AccessUnit(val keyframe: Boolean, val width: Int, val height: Int
  * is shorter) — 64,000 bytes on a HomeBase 2, 409,600 on a HomeBase 3 (measured on 24/7 channel 101), and reports
  * a unit whose tail never arrived (SDK `AccessUnitAssembler`).
  */
-internal class AccessUnitAssembler(private val chunkBytes: Int, private val onDropped: (() -> Unit)? = null) {
+internal class AccessUnitAssembler(private val chunkSizes: IntArray, private val onDropped: (() -> Unit)? = null) {
+    constructor(chunkBytes: Int, onDropped: (() -> Unit)? = null) : this(intArrayOf(chunkBytes), onDropped)
+
     private var openHeader: ByteArray? = null
     private val chunks = ArrayList<ByteArray>()
     private var carried = 0
@@ -88,7 +90,7 @@ internal class AccessUnitAssembler(private val chunkBytes: Int, private val onDr
         if (frame.size < VideoHeader.LEN) { discard(); return null }
         val body = decode(frame)
         if (body == null || body.isEmpty()) { discard(); return null }
-        val full = VideoHeader.payloadLength(frame) == chunkBytes
+        val full = VideoHeader.payloadLength(frame).let { n -> chunkSizes.any { it == n } }
         val open = openHeader
         if (open != null && sameUnit(open, frame) && !beginsAccessUnit(body)) {
             chunks += body; carried += body.size

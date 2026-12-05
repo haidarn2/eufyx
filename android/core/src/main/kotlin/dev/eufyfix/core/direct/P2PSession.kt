@@ -68,6 +68,10 @@ internal class P2PSession(
     private val connectedSignal = CompletableDeferred<Unit>()
     private val level2Signal = CompletableDeferred<Boolean>()
 
+    /** Why the session ended (for logs and errors). */
+    @Volatile var closeReason: String? = null
+        private set
+
     @Volatile var peer: InetSocketAddress? = null
         private set
     val isConnected get() = peer != null && !closed.get()
@@ -96,6 +100,7 @@ internal class P2PSession(
     val videoGapListeners = CopyOnWriteArrayList<() -> Unit>()
     val closeListeners = CopyOnWriteArrayList<() -> Unit>()
 
+    private val createdAt = System.currentTimeMillis()
     private val pump = Thread({ runPump() }, "p2p-$label").apply { isDaemon = true; priority = Thread.MAX_PRIORITY - 1 }
 
     // ---- inbound sequencing / reassembly state (pump thread only) ----
@@ -114,8 +119,8 @@ internal class P2PSession(
     /** Wait for the handshake; throws [P2PUnreachableException] after `timeoutMs`. */
     suspend fun awaitConnected(timeoutMs: Long = 20_000) {
         withTimeoutOrNull(timeoutMs) { connectedSignal.await() }
-            ?: throw P2PUnreachableException("HomeBase $stationSn did not answer on the LAN (${localAddress ?: "broadcast"})")
-        if (closed.get()) throw P2PUnreachableException("session to $stationSn closed")
+            ?: throw P2PUnreachableException("HomeBase $stationSn did not answer the LAN lookup in ${timeoutMs / 1000} s (sent to ${localAddress ?: "broadcast only"}:32108 from local port ${socket.localPort}; firewall/NAT may drop its reply, which comes from another port)")
+        if (closed.get()) throw P2PUnreachableException("session to $stationSn closed before connecting: $closeReason")
     }
 
     /** Wait for the level-2 key; false when the station offers none (or it did not arrive in time). */
@@ -163,9 +168,13 @@ internal class P2PSession(
                 }
             }
         } catch (e: Exception) {
-            if (!closed.get()) log("[p2p $label] pump stopped: $e")
+            if (!closed.get()) log("[p2p $label] receive loop failed: $e")
+            stopReason = "receive loop failed: $e"
+        } catch (e: Throwable) {
+            stopReason = "receive loop crashed: $e"
+            throw e
         } finally {
-            if (!closed.get()) close()
+            if (!closed.get()) close(stopReason ?: "receive loop ended")
         }
     }
 
@@ -173,13 +182,11 @@ internal class P2PSession(
         val p = peer
         if (p == null) {
             if (now >= nextLookupNs) {
-                nextLookupNs = now + 1_000_000_000L
+                // Fast at first (a LAN answer takes ~0.3 s), then the SDK's 1 s cadence.
+                nextLookupNs = now + if (now < connectDeadlineNs - 43_000_000_000L) 100_000_000L else 1_000_000_000L
                 sendLookups()
             }
-            if (now > connectDeadlineNs) {
-                log("[p2p $label] connect timeout")
-                close()
-            }
+            if (now > connectDeadlineNs) close("no answer to the LAN lookup within 45 s (target ${localAddress ?: "broadcast only"}:32108)")
             return
         }
         if (now >= nextPingNs) {
@@ -205,15 +212,31 @@ internal class P2PSession(
         val payload = byteArrayOf(0, 0)
         val msg = P2PWire.frameMessage(P2PWire.LOCAL_LOOKUP, payload)
         if (broadcast) sendTo(InetSocketAddress("255.255.255.255", P2PWire.LOCAL_LOOKUP_PORT), msg)
-        localAddress?.let { sendTo(InetSocketAddress(it, P2PWire.LOCAL_LOOKUP_PORT), msg) }
+        localAddress?.let {
+            sendTo(InetSocketAddress(it, P2PWire.LOCAL_LOOKUP_PORT), msg)
+        }
     }
 
+    private val sendFailures = java.util.Collections.synchronizedSet(HashSet<String>())
+
+    /**
+     * Sends from other threads (the app's, possibly Android's main thread, where socket I/O is forbidden) go through
+     * one sender thread, in order; the pump thread (ACKs, heartbeat, retransmits) sends directly.
+     */
+    private val sender = java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r, "p2p-send-$label").apply { isDaemon = true } }
+
     private fun sendTo(addr: InetSocketAddress, bytes: ByteArray) {
+        if (closed.get()) return
+        if (Thread.currentThread() === pump) sendNow(addr, bytes)
+        else try { sender.execute { sendNow(addr, bytes) } } catch (_: java.util.concurrent.RejectedExecutionException) {}
+    }
+
+    private fun sendNow(addr: InetSocketAddress, bytes: ByteArray) {
         if (closed.get()) return
         try {
             socket.send(DatagramPacket(bytes, bytes.size, addr))
         } catch (e: Exception) {
-            if (!closed.get()) log("[p2p $label] send to $addr failed: $e")
+            if (!closed.get() && sendFailures.add("$addr ${e.javaClass.simpleName}")) log("[p2p $label] send to $addr failed: $e")
         }
     }
 
@@ -221,6 +244,7 @@ internal class P2PSession(
         if (len < 4 || b[0] != 0xF1.toByte()) return
         val type = b.u8(1)
         val p = peer
+        if (DEBUG_P2P && p == null) log("[p2p $label] <<< ${from.hostAddress}:$port type=${"%02x".format(type)} len=$len")
         val fromPeer = p != null && p.address == from && p.port == port
         if (fromPeer && (type == P2PWire.R_PONG || type == P2PWire.R_ACK)) lastPeerAnswerNs = System.nanoTime()
         when (type) {
@@ -230,10 +254,7 @@ internal class P2PSession(
             P2PWire.R_PONG -> lastPongData = if (len > 4) b.copyOfRange(4, len) else null
             P2PWire.R_ACK -> onAck(b, len)
             P2PWire.R_DATA -> if (fromPeer) onData(b, len)
-            P2PWire.R_END -> if (fromPeer) {
-                log("[p2p $label] station ended the session")
-                close()
-            }
+            P2PWire.R_END -> if (fromPeer) close("the station ended the session (END)")
         }
     }
 
@@ -246,7 +267,7 @@ internal class P2PSession(
     private fun onConnected(addr: InetSocketAddress) {
         peer = addr
         connectedAtMs = System.currentTimeMillis()
-        log("[p2p $label] connected to ${addr.address.hostAddress}:${addr.port}")
+        log("[p2p $label] connected to ${addr.address.hostAddress}:${addr.port} after ${System.currentTimeMillis() - createdAt} ms")
         sendCommand(Cmd.GATEWAYINFO)
         sendTo(addr, P2PWire.frameMessage(P2PWire.PING, lastPongData))
         nextPingNs = System.nanoTime() + 5_000_000_000L
@@ -388,7 +409,10 @@ internal class P2PSession(
                 try { data = Crypto.aesEcb(false, level1Key, data) } catch (_: Exception) {}
             }
         }
-        if (h.commandId == Cmd.GATEWAYINFO && h.signCode <= 1) onGatewayInfo(data, h.version)
+        if (h.commandId == Cmd.GATEWAYINFO && h.signCode <= 1) {
+            if (level2Key == null && !level2Negotiating) log("[p2p $label] gateway info v${h.version} after ${System.currentTimeMillis() - createdAt} ms")
+            onGatewayInfo(data, h.version)
+        }
         if (h.commandId == Cmd.DATABASE) {
             val chunk: ByteArray? = when {
                 openedLevel2 -> data
@@ -454,7 +478,7 @@ internal class P2PSession(
                     return@launch
                 }
                 level2Key = plain.copyOf(32)
-                log("[p2p $label] level-2 key ready (cipher $cipherId)")
+                log("[p2p $label] level-2 key ready (cipher $cipherId) after ${System.currentTimeMillis() - createdAt} ms")
                 // The SDK asks for the station's param table once level-2 is up.
                 sendRawLevel2(STATION_TABLE_QUERY, 0, Cmd.CAMERA_INFO)
                 level2Signal.complete(true)
@@ -612,20 +636,33 @@ internal class P2PSession(
         }
     }
 
-    override fun close() {
+    @Volatile private var stopReason: String? = null
+
+    override fun close() = close("closed by the app")
+
+    fun close(reason: String) {
         if (!closed.compareAndSet(false, true)) return
-        peer?.let {
-            try { socket.send(DatagramPacket(P2PWire.frameMessage(P2PWire.END).let { b -> b }, 4, it)) } catch (_: Exception) {}
-        }
-        try { socket.close() } catch (_: Exception) {}
+        closeReason = reason
+        val end = P2PWire.frameMessage(P2PWire.END)
+        try {
+            sender.execute { peer?.let { try { socket.send(DatagramPacket(end, end.size, it)) } catch (_: Exception) {} } }
+        } catch (_: Exception) {}
+        sender.shutdown()
+        // The socket closes once queued sends (and the END) are out; never block the caller for it.
+        Thread({
+            try { sender.awaitTermination(500, java.util.concurrent.TimeUnit.MILLISECONDS) } catch (_: Exception) {}
+            try { socket.close() } catch (_: Exception) {}
+        }, "p2p-close-$label").apply { isDaemon = true }.start()
         scope.cancel()
         connectedSignal.complete(Unit)
         level2Signal.complete(false)
-        log("[p2p $label] closed")
+        log("[p2p $label] closed: $reason (connected: ${peer != null}, level-2: ${level2Key != null}, ${System.currentTimeMillis() - createdAt} ms after start)")
         for (l in closeListeners) try { l() } catch (_: Exception) {}
     }
 
     companion object {
+        /** Log every datagram received before the handshake completes (diagnosing firewalls/NAT). */
+        private val DEBUG_P2P = try { System.getenv("EUFY_DEBUG_P2P") != null } catch (_: Exception) { false }
         val GCM_AAD = "eufy security".toByteArray()
         const val LEVEL2_SEQ_BASE = 16909056L
         val STATION_TABLE_QUERY = "ff00000087030000".unhex()

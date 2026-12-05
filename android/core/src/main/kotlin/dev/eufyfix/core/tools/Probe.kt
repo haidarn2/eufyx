@@ -60,14 +60,17 @@ fun main(args: Array<String>) {
             val out = args.getOrNull(3)
             DirectBackend(store, log = { System.err.println(it) }).use { b ->
                 runBlocking { b.devices() }
-                val sink = CaptureSink(out)
-                val t0 = System.currentTimeMillis()
-                sink.t0 = t0
-                val h = b.live(sn, sink, audio = true)
-                Thread.sleep(secs * 1000L)
-                h.close()
-                Thread.sleep(800)
-                sink.report("live", System.currentTimeMillis() - t0)
+                val repeat = args.getOrNull(4)?.toInt() ?: 1
+                for (i in 1..repeat) {
+                    val sink = CaptureSink(if (i == 1) out else null)
+                    val t0 = System.currentTimeMillis()
+                    sink.t0 = t0
+                    val h = b.live(sn, sink, audio = true)
+                    Thread.sleep(secs * 1000L)
+                    h.close()
+                    Thread.sleep(800)
+                    sink.report("live #$i", System.currentTimeMillis() - t0)
+                }
             }
         }
         "auth" -> runBlocking {

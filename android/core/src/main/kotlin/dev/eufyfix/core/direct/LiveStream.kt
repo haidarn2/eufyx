@@ -30,7 +30,8 @@ internal class LiveStream(
     private var startKey = "ecc"
     private var keyAnswered = false
     private var unitOpenedBy = "plain"
-    private val assembler = AccessUnitAssembler(AccessUnitAssembler.HB2_CHUNK) { awaitingKeyframe = true }
+    // Live pieces seen on a HomeBase 3 are whole units up to ~330 KB; accept both known split sizes to be safe.
+    private val assembler = AccessUnitAssembler(intArrayOf(AccessUnitAssembler.HB2_CHUNK, AccessUnitAssembler.HB3_CHUNK)) { awaitingKeyframe = true }
     @Volatile private var awaitingKeyframe = false
     private var params: AnnexB.ParamSets? = null
     private var codec: VideoCodec = VideoCodec.H264
@@ -59,7 +60,7 @@ internal class LiveStream(
     fun start(): LiveStream {
         session.frameListeners += frameListener
         session.videoGapListeners += gapListener
-        session.closeListeners += { if (!stopped) finish(IllegalStateException("the HomeBase closed the session")) }
+        session.closeListeners += { if (!stopped) finish(IllegalStateException("P2P session ended: ${session.closeReason}")) }
         sendStart()
         ka = timer.scheduleWithFixedDelay({ tick() }, 1000, 1000, TimeUnit.MILLISECONDS)
         return this

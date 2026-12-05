@@ -1,5 +1,7 @@
 package dev.eufyfix.core.direct
 
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import java.util.concurrent.ConcurrentHashMap
 
@@ -50,7 +52,7 @@ internal class Stations(
         return m.withLockCompat {
             control[addr.sn]?.let { s ->
                 if (s.isConnected && s.pathAnswering) return@withLockCompat s
-                s.close()
+                s.close(if (s.isConnected) "replaced: the station stopped answering the heartbeat" else "replaced: not connected")
                 control.remove(addr.sn)
             }
             val t0 = System.currentTimeMillis()
@@ -59,7 +61,8 @@ internal class Stations(
                 s.awaitConnected()
                 s.awaitLevel2(10_000)
             } catch (e: Exception) {
-                s.close(); throw e
+                s.close(if (e is kotlinx.coroutines.CancellationException) "cancelled while connecting (caller went away)" else "control connect failed: ${e.message}")
+                throw e
             }
             log("[stations] control session to ${addr.sn.takeLast(4)} ready in ${System.currentTimeMillis() - t0} ms (level-2: ${s.hasLevel2Key})")
             s.closeListeners += { control.remove(addr.sn, s) }
@@ -68,20 +71,65 @@ internal class Stations(
         }
     }
 
-    /** A dedicated session for one media stream. The caller closes it. */
-    suspend fun mediaSession(addr: StationAddr, label: String): P2PSession {
+    private class Spare(val session: P2PSession, val at: Long)
+    private val spares = ConcurrentHashMap<String, Spare>()
+    private val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
+    /** Keep one connected, keyed media session ready per station (cuts ~0.5 s off a live start). */
+    @Volatile var keepSpare = true
+
+    private suspend fun openMedia(addr: StationAddr, label: String): P2PSession {
         val s = newSession(addr, label).start()
         try {
             s.awaitConnected()
             if (!s.awaitLevel2(10_000)) throw StationKeyUnavailableException("no level-2 key from ${addr.sn}")
         } catch (e: Exception) {
-            s.close(); throw e
+            s.close(if (e is kotlinx.coroutines.CancellationException) "cancelled while connecting (caller went away)" else "media connect failed: ${e.message}")
+            throw e
         }
         return s
     }
 
+    /** A dedicated session for one media stream (a warm spare when one is ready). The caller closes it. */
+    suspend fun mediaSession(addr: StationAddr, label: String): P2PSession {
+        val spare = spares.remove(addr.sn)
+        val s = if (spare != null && spare.session.isConnected && spare.session.hasLevel2Key && spare.session.pathAnswering &&
+            System.currentTimeMillis() - spare.at < SPARE_TTL_MS) spare.session else {
+            spare?.session?.close("spare session expired or unusable")
+            openMedia(addr, label)
+        }
+        if (keepSpare) prepareSpare(addr)
+        return s
+    }
+
+    /** Open a spare media session for the station in the background (no-op when one is ready). */
+    fun prepareSpare(addr: StationAddr) {
+        if (spares.containsKey(addr.sn)) return
+        scope.launch {
+            try {
+                val s = openMedia(addr, "${addr.sn.takeLast(4)}/spare")
+                val prev = spares.putIfAbsent(addr.sn, Spare(s, System.currentTimeMillis()))
+                if (prev != null) s.close("a spare already exists")
+                else {
+                    kotlinx.coroutines.delay(SPARE_TTL_MS)
+                    val cur = spares[addr.sn]
+                    if (cur != null && cur.session === s && spares.remove(addr.sn, cur)) s.close("unused spare expired")
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+            } catch (e: Exception) {
+                log("[stations] spare session failed: ${e.message}")
+            }
+        }
+    }
+
     fun closeAll() {
-        for (s in control.values) s.close()
+        for (s in control.values) s.close("backend closed")
         control.clear()
+        for (s in spares.values) s.session.close("backend closed")
+        spares.clear()
+        scope.cancel()
+    }
+
+    companion object {
+        const val SPARE_TTL_MS = 180_000L
     }
 }

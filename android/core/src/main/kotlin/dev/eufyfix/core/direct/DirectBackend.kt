@@ -43,7 +43,7 @@ class DirectBackend(
     /** Whether a usable cached session is held (no network). */
     val loggedIn: Boolean get() = cloud.loggedIn
 
-    override suspend fun devices(refresh: Boolean): List<Device> = deviceInfos(refresh).map { it.device }
+    override suspend fun devices(refresh: Boolean): List<Device> = io { deviceInfos(refresh).map { it.device } }
 
     internal suspend fun deviceInfos(refresh: Boolean = false): List<DeviceInfo> {
         if (!refresh && infos.isNotEmpty()) return infos
@@ -74,6 +74,23 @@ class DirectBackend(
         return i.channel ?: throw IllegalStateException("no channel for $sn")
     }
 
+    /**
+     * Optional: connect to every HomeBase now (control session + one warm media session), so the first command and
+     * the first live view skip the ~0.5 s P2P handshake. Safe to call repeatedly.
+     */
+    suspend fun warmUp(): Unit = io {
+        val infos = deviceInfos()
+        for (st in infos.filter { i -> infos.any { it.attached && it.stationSn == i.sn } }) {
+            try {
+                val addr = stationAddr(st.sn)
+                stations.controlSession(addr)
+                stations.prepareSpare(addr)
+            } catch (e: Exception) {
+                log("[backend] warm-up of ${st.sn.takeLast(4)} failed: ${e.message}")
+            }
+        }
+    }
+
     // ---------------------------------------------------------------------------------------------
     // Live
 
@@ -88,15 +105,16 @@ class DirectBackend(
                 val t0 = System.currentTimeMillis()
                 val session = stations.mediaSession(stationAddr(sn), "${sn.takeLast(4)}/live")
                 log("[live ${sn.takeLast(4)}] media session ready in ${System.currentTimeMillis() - t0} ms")
-                if (handle.closed) { session.close(); return@launch }
+                if (handle.closed) { session.close("live closed before it started"); return@launch }
                 val ls = LiveStream(session, channel, sink, handle.wantAudio, log) {
                     // Let the stop be acknowledged before the session ends.
-                    scope.launch { delay(400); session.close() }
+                    scope.launch { delay(400); session.close("live stream ended") }
                 }
                 handle.stream = ls
                 ls.start()
                 if (handle.closed) ls.stop()
             } catch (e: Throwable) {
+                log("[live ${sn.takeLast(4)}] failed to start: ${e.message ?: e}")
                 if (!handle.closed) try { sink.onEnd(e) } catch (_: Exception) {}
             }
         }
@@ -125,17 +143,20 @@ class DirectBackend(
         EventPlayback.open(this, scope, sn, eventId, sink, log)
 
     override suspend fun continuousRanges(sn: String, fromSec: Long, toSec: Long): List<Range> =
-        ContinuousPlayback.ranges(this, sn, fromSec, toSec)
+        io { ContinuousPlayback.ranges(this, sn, fromSec, toSec) }
 
-    override suspend fun events(sn: String, day: String): List<RecordedEvent> = db.events(sn, day)
+    override suspend fun events(sn: String, day: String): List<RecordedEvent> = io { db.events(sn, day) }
 
-    override suspend fun latestPicture(sn: String): Picture? = db.latestPicture(sn)
+    override suspend fun latestPicture(sn: String): Picture? = io { db.latestPicture(sn) }
 
     override suspend fun snapshot(sn: String): Picture? = null
 
-    override suspend fun ptz(sn: String, op: PtzOp) = Control.ptz(this, sn, op)
+    override suspend fun ptz(sn: String, op: PtzOp) = io { Control.ptz(this, sn, op) }
 
-    override suspend fun setProperty(sn: String, name: String, value: Any) = Control.setProperty(this, sn, name, value)
+    override suspend fun setProperty(sn: String, name: String, value: Any) = io { Control.setProperty(this, sn, name, value) }
+
+    /** All network work runs off the caller's thread (Android forbids sockets on the main thread). */
+    private suspend inline fun <T> io(crossinline block: suspend () -> T): T = kotlinx.coroutines.withContext(Dispatchers.IO) { block() }
 
     override fun close() {
         stations.closeAll()
