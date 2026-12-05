@@ -90,6 +90,12 @@ fun HomeScreen(model: AppModel, onOpen: (sn: String, tab: String, event: Recorde
         state.cameras.sortedWith(compareBy<Device>({ order.indexOf(it.sn).let { i -> if (i < 0) Int.MAX_VALUE else i } }, { it.name.lowercase() }))
     }
     val currentCams by androidx.compose.runtime.rememberUpdatedState(cams)
+    // Other devices: HomeBases first, then by kind and name, until arranged the same way (keys "o" + serial).
+    val otherOrder = remember { androidx.compose.runtime.mutableStateListOf<String>().apply { addAll(model.settings.otherOrder) } }
+    val others = remember(state.others, otherOrder.toList()) { sortOthers(state.others, otherOrder) }
+    val currentOthers by androidx.compose.runtime.rememberUpdatedState(others)
+    /** The keys a held item moves among: the cameras' or the other devices'. */
+    fun groupOf(key: String?): List<String> = currentCams.map { it.sn }.let { c -> if (key == null || key in c) c else currentOthers.map { "o" + it.sn } }
     // Reordering. Everything is in the list's own coordinates (the ones its layout info uses): `want` is where the
     // held card's top-left should be drawn; the card is translated there from its slot at draw time, using that
     // frame's layout, so it never lags a frame behind a swap or a scroll (that lag was the flicker).
@@ -107,7 +113,7 @@ fun HomeScreen(model: AppModel, onOpen: (sn: String, tab: String, event: Recorde
     val pad = with(density) { 16.dp.toPx() } // the grid's content padding: pointer = layout offset + pad
     fun slot(key: String) = gridState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == key }
     fun move(from: String, to: String) {
-        val list = currentCams.map { it.sn }.toMutableList()
+        val list = groupOf(from).toMutableList()
         val i = list.indexOf(from)
         val j = list.indexOf(to)
         if (i < 0 || j < 0) return
@@ -117,8 +123,13 @@ fun HomeScreen(model: AppModel, onOpen: (sn: String, tab: String, event: Recorde
         val idx = gridState.firstVisibleItemIndex
         val off = gridState.firstVisibleItemScrollOffset
         list.add(j, list.removeAt(i))
-        order.clear()
-        order.addAll(list)
+        if (from in currentCams.map { it.sn }) {
+            order.clear()
+            order.addAll(list)
+        } else {
+            otherOrder.clear()
+            otherOrder.addAll(list.map { it.removePrefix("o") })
+        }
         gridState.requestScrollToItem(idx, off)
     }
     /** Keep the held card under the finger; once its centre is over another card's slot, take that slot. */
@@ -126,7 +137,7 @@ fun HomeScreen(model: AppModel, onOpen: (sn: String, tab: String, event: Recorde
         val key = dragging ?: return
         want = finger - grab
         val info = gridState.layoutInfo.visibleItemsInfo
-        val keys = currentCams.map { it.sn }
+        val keys = groupOf(key)
         val size = (info.firstOrNull { it.key == key } ?: info.firstOrNull { it.key in keys })?.size ?: return
         val cx = want.x + size.width / 2f
         val cy = want.y + size.height / 2f
@@ -156,7 +167,7 @@ fun HomeScreen(model: AppModel, onOpen: (sn: String, tab: String, event: Recorde
             }
             // Only while there are camera cards off screen that way: the card can't go past the first/last camera,
             // so scrolling on into the feed below (or the header above) would just leave it behind.
-            val keys = currentCams.map { it.sn }
+            val keys = groupOf(dragging)
             val start = gridState.layoutInfo.viewportStartOffset.toFloat()
             val end = gridState.layoutInfo.viewportEndOffset.toFloat()
             val first = keys.firstOrNull()?.let { slot(it) }
@@ -182,11 +193,37 @@ fun HomeScreen(model: AppModel, onOpen: (sn: String, tab: String, event: Recorde
         val from = if (me != null) Offset(want.x - me.offset.x, want.y - me.offset.y) else Offset.Zero
         dragging = null
         settling = key
-        model.settings.cameraOrder = currentCams.map { it.sn }
+        if (key in currentCams.map { it.sn }) model.settings.cameraOrder = currentCams.map { it.sn }
+        else model.settings.otherOrder = currentOthers.map { it.sn }
         scope.launch {
             settle.snapTo(from)
             settle.animateTo(Offset.Zero, androidx.compose.animation.core.spring(dampingRatio = 0.8f, stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow))
             if (settling == key) settling = null
+        }
+    }
+    /** The held item follows the finger (from this frame's slot, read at draw time); a dropped one glides home. */
+    fun Modifier.held(key: String): Modifier {
+        val isDragged = dragging == key
+        val isSettling = settling == key
+        return zIndex(if (isDragged || isSettling) 1f else 0f).graphicsLayer {
+            if (isDragged) {
+                val me = slot(key)
+                if (me != null) {
+                    translationX = want.x - me.offset.x
+                    translationY = want.y - me.offset.y
+                }
+                scaleX = 1.03f
+                scaleY = 1.03f
+                shadowElevation = 28f
+            } else if (isSettling) {
+                val t = settle.value
+                translationX = t.x
+                translationY = t.y
+                val k = (kotlin.math.abs(t.x) + kotlin.math.abs(t.y)).coerceAtMost(40f) / 40f
+                scaleX = 1f + 0.03f * k
+                scaleY = scaleX
+                shadowElevation = 28f * k
+            }
         }
     }
     Column(Modifier.fillMaxSize().background(C.bg).windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))) {
@@ -200,7 +237,7 @@ fun HomeScreen(model: AppModel, onOpen: (sn: String, tab: String, event: Recorde
                     // A long press on a camera card picks it up (a scroll that starts first cancels this).
                     val lp = awaitLongPressOrCancellation(down.id) ?: return@awaitEachGesture
                     if (dragging != null) return@awaitEachGesture
-                    val keys = currentCams.map { it.sn }
+                    val keys = currentCams.map { it.sn } + currentOthers.map { "o" + it.sn }
                     val px = lp.position.x - pad
                     val py = lp.position.y - pad
                     val hit = gridState.layoutInfo.visibleItemsInfo.firstOrNull {
@@ -247,34 +284,7 @@ fun HomeScreen(model: AppModel, onOpen: (sn: String, tab: String, event: Recorde
                 items(4, key = { "skel$it" }) { SkeletonCard() }
             }
             items(cams, key = { it.sn }) { d ->
-                val isDragged = dragging == d.sn
-                val isSettling = settling == d.sn
-                Box(
-                    Modifier
-                        .then(if (isDragged || isSettling) Modifier else Modifier.animateItem())
-                        .zIndex(if (isDragged || isSettling) 1f else 0f)
-                        .graphicsLayer {
-                            if (isDragged) {
-                                // From this frame's slot to under the finger (read here, at draw time).
-                                val me = slot(d.sn)
-                                if (me != null) {
-                                    translationX = want.x - me.offset.x
-                                    translationY = want.y - me.offset.y
-                                }
-                                scaleX = 1.03f
-                                scaleY = 1.03f
-                                shadowElevation = 28f
-                            } else if (isSettling) {
-                                val t = settle.value
-                                translationX = t.x
-                                translationY = t.y
-                                val k = (kotlin.math.abs(t.x) + kotlin.math.abs(t.y)).coerceAtMost(40f) / 40f
-                                scaleX = 1f + 0.03f * k
-                                scaleY = scaleX
-                                shadowElevation = 28f * k
-                            }
-                        },
-                ) {
+                Box(Modifier.then(if (dragging == d.sn || settling == d.sn) Modifier else Modifier.animateItem()).held(d.sn)) {
                     CameraCard(
                         d,
                         state.pictures[d.sn],
@@ -284,11 +294,17 @@ fun HomeScreen(model: AppModel, onOpen: (sn: String, tab: String, event: Recorde
                     )
                 }
             }
-            if (state.others.isNotEmpty()) {
+            if (others.isNotEmpty()) {
                 item(span = { GridItemSpan(maxLineSpan) }, key = "othersHead") {
                     Text("Other devices", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = C.text, modifier = Modifier.padding(top = 8.dp))
                 }
-                items(state.others, key = { "o" + it.sn }) { DeviceTile(it) }
+                // Press and hold to reorder, like the cameras; a HomeBase opens its own page.
+                items(others, key = { "o" + it.sn }) { d ->
+                    val k = "o" + d.sn
+                    Box(Modifier.then(if (dragging == k || settling == k) Modifier else Modifier.animateItem()).held(k)) {
+                        DeviceTile(d, onClick = if (d.kind == DeviceKind.HOMEBASE) ({ onOpen(d.sn, "homebase", null) }) else null)
+                    }
+                }
             }
         }
     }
@@ -459,18 +475,23 @@ private fun SkeletonCard() {
 }
 
 @Composable
-private fun DeviceTile(d: Device) {
+private fun DeviceTile(d: Device, onClick: (() -> Unit)? = null) {
     val shape = RoundedCornerShape(12.dp)
-    Row(Modifier.clip(shape).background(C.panel).border(1.dp, C.line, shape).padding(horizontal = 14.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(
+        Modifier.fillMaxWidth().clip(shape).background(C.panel).border(1.dp, C.line, shape)
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier).padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         Box(Modifier.size(36.dp).clip(RoundedCornerShape(10.dp)).background(C.panel2), contentAlignment = Alignment.Center) {
             Icon(if (d.kind == DeviceKind.LOCK) Ic.lock else Ic.base, null, tint = Color(0xFFB9C0CD), modifier = Modifier.size(19.dp))
         }
         Spacer(Modifier.width(12.dp))
-        Column {
-            Text(d.name, fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp, color = C.text, maxLines = 1)
+        Column(Modifier.weight(1f)) {
+            Text(d.name, fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp, color = C.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
             val kind = when (d.kind) { DeviceKind.LOCK -> "Smart lock"; DeviceKind.HOMEBASE -> "HomeBase"; else -> d.kind.name.lowercase() }
             Text(listOfNotNull(kind, d.model, d.battery?.let { "$it%" }).joinToString(" · "), fontSize = 12.sp, color = C.muted, maxLines = 1)
         }
+        if (onClick != null) Icon(Ic.right, null, tint = C.muted, modifier = Modifier.size(18.dp))
     }
 }
 

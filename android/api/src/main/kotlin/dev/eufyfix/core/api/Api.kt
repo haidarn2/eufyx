@@ -212,8 +212,8 @@ interface EufyBackend : AutoCloseable {
     /** A station's cloud record and params for the HomeBase page (null when the backend can't tell). Read-only. */
     suspend fun stationDetails(sn: String): StationDetails? = null
 
-    /** A station's storage (eMMC / hard drive), asked over P2P. Read-only; null when not supported. */
-    suspend fun storageInfo(sn: String): StorageInfo? = null
+    /** A station's storage (eMMC / hard drive), asked over P2P (`fresh`: skip the 30 s cache). Read-only; null when not supported. */
+    suspend fun storageInfo(sn: String, fresh: Boolean = false): StorageInfo? = null
 
     /** One event's picture (the station keeps a snapshot in each event's folder); null if there's none. */
     suspend fun eventPicture(sn: String, eventId: String): Picture? = null

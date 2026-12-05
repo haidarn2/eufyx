@@ -211,7 +211,7 @@ class DirectBackend(
 
     override suspend fun stationDetails(sn: String): dev.eufyfix.core.api.StationDetails = io { StationInfo.details(info(info(sn).stationSn)) }
 
-    override suspend fun storageInfo(sn: String): dev.eufyfix.core.api.StorageInfo = io { StationInfo.storage(this, sn) }
+    override suspend fun storageInfo(sn: String, fresh: Boolean): dev.eufyfix.core.api.StorageInfo = io { StationInfo.storage(this, sn, fresh) }
 
     override fun connectStage(sn: String): dev.eufyfix.core.api.ConnectStage? {
         val st = infos.firstOrNull { it.sn == sn }?.stationSn ?: sn

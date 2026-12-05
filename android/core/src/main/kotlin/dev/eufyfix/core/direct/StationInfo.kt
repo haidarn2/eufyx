@@ -112,7 +112,7 @@ internal object StationInfo {
                 val j = f.json
                 if (j != null) findStorageBody(j)?.let { done.complete(it) }
                 else if (f.commandId == Cmd.SET_PAYLOAD && f.channel == 255) s.resultCode(f)?.let { code ->
-                    if (code != 0) done.completeExceptionally(IllegalStateException("the HomeBase refused the storage query ($code)"))
+                    if (code < 0) done.completeExceptionally(IllegalStateException("the HomeBase refused the storage query ($code)"))
                 }
             }
             s.frameListeners += l
