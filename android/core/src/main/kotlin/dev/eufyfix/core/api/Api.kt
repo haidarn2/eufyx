@@ -34,13 +34,18 @@ data class Device(
 
 enum class VideoCodec(val mime: String) { H264("video/avc"), H265("video/hevc") }
 
+enum class AudioCodec { AAC_LC, AAC_ELD, G711A }
+
 /** Receives a stream's media. Called on a background thread; implementations must not block for long. */
 interface MediaSink {
     /** One complete access unit, Annex-B. A keyframe carries its parameter sets (VPS/SPS/PPS). */
     fun onVideo(codec: VideoCodec, keyframe: Boolean, timestampMs: Long, width: Int, height: Int, data: ByteArray)
 
-    /** One AAC-LC ADTS frame (header included). */
-    fun onAudio(timestampMs: Long, adts: ByteArray) {}
+    /**
+     * One audio frame. AAC_LC: an ADTS frame (header included). AAC_ELD: one raw access unit (no ADTS).
+     * G711A: A-law bytes, 8 kHz mono.
+     */
+    fun onAudio(timestampMs: Long, data: ByteArray, codec: AudioCodec = AudioCodec.AAC_LC) {}
 
     /** Before the first frame of a seek: drop anything queued from the old position. */
     fun onFlush() {}
