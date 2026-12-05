@@ -56,7 +56,7 @@ The player shows a PTZ bar under the video for cameras with the `ptz` capability
 - **Zoom** 1–8× (`+`/`-`), **turn speed** Slow/Mid/Fast (param 6015).
 - **Presets**: thumbnails of the saved slots (the PTZ half of the stacked image). Click one to move there,
   save the current view into the next free slot, set home, or delete (two clicks).
-- **Bullseye (go anywhere)**: on dual-lens cameras, a target sits on the wide (bullet) lens. Drag it onto
+- **Bullseye (go anywhere)**: on dual-lens cameras, with **both lenses** shown, a target sits on the wide (bullet) lens. Drag it onto
   something, or just click the wide view, and the PTZ turns to that spot. This is the eufy app's
   bullet→PTZ bullseye: SET_PAYLOAD (1350) sub-command 6475 `{func:1, id:0, x, y, w:0, h:0, camera_id:0}`,
   with x/y 0–1 of the wide image (from eufy's T8172 plugin; `func` 1 = go, found on hardware). It works

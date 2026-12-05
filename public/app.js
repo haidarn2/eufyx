@@ -1160,7 +1160,9 @@ const aim = {
 
   update() {
     const el = $("#aim");
-    const rect = ptz.aimOk && ptz.sn && playerTab === "live" ? this.wideRect() : null;
+    // Only with both lenses on screen: you aim on the wide view and watch the PTZ view move under it.
+    const both = $("#player-view").value === "both";
+    const rect = both && ptz.aimOk && ptz.sn && playerTab === "live" ? this.wideRect() : null;
     el.hidden = !rect;
     $("#stage").classList.toggle("aiming", !!rect);
     if (!rect) return;
