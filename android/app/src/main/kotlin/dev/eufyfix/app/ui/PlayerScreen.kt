@@ -273,7 +273,7 @@ private fun PlaybackPanel(ctl: PlayerController, st: StreamPlayer.State) {
             if (!ctl.isToday()) RoundIcon(Ic.right, "Next day", plain = true) { ctl.setDay(ctl.day.plusDays(1), auto = "latest") }
             if (ctl.loading) CircularProgressIndicator(Modifier.padding(start = 8.dp).size(14.dp), strokeWidth = 2.dp, color = C.muted)
             Spacer(Modifier.weight(1f))
-            Text("${ctl.events.size} events" + if (ctl.ranges.isNotEmpty()) " · 24/7 ${"%.1f".format(ctl.ranges.sumOf { it.second - it.first } / 3600.0)} h" else "", color = C.muted, fontSize = 12.sp)
+            Text(plural(ctl.events.size, "event") + if (ctl.ranges.isNotEmpty()) " · 24/7 ${"%.1f".format(ctl.ranges.sumOf { it.second - it.first } / 3600.0)} h" else "", color = C.muted, fontSize = 12.sp)
         }
         // the day's events
         if (ctl.events.isNotEmpty()) {

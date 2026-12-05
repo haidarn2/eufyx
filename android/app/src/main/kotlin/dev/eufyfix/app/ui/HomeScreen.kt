@@ -120,7 +120,7 @@ private fun summary(cams: List<Device>): String {
     val on = cams.count { it.state == CameraState.ON }
     val off = cams.count { it.state == CameraState.OFF }
     val offline = cams.count { it.state == CameraState.OFFLINE }
-    return listOfNotNull("${cams.size} cameras", "$on on", if (off > 0) "$off off" else null, if (offline > 0) "$offline offline" else null).joinToString(" · ")
+    return listOfNotNull(plural(cams.size, "camera"), "$on on", if (off > 0) "$off off" else null, if (offline > 0) "$offline offline" else null).joinToString(" · ")
 }
 
 @Composable
@@ -286,7 +286,7 @@ private fun TodayFeed(events: List<RecordedEvent>?, error: String?, model: AppMo
     Column(Modifier.fillMaxWidth().padding(top = 8.dp).clip(shape).background(C.panel).border(1.dp, C.line, shape).padding(bottom = 8.dp)) {
         Row(Modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, top = 16.dp, bottom = 10.dp), verticalAlignment = Alignment.Bottom) {
             Text("Today", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = C.text, modifier = Modifier.weight(1f))
-            if (!events.isNullOrEmpty()) Text("${events.size} events", fontSize = 12.sp, color = C.muted)
+            if (!events.isNullOrEmpty()) Text(plural(events.size, "event"), fontSize = 12.sp, color = C.muted)
         }
         when {
             events == null && error == null -> Box(Modifier.fillMaxWidth().padding(18.dp), contentAlignment = Alignment.Center) {

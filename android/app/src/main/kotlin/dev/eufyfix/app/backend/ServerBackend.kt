@@ -236,11 +236,16 @@ class ServerBackend(baseUrl: String) : EufyBackend {
     }
 
     /** An event recording (MP4 from the server) read with MediaExtractor and handed over at its own pace. */
-    private class Mp4Reader(private val url: String, private val sink: MediaSink) : Thread("mp4-reader"), StreamHandle {
+    private class Mp4Reader(private val url: String, private val sink: MediaSink) : StreamHandle {
         @Volatile private var stopped = false
         @Volatile private var paused = false
+        private val thread = Thread(::run, "mp4-reader").apply { isDaemon = true }
 
-        override fun run() {
+        fun start() = thread.start()
+
+        private fun sleep(ms: Long, ns: Int = 0) = Thread.sleep(ms, ns)
+
+        private fun run() {
             val ex = MediaExtractor()
             try {
                 ex.setDataSource(url)
@@ -291,7 +296,7 @@ class ServerBackend(baseUrl: String) : EufyBackend {
 
         override fun pause() { paused = true }
         override fun resume() { paused = false }
-        override fun close() { stopped = true; interrupt() }
+        override fun close() { stopped = true; thread.interrupt() }
     }
 
     companion object {

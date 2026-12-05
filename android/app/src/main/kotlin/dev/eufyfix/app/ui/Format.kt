@@ -38,3 +38,6 @@ fun whenLabel(stamp: String?): String {
 }
 
 val EVENT_LABEL = mapOf("person" to "Person", "vehicle" to "Vehicle", "pet" to "Pet", "motion" to "Motion")
+
+/** "1 event", "6 events". */
+fun plural(n: Int, word: String) = "$n $word${if (n == 1) "" else "s"}"
