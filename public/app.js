@@ -1128,7 +1128,7 @@ document.addEventListener("keydown", (e) => {
 // Night vision (Live): the camera's own setting, written through the SDK's nightVision property
 // ------------------------------------------------------------------------------------------
 
-const NV_LABELS = { 0: "Off", 1: "Black & white", 2: "Color", 3: "B&W always on" };
+const NV_LABELS = { 0: "Off", 1: "Infrared", 2: "Spotlight", 3: "Infrared (always on)" }; // the eufy app's names
 
 const nightVision = {
   sn: null,
@@ -1163,8 +1163,8 @@ const nightVision = {
     } catch {}
     if (sn !== this.sn) return;
     if (!values.includes(v)) values.push(v);
-    // Colour first, as the eufy app lists them
-    values.sort((a, b) => [2, 1, 3, 0].indexOf(a) - [2, 1, 3, 0].indexOf(b));
+    // In the eufy app's order: Infrared, Spotlight, Off
+    values.sort((a, b) => [1, 3, 2, 0].indexOf(a) - [1, 3, 2, 0].indexOf(b));
     sel.replaceChildren(
       ...values.map((x) => {
         const o = document.createElement("option");
