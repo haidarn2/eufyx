@@ -237,6 +237,9 @@ internal class P2PSession(
             socket.send(DatagramPacket(bytes, bytes.size, addr))
         } catch (e: Exception) {
             if (!closed.get() && sendFailures.add("$addr ${e.javaClass.simpleName}")) log("[p2p $label] send to $addr failed: $e")
+            // Android 17+ blocks LAN traffic (EPERM) until the app holds ACCESS_LOCAL_NETWORK. Waiting out the
+            // lookup timeout would just spin; fail now so the caller can say why.
+            if (peer == null && !addr.address.isBroadcast() && e.message?.contains("EPERM") == true) close(LOCAL_NETWORK_BLOCKED)
         }
     }
 
@@ -661,6 +664,8 @@ internal class P2PSession(
     }
 
     companion object {
+        /** Close reason when the OS refuses to send to the LAN (Android's local network permission). */
+        const val LOCAL_NETWORK_BLOCKED = "this phone blocked the app from the local network (allow Nearby devices / local network access for eufy-fix)"
         /** Log every datagram received before the handshake completes (diagnosing firewalls/NAT). */
         private val DEBUG_P2P = try { System.getenv("EUFY_DEBUG_P2P") != null } catch (_: Exception) { false }
         val GCM_AAD = "eufy security".toByteArray()
@@ -724,3 +729,5 @@ internal object DatabaseText {
         return -1
     }
 }
+
+private fun InetAddress.isBroadcast(): Boolean = address.let { it.size == 4 && it[3] == 0xFF.toByte() }

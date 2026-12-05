@@ -288,7 +288,9 @@ class EufyCloud(
         // A provisional identity so the key exchange + signed call carry consistent headers.
         val identity = session ?: EufySession(
             userId = "", accountUserId = "", authToken = "", geoKey = null, region = region, countryCode = cc,
-            estimatedDomain = "mega-$region.eufy.com", openudid = Crypto.md5Hex("eufy-mega:$email").substring(0, 16),
+            estimatedDomain = "mega-$region.eufy.com", // A random device id per sign-in, NOT the SDK's md5(email): eufy keeps one session per account and
+            // device id, so sharing the PC server's id would make each sign-in kick the other out.
+            openudid = java.util.UUID.randomUUID().toString().replace("-", "").substring(0, 16),
             phoneModel = "SM-S918B", mediaUserAgent = null, shareKey = "", keyIdent = "", tokenExpiresAt = 0,
         )
         session = identity.copy(region = region)

@@ -1,6 +1,9 @@
 package dev.eufyfix.app
 
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -27,6 +30,18 @@ private sealed interface Screen {
 class MainActivity : ComponentActivity() {
     private val model: AppModel by viewModels()
 
+    // Android 17+ only lets an app reach LAN devices (the HomeBase) once the user allows local network access.
+    private val localNetwork = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) model.reconnect()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (model.settings.mode == "direct" && Build.VERSION.SDK_INT >= 37 &&
+            checkSelfPermission(LOCAL_NETWORK) != PackageManager.PERMISSION_GRANTED
+        ) localNetwork.launch(LOCAL_NETWORK)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -48,3 +63,5 @@ class MainActivity : ComponentActivity() {
         }
     }
 }
+
+private const val LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"

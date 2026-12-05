@@ -4,6 +4,7 @@
 
 import http from "node:http";
 import path from "node:path";
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { readFileSync, writeFileSync, existsSync, statSync, createReadStream } from "node:fs";
 import { WebSocketServer } from "ws";
@@ -90,6 +91,10 @@ async function startLogin({ email, password, country }, { resume = false } = {})
     email,
     password,
     countryCode: (country || "US").toUpperCase(),
+    // Our own device id for a fresh login: eufy keeps one session per account + device id, and the SDK's
+    // default (md5 of the email) is what other SDK-based clients use too, so they'd keep kicking each other
+    // out. A resumed session keeps the id its token was issued for (from the store).
+    ...(resume ? {} : { openudid: createHash("md5").update(`eufy-fix-server:${email}`).digest("hex").slice(0, 16) }),
     store: new FileSessionStore(SESSION_FILE),
     logger,
   });
@@ -820,6 +825,12 @@ const server = http.createServer(async (req, res) => {
     if (req.method !== "GET") throw httpError(405, "method not allowed");
     return await serveStatic(res, p);
   } catch (e) {
+    // The token was rejected (expired, or another client signed in as the same device): show the login
+    // form instead of reporting "ok" while every call fails.
+    if (e?.name === "SessionExpiredError" && auth.status === "ok") {
+      auth = { status: "logged-out", error: `session expired: ${errMsg(e)}` };
+      broadcast({ type: "auth", auth: publicAuth() });
+    }
     const status = e.status ?? 500;
     if (status >= 500) logger.error(`[http] ${req.method} ${p}:`, errMsg(e));
     if (!res.headersSent) json(res, status, { error: errMsg(e), name: e?.name });
