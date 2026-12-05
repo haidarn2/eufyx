@@ -73,6 +73,18 @@ fun main(args: Array<String>) {
         "auth" -> runBlocking {
             println("resume: ${dev.eufyfix.core.direct.DirectAuth(store).resume()}")
         }
+        "event" -> DirectBackend(store, log = { System.err.println(it) }).use { b ->
+            runBlocking { b.devices() }
+            val sink = CaptureSink(args.getOrNull(3))
+            val t0 = System.currentTimeMillis(); sink.t0 = t0
+            val h = b.eventPlayback(args[1], args[2], sink)
+            sink.done.await(120, java.util.concurrent.TimeUnit.SECONDS)
+            h.close()
+            sink.report("event", System.currentTimeMillis() - t0)
+        }
+        "presets" -> DirectBackend(store, log = { System.err.println(it) }).use { b ->
+            runBlocking { println(dev.eufyfix.core.direct.Control.presets(b, args[1]).joinToString(System.lineSeparator()) { it.toString().take(200) }) }
+        }
         "events" -> DirectBackend(store, log = { System.err.println(it) }).use { b ->
             runBlocking {
                 val t0 = System.currentTimeMillis()

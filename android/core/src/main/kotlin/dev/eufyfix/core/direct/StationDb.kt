@@ -26,7 +26,7 @@ internal class StationDb(private val backend: DirectBackend) {
     }
     private val queues = ConcurrentHashMap<String, Mutex>()
 
-    private suspend fun <T> queued(stationSn: String, block: suspend () -> T): T {
+    suspend fun <T> queued(stationSn: String, block: suspend () -> T): T {
         val m = queues.getOrPut(stationSn) { Mutex() }
         m.lock()
         try {
