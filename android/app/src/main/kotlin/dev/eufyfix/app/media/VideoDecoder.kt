@@ -99,7 +99,7 @@ class VideoDecoder(
                 val c = codec
                 val parkedOk = c != null && try { c.setOutputSurface(parking); true } catch (e: Exception) { false }
                 if (!parkedOk) { releaseCodec(); needKey = true }
-                else handler.postDelayed({ if (surface == null && codec === c) { releaseCodec(); needKey = true } }, 1_500)
+                else handler.postDelayed({ if (surface == null && codec === c) { releaseCodec(); needKey = true } }, 4_000) // a fold/unfold can take a few seconds
             }
             then()
         }

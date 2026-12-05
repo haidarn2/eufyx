@@ -35,13 +35,19 @@ class MainActivity : ComponentActivity() {
         if (granted) model.reconnect()
     }
 
+    private val main = android.os.Handler(android.os.Looper.getMainLooper())
+    private val goBackground = Runnable { model.onBackground() }
+
     override fun onStop() {
         super.onStop()
-        if (!isChangingConfigurations) model.onBackground()
+        // A fold/unfold stops and restarts the activity in a moment: only a real trip to the background drops the
+        // HomeBase connections.
+        if (!isChangingConfigurations) main.postDelayed(goBackground, dev.eufyfix.app.ui.BACKGROUND_GRACE_MS)
     }
 
     override fun onStart() {
         super.onStart()
+        main.removeCallbacks(goBackground)
         model.onForeground()
         if (model.settings.mode == "direct" && Build.VERSION.SDK_INT >= 37 &&
             checkSelfPermission(LOCAL_NETWORK) != PackageManager.PERMISSION_GRANTED

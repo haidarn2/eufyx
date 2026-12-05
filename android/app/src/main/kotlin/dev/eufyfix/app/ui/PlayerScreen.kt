@@ -64,6 +64,9 @@ import dev.eufyfix.core.api.PtzOp
 import dev.eufyfix.core.api.RecordedEvent
 import kotlinx.coroutines.delay
 
+/** How long the app may be stopped before streams are dropped (Android cuts LAN access ~5 s into background). */
+const val BACKGROUND_GRACE_MS = 3_000L
+
 private val NV_OPTIONS = listOf(1 to "Infrared", 2 to "Spotlight", 0 to "Off") // the eufy app's names and order
 
 @Composable
@@ -77,12 +80,16 @@ fun PlayerScreen(model: AppModel, sn: String, startTab: String, event: RecordedE
     DisposableEffect(sn) { onDispose { ctl.close() } }
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
     DisposableEffect(lifecycle, ctl) {
+        // A fold/unfold (or a quick trip through the lock screen) stops and restarts the activity within a second
+        // or two: keep the stream through that instead of tearing it down and seeking again.
+        val main = android.os.Handler(android.os.Looper.getMainLooper())
+        val goBackground = Runnable { ctl.onBackground() }
         val obs = androidx.lifecycle.LifecycleEventObserver { _, e ->
-            if (e == androidx.lifecycle.Lifecycle.Event.ON_STOP) ctl.onBackground()
-            else if (e == androidx.lifecycle.Lifecycle.Event.ON_START) ctl.onForeground()
+            if (e == androidx.lifecycle.Lifecycle.Event.ON_STOP) main.postDelayed(goBackground, BACKGROUND_GRACE_MS)
+            else if (e == androidx.lifecycle.Lifecycle.Event.ON_START) { main.removeCallbacks(goBackground); ctl.onForeground() }
         }
         lifecycle.addObserver(obs)
-        onDispose { lifecycle.removeObserver(obs) }
+        onDispose { main.removeCallbacks(goBackground); lifecycle.removeObserver(obs) }
     }
     BackHandler(onBack = onClose)
     // The player is always fullscreen: system bars hidden while it's open (swipe from an edge to peek).

@@ -67,10 +67,17 @@ class SplitRenderer(output: Surface) {
      */
     @Volatile private var target: FloatArray? = null
 
-    fun setTarget(x: Float, y: Float, w: Float, h: Float) {
+    /**
+     * The picture's rectangle within a view of `viewW` x `viewH`, kept as fractions: whatever size the drawing
+     * buffer has at that moment (it lags the view while the window resizes, e.g. folding), the picture keeps its
+     * shape instead of stretching.
+     */
+    fun setTarget(x: Float, y: Float, w: Float, h: Float, viewW: Float, viewH: Float) {
+        if (viewW <= 0f || viewH <= 0f) return
+        val n = floatArrayOf(x / viewW, y / viewH, w / viewW, h / viewH)
         val t = target
-        if (t != null && t[0] == x && t[1] == y && t[2] == w && t[3] == h) return
-        target = floatArrayOf(x, y, w, h)
+        if (t != null && t.contentEquals(n)) return
+        target = n
         requestRedraw()
     }
 
@@ -149,6 +156,10 @@ class SplitRenderer(output: Surface) {
             haveFrame = true
         }
         if (!haveFrame) return
+        // The buffer's real size right now (follows the window, which can be mid-resize).
+        val q = IntArray(1)
+        if (EGL14.eglQuerySurface(display, surface, EGL14.EGL_WIDTH, q, 0) && q[0] > 0) width = q[0]
+        if (EGL14.eglQuerySurface(display, surface, EGL14.EGL_HEIGHT, q, 0) && q[0] > 0) height = q[0]
         st.getTransformMatrix(matrix)
         GLES20.glViewport(0, 0, width, height)
         GLES20.glClearColor(0f, 0f, 0f, 1f)
@@ -160,10 +171,10 @@ class SplitRenderer(output: Surface) {
         val c = crop
         val t = target
         // The picture's rectangle in GL viewport terms (bottom-left origin).
-        val px = t?.get(0)?.toInt() ?: 0
-        val pw = t?.get(2)?.toInt() ?: width
-        val ph = t?.get(3)?.toInt() ?: height
-        val py = if (t != null) (height - t[1] - t[3]).toInt() else 0
+        val px = if (t != null) (t[0] * width).toInt() else 0
+        val pw = if (t != null) (t[2] * width).toInt() else width
+        val ph = if (t != null) (t[3] * height).toInt() else height
+        val py = if (t != null) ((1f - t[1] - t[3]) * height).toInt() else 0
         if (c != null) quad(px, py, pw, ph, c[2], c[3], c[0], c[1])
         else {
             val half = pw / 2

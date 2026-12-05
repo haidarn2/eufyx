@@ -93,6 +93,8 @@ fun VideoSurface(
         val rendererRef = remember { arrayOfNulls<SplitRenderer>(1) }
         val crop = remember { floatArrayOf(0f, 1f, 0f, 1f) }
         val rect = remember { floatArrayOf(0f, 0f, 1f, 1f) }
+        val viewSize = remember { floatArrayOf(1f, 1f) }
+        viewSize[0] = maxW; viewSize[1] = maxH
         // Visible part of the frame in texture space (t=1 at the top).
         val fullW = boxW * zoom
         val fullH = surfH * zoom
@@ -107,7 +109,7 @@ fun VideoSurface(
         rect[1] = boxY + (boxH - rect[3]) / 2 + bandY.value
         rendererRef[0]?.let { r ->
             if (!split) r.setCrop(crop[0], crop[1], crop[2], crop[3])
-            r.setTarget(rect[0], rect[1], rect[2], rect[3])
+            r.setTarget(rect[0], rect[1], rect[2], rect[3], viewSize[0], viewSize[1])
         }
 
         fun clampX(v: Float) = v.coerceIn(boxW - boxW * zoom, 0f)
@@ -190,7 +192,7 @@ fun VideoSurface(
                                     renderer = r
                                     rendererRef[0] = r
                                     if (!split) r.setCrop(crop[0], crop[1], crop[2], crop[3])
-                                    r.setTarget(rect[0], rect[1], rect[2], rect[3])
+                                    r.setTarget(rect[0], rect[1], rect[2], rect[3], viewSize[0], viewSize[1])
                                     player.setSurface(r.input)
                                 }
                                 override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, hh: Int) { renderer?.setSize(w, hh) }
