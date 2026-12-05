@@ -39,7 +39,7 @@ android {
 
 dependencies {
     implementation(project(":api"))
-    // implementation(project(":core")) // the native backend, wired in once it is complete
+    implementation(project(":core")) // the native backend
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.okhttp)
