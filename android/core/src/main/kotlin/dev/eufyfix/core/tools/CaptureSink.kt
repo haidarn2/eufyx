@@ -9,7 +9,8 @@ import java.io.FileOutputStream
 import java.util.concurrent.CountDownLatch
 
 /** A MediaSink for the probe: writes Annex-B video (+ ADTS audio) to files and keeps statistics. */
-class CaptureSink(private val outBase: String?) : MediaSink {
+class CaptureSink(outBase0: String?) : MediaSink {
+    private val outBase = outBase0?.takeIf { it.isNotBlank() }
     @Volatile var t0 = System.currentTimeMillis()
     var firstFrameAt = 0L
     var firstKeyAt = 0L
