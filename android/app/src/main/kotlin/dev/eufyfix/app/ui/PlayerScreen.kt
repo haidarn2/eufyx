@@ -103,15 +103,10 @@ fun PlayerScreen(model: AppModel, sn: String, startTab: String, event: RecordedE
         onDispose { c?.show(WindowInsetsCompat.Type.systemBars()) }
     }
 
-    // The header and Live controls fade; a tap on the video brings them back. The playback strip (timeline,
-    // transport, clock) stays, except while two fingers are zooming/panning the picture.
-    var controls by remember { mutableStateOf(true) }
-    var touched by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    // The header, the Live controls and the playback strip are always there (one layer over the picture); they
+    // step aside only while two fingers are zooming/panning it.
     var pinching by remember { mutableStateOf(false) }
-    var menuOpen by remember { mutableStateOf(false) } // the header (and its menu) stays while the menu is open
-    LaunchedEffect(touched, ctl.paused, controls, menuOpen) { if (controls && !ctl.paused && !menuOpen) { delay(3500); controls = false } }
-    val toggle = { controls = !controls; touched = System.currentTimeMillis() }
-    val poke = { controls = true; touched = System.currentTimeMillis() }
+    val poke = {}
 
     androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
         val playback = ctl.tab == "playback"
@@ -124,13 +119,9 @@ fun PlayerScreen(model: AppModel, sn: String, startTab: String, event: RecordedE
 
         Row(Modifier.fillMaxSize()) {
             Box(Modifier.weight(1f).fillMaxHeight()) {
-                VideoSurface(ctl.player, st.width, st.height, ctl.lens, Modifier.fillMaxSize(), onTap = toggle, onTwoFinger = { pinching = it })
+                VideoSurface(ctl.player, st.width, st.height, ctl.lens, Modifier.fillMaxSize(), onTwoFinger = { pinching = it })
                 StatusOverlay(st, ctl, Modifier.align(Alignment.Center))
-                // Live, header hidden: the route as a small corner icon (Playback shows it in its strip).
-                if (!playback && chrome && !controls) RouteBadge(
-                    ctl.route, Modifier.align(Alignment.TopStart).windowInsetsPadding(WindowInsets.displayCutout).padding(12.dp), iconOnly = true,
-                )
-                if (controls && chrome) {
+                if (chrome) {
                     Row(
                         Modifier.align(Alignment.TopStart).fillMaxWidth()
                             .background(androidx.compose.ui.graphics.Brush.verticalGradient(listOf(Color(0xB0000000), Color.Transparent)))
@@ -144,7 +135,7 @@ fun PlayerScreen(model: AppModel, sn: String, startTab: String, event: RecordedE
                         }
                         Segmented(listOf("live" to "Live", "playback" to "Playback"), ctl.tab) { if (it == "live") ctl.showLive() else ctl.showPlayback(); poke() }
                         Spacer(Modifier.width(2.dp))
-                        MoreMenu(ctl, st, onAny = poke, eventsInMenu = playback && !eventsSide, onOpen = { menuOpen = it })
+                        MoreMenu(ctl, st, onAny = poke, eventsInMenu = playback && !eventsSide)
                     }
                 }
                 ctl.message?.let {
@@ -160,7 +151,6 @@ fun PlayerScreen(model: AppModel, sn: String, startTab: String, event: RecordedE
                         // Clock and day on one slim line over the picture.
                         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(start = 4.dp)) {
                             Text(playClock(ctl, st), color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                            if (!(controls && chrome)) RouteBadge(ctl.route, Modifier.padding(start = 8.dp), iconOnly = true)
                             Spacer(Modifier.width(8.dp))
                             Text("‹", color = Color.White, fontSize = 18.sp, modifier = Modifier.clickable { ctl.setDay(ctl.day.minusDays(1), auto = "latest") }.padding(horizontal = 6.dp))
                             Text(dayLabel(ctl.day), color = Color(0xCCFFFFFF), fontSize = 12.sp)
@@ -189,7 +179,7 @@ fun PlayerScreen(model: AppModel, sn: String, startTab: String, event: RecordedE
                         }
                     }
                 }
-                if (!playback && controls && chrome && ctl.device?.hasPtz == true) {
+                if (!playback && chrome && ctl.device?.hasPtz == true) {
                     Box(
                         Modifier.align(Alignment.BottomEnd).windowInsetsPadding(WindowInsets.displayCutout).padding(14.dp)
                             .background(Color(0x99000000), RoundedCornerShape(14.dp)).padding(horizontal = 10.dp),
@@ -324,15 +314,6 @@ private fun MenuRow(label: String, content: @Composable () -> Unit) {
 
 @Composable
 private fun androidx.compose.foundation.layout.BoxScope.StatusOverlay(st: StreamPlayer.State, ctl: PlayerController, modifier: Modifier) {
-    androidx.compose.animation.AnimatedVisibility(
-        ctl.switching != null, Modifier.matchParentSize(),
-        enter = androidx.compose.animation.fadeIn(), exit = androidx.compose.animation.fadeOut(),
-    ) {
-        var kind by remember { mutableStateOf("other") }
-        ctl.switching?.let { kind = it } // keep showing it while fading out
-        SwitchingOverlay(kind)
-    }
-    if (ctl.switching != null) return
     val seeking = st.seekingTo
     if (seeking != null && st.phase != StreamPlayer.Phase.ERROR) {
         // The old picture stays, dimmed, under a clear "going there" so a seek never looks like a freeze.
@@ -352,41 +333,6 @@ private fun androidx.compose.foundation.layout.BoxScope.StatusOverlay(st: Stream
         StreamPlayer.Phase.ERROR -> Text(st.error ?: "Stream error", color = Color.White, fontSize = 13.sp, modifier = modifier.background(Color(0xAA000000), RoundedCornerShape(8.dp)).padding(10.dp))
         StreamPlayer.Phase.ENDED -> if (ctl.tab == "live") Text("Stream ended", color = Color.White, fontSize = 13.sp, modifier = modifier.background(Color(0xAA000000), RoundedCornerShape(8.dp)).padding(10.dp))
         else -> Unit
-    }
-}
-
-/** Reconnecting after the phone switched networks: the frozen picture dims under the new network's icon, pulsing. */
-@Composable
-private fun SwitchingOverlay(kind: String) {
-    val t = androidx.compose.animation.core.rememberInfiniteTransition(label = "switch")
-    val pulse by t.animateFloat(
-        0f, 1f, androidx.compose.animation.core.infiniteRepeatable(androidx.compose.animation.core.tween(1400, easing = androidx.compose.animation.core.LinearEasing)),
-        label = "pulse",
-    )
-    val (icon, label) = when (kind) {
-        "wifi" -> Ic.wifi to "Switching to Wi-Fi"
-        "cellular" -> Ic.cell to "Switching to mobile data"
-        "ethernet" -> Ic.globe to "Switching to Ethernet"
-        else -> Ic.globe to "Switching networks"
-    }
-    Box(Modifier.fillMaxSize().background(Color(0xA6000000)), contentAlignment = Alignment.Center) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Box(Modifier.size(96.dp), contentAlignment = Alignment.Center) {
-                // Two rings expanding out of the icon, half a cycle apart.
-                for (phase in listOf(0f, 0.5f)) {
-                    val p = (pulse + phase) % 1f
-                    Box(
-                        Modifier.size(44.dp).graphicsLayer { scaleX = 1f + p * 1.2f; scaleY = scaleX; alpha = (1f - p) * 0.6f }
-                            .border(2.dp, Color(0xFF8FB8FF), CircleShape),
-                    )
-                }
-                Box(Modifier.size(44.dp).background(Color(0x334F8CFF), CircleShape), contentAlignment = Alignment.Center) {
-                    Icon(icon, null, tint = Color.White, modifier = Modifier.size(24.dp))
-                }
-            }
-            Text(label + "…", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 8.dp))
-            Text("Reconnecting to the HomeBase", color = Color(0xB3FFFFFF), fontSize = 12.sp, modifier = Modifier.padding(top = 2.dp))
-        }
     }
 }
 

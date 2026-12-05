@@ -18,6 +18,10 @@ class EufyFixApp : Application() {
             override fun auth(store: SessionStore): EufyAuth = DirectAuth(store, log)
             override fun backend(store: SessionStore, remoteKeys: SessionStore): EufyBackend = DirectBackend(store, log, remoteKeys = remoteKeys)
         }
+        // Each P2P session stays on the network it was opened on (so a stream can play on while its replacement
+        // connects over a new network after a switch).
+        val cm = getSystemService(android.net.ConnectivityManager::class.java)
+        dev.eufyfix.core.direct.NetworkBinder.bind = { s -> cm?.activeNetwork?.bindSocket(s) }
         watchMainThread()
     }
 

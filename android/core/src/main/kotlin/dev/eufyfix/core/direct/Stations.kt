@@ -141,6 +141,23 @@ internal class Stations(
         }
     }
 
+    /**
+     * The phone switched networks: new requests get new sessions (over the new network), while the current ones
+     * are left to finish what they're doing (a stream being handed over) and closed after `graceMs`. The known
+     * path stays until a new session replaces it.
+     */
+    fun retire(reason: String, graceMs: Long = 20_000) {
+        val old = control.values.toList()
+        control.clear()
+        for (s in spares.values) s.session.close(reason)
+        spares.clear()
+        lastFailure.clear()
+        if (old.isNotEmpty()) scope.launch {
+            kotlinx.coroutines.delay(graceMs)
+            for (s in old) s.close(reason)
+        }
+    }
+
     /** Close every session but stay usable (the next call reconnects): the app went to the background. */
     fun closeSessions(reason: String) {
         for (s in control.values) s.close(reason)

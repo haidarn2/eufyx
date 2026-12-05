@@ -176,12 +176,12 @@ class DirectBackend(
     fun pause() = stations.closeSessions("the app went to the background")
 
     /**
-     * The phone switched networks (Wi-Fi <-> mobile data, another Wi-Fi): every session's path is gone (its address
-     * changed), even if it hasn't noticed yet. Drop them all now and reconnect over the new network, rather than
-     * waiting 15 s for the heartbeat to give up.
+     * The phone switched networks (Wi-Fi <-> mobile data, another Wi-Fi): connect over the new one now (new requests
+     * get new sessions), and let the old sessions, pinned to the old network, finish handing over (see
+     * [Stations.retire]) rather than waiting 15 s for a heartbeat to give up.
      */
     fun networkChanged() {
-        stations.closeSessions("the phone switched networks")
+        stations.retire("the phone switched networks")
         resume()
     }
 

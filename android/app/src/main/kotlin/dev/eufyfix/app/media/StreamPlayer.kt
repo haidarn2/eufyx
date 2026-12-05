@@ -20,8 +20,12 @@ import java.util.concurrent.atomic.AtomicReference
  *
  * Every call into the backend's stream (open, seek, speed, pause, close) runs on one background thread, in
  * order, so the UI thread never waits on network or stream locks; back-to-back seeks collapse into the last.
+ *
+ * Each stream feeds the player through its own [Feed]; only the active one reaches the decoder. [handover] opens a
+ * replacement stream alongside the current one and switches to it on its first keyframe, so the picture keeps
+ * going (e.g. the phone switched networks: the old stream plays on until the new one is ready).
  */
-class StreamPlayer : MediaSink {
+class StreamPlayer {
     enum class Phase { IDLE, CONNECTING, PLAYING, ENDED, ERROR }
 
     data class State(
@@ -46,6 +50,11 @@ class StreamPlayer : MediaSink {
     private val pacer = Pacer()
     private val audio = AudioPlayer()
     @Volatile private var handle: StreamHandle? = null // touched on [control] only
+    /** A replacement being opened by [handover], until its first keyframe. */
+    @Volatile private var candidate: StreamHandle? = null // touched on [control] only
+    @Volatile private var activeFeed: Feed? = null
+    @Volatile private var pendingFeed: Feed? = null
+    private val swapLock = Any()
     private val control = Executors.newSingleThreadExecutor { r -> Thread(r, "stream-control").apply { isDaemon = true } }
     private val generation = AtomicInteger()
     private val pendingSeek = AtomicReference<Pair<Long, Boolean>?>(null)
@@ -110,17 +119,66 @@ class StreamPlayer : MediaSink {
         val prev = _state.value
         _state.value = State(phase = Phase.CONNECTING, seekingTo = seekingTo, width = prev.width, height = prev.height)
         seekAskedNs = System.nanoTime()
+        val feed = Feed()
+        synchronized(swapLock) { activeFeed = feed; pendingFeed = null }
         runCatching {
             control.execute {
                 if (generation.get() != gen) return@execute
                 handle = try {
-                    open(this)
+                    open(feed)
                 } catch (e: Exception) {
                     _state.update { State(phase = Phase.ERROR, error = e.message ?: e.toString(), width = it.width, height = it.height) }
                     null
                 }
             }
         }
+    }
+
+    /**
+     * Open a replacement for the current stream (`open` gets its own sink) and switch to it on its first keyframe;
+     * the current stream keeps playing meanwhile, and is closed at the switch. If the current one dies first, the
+     * last picture stays until the replacement arrives. If the replacement fails, the current one carries on (or,
+     * if it's gone too, the error shows). A [play] or [stopStream] meanwhile abandons it.
+     */
+    fun handover(open: (MediaSink) -> StreamHandle) {
+        val gen = generation.get()
+        val feed = Feed()
+        synchronized(swapLock) { pendingFeed = feed }
+        runCatching {
+            control.execute {
+                if (generation.get() != gen || pendingFeed !== feed) return@execute
+                candidate?.let { runCatching { it.close() } }
+                candidate = try {
+                    open(feed)
+                } catch (e: Exception) {
+                    android.util.Log.w("eufy-app", "handover: the replacement stream didn't open: ${e.message}")
+                    synchronized(swapLock) { if (pendingFeed === feed) pendingFeed = null }
+                    if (activeFeed?.ended == true) _state.update { it.copy(phase = Phase.ERROR, error = e.message ?: e.toString()) }
+                    null
+                }
+            }
+        }
+    }
+
+    /** The replacement's first keyframe (network thread): make it the active stream. */
+    private fun promote(feed: Feed): Boolean {
+        synchronized(swapLock) {
+            if (pendingFeed !== feed) return false
+            pendingFeed = null
+            activeFeed = feed
+        }
+        synchronized(pacer) { pacer.reset(speed) } // new timeline: the first frame shows at once
+        audio.flush()
+        runCatching {
+            control.execute {
+                val old = handle
+                handle = candidate
+                candidate = null
+                old?.let { runCatching { it.close() } }
+            }
+        }
+        android.util.Log.d("eufy-app", "handover: switched to the new stream")
+        return true
     }
 
     @Volatile private var seekAskedNs = 0L
@@ -158,10 +216,13 @@ class StreamPlayer : MediaSink {
     fun stopStream() {
         generation.incrementAndGet()
         pendingSeek.set(null)
+        synchronized(swapLock) { activeFeed = null; pendingFeed = null }
         runCatching {
             control.execute {
                 handle?.let { runCatching { it.close() } }
                 handle = null
+                candidate?.let { runCatching { it.close() } }
+                candidate = null
             }
         }
         video.flush()
@@ -175,9 +236,44 @@ class StreamPlayer : MediaSink {
         audio.release()
     }
 
-    // ---- MediaSink (network thread) ------------------------------------------------------------
+    // ---- feeds (network thread) ----------------------------------------------------------------
 
-    override fun onVideo(codec: VideoCodec, keyframe: Boolean, timestampMs: Long, width: Int, height: Int, data: ByteArray) {
+    /** One stream's way in: only the active feed reaches the decoder; a pending one waits for its first keyframe. */
+    private inner class Feed : MediaSink {
+        @Volatile var ended = false
+
+        private fun active() = activeFeed === this
+
+        override fun onVideo(codec: VideoCodec, keyframe: Boolean, timestampMs: Long, width: Int, height: Int, data: ByteArray) {
+            if (!active()) {
+                if (!keyframe || pendingFeed !== this || !promote(this)) return
+            }
+            video(codec, keyframe, timestampMs, width, height, data)
+        }
+
+        override fun onAudio(timestampMs: Long, data: ByteArray, codec: AudioCodec) {
+            if (active()) audio.submit(codec, data)
+        }
+
+        override fun onFlush() {
+            if (active()) flushed()
+        }
+
+        override fun onEnd(error: Throwable?) {
+            ended = true
+            if (active()) {
+                // Being replaced: keep the last picture until the replacement arrives instead of an error.
+                if (pendingFeed != null) return
+                ended(error)
+            } else if (pendingFeed === this) {
+                synchronized(swapLock) { if (pendingFeed === this) pendingFeed = null }
+                android.util.Log.w("eufy-app", "handover: the replacement stream ended before its first picture: ${error?.message}")
+                if (activeFeed?.ended == true) ended(error)
+            }
+        }
+    }
+
+    private fun video(codec: VideoCodec, keyframe: Boolean, timestampMs: Long, width: Int, height: Int, data: ByteArray) {
         val nowNs = System.nanoTime()
         if (keyframe && _state.value.seekingTo != null) lastKeyInNs = nowNs
         val presentNs = synchronized(pacer) { pacer.onArrival(timestampMs, nowNs) }
@@ -185,11 +281,7 @@ class StreamPlayer : MediaSink {
         video.submit(codec, keyframe, timestampMs, width, height, data, presentNs)
     }
 
-    override fun onAudio(timestampMs: Long, data: ByteArray, codec: AudioCodec) {
-        audio.submit(codec, data)
-    }
-
-    override fun onFlush() {
+    private fun flushed() {
         synchronized(pacer) { pacer.reset(speed) }
         video.flush()
         audio.flush()
@@ -197,7 +289,7 @@ class StreamPlayer : MediaSink {
         startedNs = System.nanoTime()
     }
 
-    override fun onEnd(error: Throwable?) {
+    private fun ended(error: Throwable?) {
         _state.update {
             if (error != null) it.copy(phase = Phase.ERROR, error = error.message ?: error.toString(), seekingTo = null)
             else it.copy(phase = Phase.ENDED, seekingTo = null)

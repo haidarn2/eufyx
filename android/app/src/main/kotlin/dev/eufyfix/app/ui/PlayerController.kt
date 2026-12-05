@@ -34,9 +34,7 @@ class PlayerController(private val model: AppModel, val sn: String, private val 
     /** How the HomeBase is reached right now: "local" | "remote" | "relay" | null (see EufyBackend.route). */
     var route by mutableStateOf<String?>(null)
         private set
-    /** While reconnecting after a network switch: the new network's kind ("wifi" | "cellular" | ...). */
-    var switching by mutableStateOf<String?>(null)
-        private set
+
     var nightVision by mutableStateOf((device?.props?.get("nightVision") as? Number)?.toInt())
         private set
 
@@ -84,14 +82,16 @@ class PlayerController(private val model: AppModel, val sn: String, private val 
                 if (n == seen) return@collect
                 seen = n
                 if (backgrounded) return@collect
-                switching = model.networkKind
-                onBackground()
-                onForeground()
-                // Until the new stream shows its first frame (or gives up).
-                kotlinx.coroutines.withTimeoutOrNull(30_000) {
-                    player.state.first { it.phase == StreamPlayer.Phase.PLAYING || it.phase == StreamPlayer.Phase.ERROR }
+                if (tab == "live") {
+                    // Make before break: the current stream plays on (its session is pinned to the old network)
+                    // until the new one, over the new network, has a picture.
+                    player.handover { sink -> model.backend.live(sn, sink, audio = true) }
+                } else {
+                    // The HomeBase serves one 24/7 stream at a time (a new one replaces the old), so just carry on
+                    // from the same spot over the new network; the last picture stays meanwhile.
+                    onBackground()
+                    onForeground()
                 }
-                switching = null
             }
         }
         if (startTab == "playback") showPlayback(event) else showLive()

@@ -119,7 +119,7 @@ fun Timeline(
 
     val (edges, edgeMod) = rememberEdgeGuard()
     Canvas(
-        modifier.fillMaxWidth().height(if (compact) 48.dp else 84.dp).then(edgeMod).pointerInput(Unit) {
+        modifier.fillMaxWidth().height(if (compact) 62.dp else 84.dp).then(edgeMod).pointerInput(Unit) {
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false)
                 // Starting in a back-gesture strip (the timeline runs to the screen's edge): leave it to the system.

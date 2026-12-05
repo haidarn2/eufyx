@@ -35,6 +35,19 @@ internal class CipherKeys(val ecc: String?, val rsa: String?)
 
 internal class P2PUnreachableException(message: String) : Exception(message)
 
+/**
+ * Pins each new P2P socket to the network that's current when it's made (set by the app: Android's
+ * `Network.bindSocket`). A pinned session keeps using its network after the phone switches (as long as that network
+ * is up), so a stream can keep playing while its replacement connects over the new one.
+ */
+object NetworkBinder {
+    @Volatile var bind: ((DatagramSocket) -> Unit)? = null
+
+    internal fun pin(s: DatagramSocket) {
+        try { bind?.invoke(s) } catch (_: Exception) {}
+    }
+}
+
 /** How to reach a station from anywhere: its DSK key and eufy's lookup servers for it (from `app_conn`). */
 internal class CloudLookup(val dskKey: String, val servers: List<InetSocketAddress>)
 internal class StationKeyUnavailableException(message: String) : Exception(message)
@@ -70,6 +83,7 @@ internal class P2PSession(
         reuseAddress = false
         try { receiveBufferSize = 4 * 1024 * 1024 } catch (_: Exception) {}
         bind(InetSocketAddress(0))
+        NetworkBinder.pin(this)
         try { this.broadcast = true } catch (_: Exception) {}
         soTimeout = 20
     }
@@ -278,6 +292,7 @@ internal class P2PSession(
     /** Our own outbound address (the one the OS would route to the internet); no packet is sent. */
     private fun detectSelfHost(): String? = try {
         DatagramSocket().use { s ->
+            NetworkBinder.pin(s)
             s.connect(InetSocketAddress("8.8.8.8", 53))
             s.localAddress?.hostAddress?.takeIf { it != "0.0.0.0" && !it.contains(':') }
         }
