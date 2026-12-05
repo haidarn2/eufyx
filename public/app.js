@@ -3,6 +3,41 @@
 import { Timeline, clock12, DAY } from "./timeline.js";
 
 const $ = (sel) => document.querySelector(sel);
+
+// Line icons (24×24, stroked with the text colour). <x data-icon="name"> gets one at start-up; icon(name)
+// returns the markup; label(btn, name, text) sets an icon + text label.
+const ICONS = {
+  close: '<path d="M6 6l12 12M18 6L6 18"/>',
+  expand: '<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>',
+  collapse: '<path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/>',
+  live: '<circle cx="12" cy="12" r="2.6" fill="currentColor"/><path d="M8.2 8.2a5.4 5.4 0 0 0 0 7.6M15.8 8.2a5.4 5.4 0 0 1 0 7.6M5.3 5.3a9.5 9.5 0 0 0 0 13.4M18.7 5.3a9.5 9.5 0 0 1 0 13.4"/>',
+  history: '<path d="M3.5 12a8.5 8.5 0 1 0 2.5-6"/><path d="M3.5 4.5v4.5H8"/><path d="M12 7.5V12l3 2"/>',
+  refresh: '<path d="M20 12a8 8 0 1 1-2.4-5.7"/><path d="M20 4.5v4.5h-4.5"/>',
+  logout: '<path d="M10 4H6.5A2.5 2.5 0 0 0 4 6.5v11A2.5 2.5 0 0 0 6.5 20H10"/><path d="M15 16l4-4-4-4M19 12H9"/>',
+  camera: '<path d="M4 8.5A1.5 1.5 0 0 1 5.5 7h2.2L9.2 5h5.6l1.5 2h2.2A1.5 1.5 0 0 1 20 8.5v9a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 17.5z"/><circle cx="12" cy="13" r="3.4"/>',
+  sound: '<path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z" fill="currentColor"/><path d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11"/>',
+  mute: '<path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z" fill="currentColor"/><path d="M16 9.5l5 5M21 9.5l-5 5"/>',
+  up: '<path d="M6 14.5l6-6 6 6"/>',
+  down: '<path d="M6 9.5l6 6 6-6"/>',
+  left: '<path d="M14.5 6l-6 6 6 6"/>',
+  right: '<path d="M9.5 6l6 6-6 6"/>',
+  home: '<path d="M4 11l8-7 8 7"/><path d="M6.5 9.5V20h4v-5h3v5h4V9.5"/>',
+  minus: '<path d="M5 12h14"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  bookmark: '<path d="M6.5 4h11v16l-5.5-4-5.5 4z"/><path d="M12 7.5v5M9.5 10h5"/>',
+  target: '<circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2.2"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3"/>',
+  trash: '<path d="M5 7h14M10 7V5h4v2M7 7l1 13h8l1-13"/>',
+};
+const icon = (name) =>
+  `<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] ?? ""}</svg>`;
+function label(btn, name, text) {
+  btn.innerHTML = `${icon(name)}${text ? `<span>${text}</span>` : ""}`;
+}
+for (const el of document.querySelectorAll("[data-icon]")) {
+  const text = el.textContent.trim();
+  if (el.tagName === "BUTTON") label(el, el.dataset.icon, text);
+  else el.innerHTML = icon(el.dataset.icon);
+}
 const wsUrl = (p) => `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${p}`;
 
 let devicesBySn = new Map();
@@ -133,7 +168,7 @@ function cameraCard(d) {
   tag.textContent = [d.model, typeof battery === "number" ? `🔋${battery}%` : null].filter(Boolean).join(" · ");
   const snapBtn = document.createElement("button");
   snapBtn.className = "ghost";
-  snapBtn.textContent = "Snap";
+  label(snapBtn, "camera", "Snap");
   snapBtn.title = "Take a fresh snapshot (wakes the camera)";
   snapBtn.addEventListener("click", () => loadThumb(d.sn, true, snapBtn));
 
@@ -270,7 +305,7 @@ class LivePlayer {
 
   onControl(msg) {
     if (msg.type === "init") {
-      if (!msg.codecs.audio) $("#player-unmute").hidden = true;
+      if (!msg.codecs.audio) $("#player-sound").disabled = true;
       this.onStatus(`buffering… (${[msg.codecs.video, msg.codecs.audio].filter(Boolean).join(", ")})`);
       this.setupMse(msg.codecs);
     } else if (msg.type === "error") {
@@ -558,8 +593,11 @@ class FramePlayer {
     const ws = this.ws;
     this.onStatus("stream dropped · reconnecting…");
     clearTimeout(this.retryTimer);
+    const hadSound = !!this.audioCtx;
     this.retryTimer = setTimeout(() => {
-      if (this.ws === ws) this.start(sn, { keepRetries: true });
+      if (this.ws !== ws) return;
+      this.start(sn, { keepRetries: true });
+      if (hadSound) this.setMuted(false);
     }, 800);
     return true;
   }
@@ -733,6 +771,7 @@ class FramePlayer {
       this.audioDecoder = null;
       return;
     }
+    if (this.audioCtx) return;
     this.audioCtx = new AudioContext({ sampleRate: 16000, latencyHint: "interactive" });
     this.audioNext = 0;
   }
@@ -817,7 +856,22 @@ try {
 } catch {}
 if (!lowLatencySupported) mode = "compatible";
 let currentSn = null;
-let muted = true;
+let sound = true; // shared by live and playback; on by default
+
+function renderSound() {
+  const b = $("#player-sound");
+  b.classList.toggle("muted-on", !sound);
+  b.title = sound ? "Mute (M)" : "Unmute (M)";
+}
+
+/** Apply the sound setting to whatever is playing. */
+function toggleSound() {
+  if (playerTab === "playback") return pb.toggleSound();
+  sound = !sound;
+  renderSound();
+  if (mode === "low-latency") frames.setMuted(!sound);
+  else $("#player-video").muted = !sound;
+}
 
 function openPlayer(sn) {
   const d = devicesBySn.get(sn);
@@ -827,9 +881,7 @@ function openPlayer(sn) {
   $("#player").hidden = false;
   $("#player-mode").value = mode;
   $("#player-mode").disabled = !lowLatencySupported;
-  muted = true;
-  $("#player-unmute").textContent = "Unmute";
-  $("#player-unmute").hidden = false;
+  renderSound();
   startCurrent();
   pb.open(sn);
   ptz.open(sn, d);
@@ -841,9 +893,12 @@ function startCurrent() {
   const ll = mode === "low-latency";
   $("#player-video").hidden = ll;
   $("#player-canvas").hidden = !ll;
-  if (ll) frames.start(currentSn);
-  else {
-    $("#player-video").muted = true;
+  $("#player-sound").disabled = false;
+  if (ll) {
+    frames.start(currentSn);
+    if (sound) frames.setMuted(false);
+  } else {
+    $("#player-video").muted = !sound;
     mse.start(currentSn);
   }
 }
@@ -864,9 +919,6 @@ $("#player-mode").addEventListener("change", (e) => {
   try {
     localStorage.setItem("eufy-fix.mode", mode);
   } catch {}
-  muted = true;
-  $("#player-unmute").textContent = "Unmute";
-  $("#player-unmute").hidden = false;
   startCurrent();
 });
 
@@ -877,11 +929,11 @@ $("#player").addEventListener("click", (e) => {
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && !$("#player").hidden) closePlayer();
 });
-$("#player-unmute").addEventListener("click", () => {
-  muted = !muted;
-  $("#player-unmute").textContent = muted ? "Unmute" : "Mute";
-  if (mode === "low-latency") frames.setMuted(muted);
-  else $("#player-video").muted = muted;
+$("#player-sound").addEventListener("click", toggleSound);
+document.addEventListener("keydown", (e) => {
+  if ($("#player").hidden || playerTab !== "live" || e.ctrlKey || e.metaKey || e.altKey || e.repeat) return;
+  if (e.target.closest?.("input, select, textarea")) return;
+  if (e.key.toLowerCase() === "m") toggleSound();
 });
 
 // ------------------------------------------------------------------------------------------
@@ -1041,14 +1093,14 @@ const ptz = {
       } else {
         const home = document.createElement("button");
         home.className = "ghost";
-        home.textContent = "Set home";
+        label(home, "home", "");
         home.title = "Make this the home position";
         home.addEventListener("click", () => this.setHome(p));
         bar.append(home);
       }
       const del = document.createElement("button");
       del.className = "ghost";
-      del.textContent = "✕";
+      label(del, "trash", "");
       del.title = "Delete preset";
       del.addEventListener("click", () => this.remove(p, del));
       bar.append(del);
@@ -1086,11 +1138,11 @@ const ptz = {
   async remove(p, btn) {
     if (this.armedDelete !== p.id) {
       this.armedDelete = p.id;
-      btn.textContent = "Delete?";
+      label(btn, "trash", "Delete?");
       setTimeout(() => {
         if (this.armedDelete === p.id) {
           this.armedDelete = null;
-          btn.textContent = "✕";
+          label(btn, "trash", "");
         }
       }, 3000);
       return;
@@ -1393,7 +1445,8 @@ $("#player-full").addEventListener("click", () => {
 });
 document.addEventListener("fullscreenchange", () => {
   const fs = document.fullscreenElement === playerBox;
-  $("#player-full").textContent = fs ? "Exit fullscreen" : "Fullscreen";
+  $("#player-full").classList.toggle("fs-on", fs);
+  $("#player-full").title = fs ? "Exit fullscreen" : "Fullscreen";
   playerBox.classList.remove("idle");
   playerBox.classList.toggle("ui-bottom", fs); // show the controls briefly on entry
   if (fs) setTimeout(() => (fsUi.last ? fsReveal(fsUi.last) : playerBox.classList.remove("ui-bottom")), 2500);
@@ -1457,17 +1510,17 @@ let calibrateArmed = null;
 $("#ptz-calibrate").addEventListener("click", async () => {
   const btn = $("#ptz-calibrate");
   if (!calibrateArmed) {
-    btn.textContent = "Click again to calibrate";
+    label(btn, "target", "Click again to calibrate");
     calibrateArmed = setTimeout(() => {
       calibrateArmed = null;
-      btn.textContent = "Calibrate pan/tilt";
+      label(btn, "target", "Calibrate pan/tilt");
     }, 4000);
     return;
   }
   clearTimeout(calibrateArmed);
   calibrateArmed = null;
   btn.disabled = true;
-  btn.textContent = "Calibrating…";
+  label(btn, "target", "Calibrating…");
   ptz.lockUntil = Date.now() + 75_000;
   ptz.lockReason = "calibrating";
   ptz.msg("Calibrating: the camera sweeps its motors for up to a minute…");
@@ -1479,7 +1532,7 @@ $("#ptz-calibrate").addEventListener("click", async () => {
   } finally {
     ptz.lockUntil = 0;
     btn.disabled = false;
-    btn.textContent = "Calibrate pan/tilt";
+    label(btn, "target", "Calibrate pan/tilt");
   }
 });
 $("#player-view").addEventListener("change", (e) => {
@@ -1530,7 +1583,13 @@ const pb = {
   mode: null, // null | "cont" (24/7 stream) | "clip" (event MP4)
   clip: null, // the event playing as a clip, with its dayStart
   speed: 1,
-  sound: false,
+  get sound() {
+    return sound;
+  },
+  set sound(v) {
+    sound = v;
+    renderSound();
+  },
   target: null, // epoch ms a seek is heading to, until its first frame shows
   awaitFlush: false,
   cache: new Map(), // "sn|day" → {events, ranges, at}
@@ -1771,7 +1830,6 @@ const pb = {
 
   syncButtons() {
     $("#pb-play").classList.toggle("playing", this.isPlaying());
-    $("#pb-mute").classList.toggle("muted-on", !this.sound);
     for (const b of document.querySelectorAll("#pb-speed button")) b.classList.toggle("on", Number(b.dataset.speed) === this.speed);
     const span = this.tl?.span();
     for (const b of document.querySelectorAll("#pb-zoom button")) b.classList.toggle("on", !!span && Math.abs(Number(b.dataset.span) - span) / span < 0.05);
@@ -1993,7 +2051,6 @@ function setTab(tab) {
   $("#pb").hidden = live;
   $("#pb-video").hidden = live || pb.mode === "cont";
   $("#player-mode").hidden = !live;
-  $("#player-unmute").hidden = !live;
   $("#player-status").hidden = !live;
   $("#ptz").hidden = !live || !ptz.has;
   if (live) {
@@ -2018,7 +2075,6 @@ pb.init();
 $("#pb-play").addEventListener("click", () => pb.togglePlay());
 $("#pb-back").addEventListener("click", (e) => pb.skip(e.shiftKey ? -60 : -10));
 $("#pb-fwd").addEventListener("click", (e) => pb.skip(e.shiftKey ? 60 : 10));
-$("#pb-mute").addEventListener("click", () => pb.toggleSound());
 for (const b of document.querySelectorAll("#pb-speed button")) b.addEventListener("click", () => pb.setSpeed(Number(b.dataset.speed)));
 for (const b of document.querySelectorAll("#pb-zoom button")) {
   b.addEventListener("click", () => {

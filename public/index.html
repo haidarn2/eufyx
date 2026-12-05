@@ -12,7 +12,7 @@
       <div class="status">
         <span id="push-status" class="pill" title="Push event channel">push</span>
         <span id="who" class="muted"></span>
-        <button id="logout" class="ghost" hidden>Log out</button>
+        <button id="logout" class="ghost" data-icon="logout" hidden>Log out</button>
       </div>
     </header>
 
@@ -50,7 +50,7 @@
         <section>
           <div class="section-head">
             <h2>Cameras</h2>
-            <button id="refresh" class="ghost">Refresh</button>
+            <button id="refresh" class="ghost" data-icon="refresh">Refresh</button>
           </div>
           <div id="cameras" class="grid"></div>
 
@@ -73,8 +73,8 @@
           <span id="player-status" class="muted"></span>
           <span class="spacer"></span>
           <div class="seg" id="player-tabs">
-            <button data-tab="live" class="ghost on">Live</button>
-            <button data-tab="playback" class="ghost">Playback</button>
+            <button data-tab="live" class="ghost on" data-icon="live">Live</button>
+            <button data-tab="playback" class="ghost" data-icon="history">Playback</button>
           </div>
           <select id="player-mode" title="Playback mode">
             <option value="low-latency">Low latency</option>
@@ -85,16 +85,16 @@
             <option value="wide">Wide (bullet)</option>
             <option value="ptz">PTZ</option>
           </select>
-          <button id="player-unmute" class="ghost">Unmute</button>
-          <button id="player-full" class="ghost">Fullscreen</button>
-          <button id="player-close">Close</button>
+          <button id="player-sound" class="ib" title="Mute (M)" aria-label="Sound"><span class="i-on" data-icon="sound"></span><span class="i-off" data-icon="mute"></span></button>
+          <button id="player-full" class="ib" title="Fullscreen" aria-label="Fullscreen"><span class="i-enter" data-icon="expand"></span><span class="i-exit" data-icon="collapse"></span></button>
+          <button id="player-close" class="ib" title="Close (Esc)" aria-label="Close" data-icon="close"></button>
         </div>
         <div id="stage" class="stage">
           <video id="player-video" muted playsinline></video>
           <canvas id="player-canvas" hidden></canvas>
           <video id="pb-video" playsinline hidden></video>
           <div id="stage-busy" class="stage-busy" hidden><span></span></div>
-          <div id="zoom-badge" class="zoom-badge" hidden><span id="zoom-level">1.0×</span><button id="zoom-reset" title="Reset zoom (double-click or 0)">Reset</button></div>
+          <div id="zoom-badge" class="zoom-badge" hidden><span id="zoom-level">1.0×</span><button id="zoom-reset" title="Reset zoom (double-click or 0)" aria-label="Reset zoom" data-icon="close"></button></div>
           <div id="aim" class="aim" hidden title="Drag onto something in the wide view to aim the PTZ there (or click the wide view)"><span></span></div>
         </div>
         <div id="pb" class="pb" hidden>
@@ -110,7 +110,6 @@
             <div id="pb-speed" class="pills" role="group" aria-label="Playback speed" title="Speed ([ and ])">
               <button data-speed="1" class="on">1×</button><button data-speed="2">2×</button><button data-speed="4">4×</button><button data-speed="8">8×</button><button data-speed="16">16×</button>
             </div>
-            <button id="pb-mute" class="ib muted-on" title="Sound (M)" aria-label="Sound"><svg class="i-on" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z" fill="currentColor"/><path d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11"/></svg><svg class="i-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z" fill="currentColor"/><path d="M16 9.5l5 5M21 9.5l-5 5"/></svg></button>
           </div>
           <canvas id="pb-tl" class="pb-tl" title=""></canvas>
           <div class="pb-foot">
@@ -133,18 +132,18 @@
         </div>
         <div id="ptz" class="ptz" hidden>
           <div class="ptz-pad" aria-label="Pan and tilt">
-            <span></span><button data-dir="up" title="Tilt up (↑) · Shift for a small step">▲</button><span></span>
-            <button data-dir="left" title="Pan left (←) · Shift for a small step">◀</button>
-            <button id="ptz-home" class="ghost" title="Go to the home position (H)">⌂</button>
-            <button data-dir="right" title="Pan right (→) · Shift for a small step">▶</button>
-            <span></span><button data-dir="down" title="Tilt down (↓) · Shift for a small step">▼</button><span></span>
+            <span></span><button data-dir="up" title="Tilt up (↑) · Shift for a small step" aria-label="Tilt up" data-icon="up"></button><span></span>
+            <button data-dir="left" title="Pan left (←) · Shift for a small step" aria-label="Pan left" data-icon="left"></button>
+            <button id="ptz-home" class="ghost" title="Go to the home position (H)" aria-label="Home" data-icon="home"></button>
+            <button data-dir="right" title="Pan right (→) · Shift for a small step" aria-label="Pan right" data-icon="right"></button>
+            <span></span><button data-dir="down" title="Tilt down (↓) · Shift for a small step" aria-label="Tilt down" data-icon="down"></button><span></span>
           </div>
           <div class="ptz-col">
             <label class="ptz-label">Zoom <output id="ptz-zoom-val">1×</output></label>
             <div class="ptz-row">
-              <button id="ptz-zoom-out" class="ghost" title="Zoom out (−)">−</button>
+              <button id="ptz-zoom-out" class="ghost" title="Zoom out (−)" aria-label="Zoom out" data-icon="minus"></button>
               <input id="ptz-zoom" type="range" min="1" max="8" step="1" value="1" />
-              <button id="ptz-zoom-in" class="ghost" title="Zoom in (+)">+</button>
+              <button id="ptz-zoom-in" class="ghost" title="Zoom in (+)" aria-label="Zoom in" data-icon="plus"></button>
             </div>
             <label class="ptz-label">Turn speed</label>
             <div class="seg" id="ptz-speed">
@@ -160,14 +159,14 @@
               <label class="switch" title="The PTZ turns to whatever the wide (bullet) lens detects">
                 <input type="checkbox" id="ptz-linkage" /> <span>Bullet → PTZ linkage</span>
               </label>
-              <button id="ptz-calibrate" class="ghost" title="Re-home the pan/tilt motors (the camera sweeps for up to a minute)">Calibrate pan/tilt</button>
+              <button id="ptz-calibrate" class="ghost" data-icon="target" title="Re-home the pan/tilt motors (the camera sweeps for up to a minute)">Calibrate pan/tilt</button>
             </div>
           </div>
           <div class="ptz-presets">
             <div class="ptz-row ptz-presets-head">
               <span class="ptz-label">Presets</span>
               <span class="spacer"></span>
-              <button id="ptz-save" class="ghost" title="Save where the PTZ is pointing now">Save current view</button>
+              <button id="ptz-save" class="ghost" data-icon="bookmark" title="Save where the PTZ is pointing now">Save current view</button>
             </div>
             <div id="ptz-preset-list" class="ptz-preset-list"></div>
             <div id="ptz-msg" class="muted ptz-msg"></div>
