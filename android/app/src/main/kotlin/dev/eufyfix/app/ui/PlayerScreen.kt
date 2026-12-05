@@ -14,6 +14,9 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -133,6 +136,11 @@ fun PlayerScreen(model: AppModel, sn: String, startTab: String, event: RecordedE
         return
     }
 
+    if (ctl.tab == "playback") {
+        PlaybackScreen(ctl, st, sn, onClose, controls, toggle, poke) { fullscreen = true }
+        return
+    }
+
     androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize().background(C.bg).windowInsetsPadding(WindowInsets.safeDrawing)) {
         val landscape = maxWidth > maxHeight * 1.15f
         val wide = maxWidth >= 560.dp
@@ -164,33 +172,110 @@ fun PlayerScreen(model: AppModel, sn: String, startTab: String, event: RecordedE
                     }
                     Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) { LivePanel(ctl, st) }
                 }
-            } else {
-                // Playback, video first: the picture takes everything but a slim strip below it (in landscape the
-                // strip floats over the picture's bottom edge instead).
-                Box(Modifier.fillMaxWidth().weight(1f)) {
+            }
+        }
+    }
+}
+
+/**
+ * Playback, video first. The picture is as large as the screen allows (up to the top edge; the header and
+ * transport float over it and fade). Under it only the thin timeline. The day's events go wherever there's
+ * real dead space: a column beside the picture (wide/landscape), a list under the timeline (a picture limited
+ * by width, e.g. phone portrait), else the menu.
+ */
+@Composable
+private fun PlaybackScreen(
+    ctl: PlayerController, st: StreamPlayer.State, sn: String, onClose: () -> Unit,
+    controls: Boolean, toggle: () -> Unit, poke: () -> Unit, onFullscreen: () -> Unit,
+) {
+    androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
+        val density = androidx.compose.ui.platform.LocalDensity.current
+        val bottomInset = with(density) { WindowInsets.navigationBars.getBottom(this).toDp() }
+        val stripH = 56.dp
+        val availH = maxHeight - stripH - bottomInset
+        // The picture's shape: one lens, both stacked, or both side by side if that's clearly larger here.
+        val dual = st.width > 0 && st.height > st.width * 0.9f
+        val stacked = if (st.width > 0 && st.height > 0) st.width / (if (dual && ctl.lens != "both") st.height / 2f else st.height.toFloat()) else 16f / 9f
+        fun area(a: Float): Float { val w = minOf(maxWidth.value, availH.value * a); return w * w / a }
+        val aspect = if (dual && ctl.lens == "both" && area(2f * st.width / (st.height / 2f)) > area(stacked) * 1.2f) 2f * st.width / (st.height / 2f) else stacked
+        val picW = minOf(maxWidth, availH * aspect)
+        val picH = picW / aspect
+        val side = maxWidth - picW
+        val below = availH - picH
+        val hasEvents = ctl.events.isNotEmpty()
+        val eventsSide = hasEvents && side >= 170.dp
+        val eventsBelow = hasEvents && !eventsSide && below >= 96.dp
+
+        Column(Modifier.fillMaxSize()) {
+            Row(Modifier.fillMaxWidth().height(if (eventsBelow) picH else availH)) {
+                Box(Modifier.weight(1f).fillMaxHeight()) {
                     VideoSurface(ctl.player, st.width, st.height, ctl.lens, Modifier.fillMaxSize(), onTap = toggle)
                     StatusOverlay(st, ctl, Modifier.align(Alignment.Center))
-                    if (controls) PlaybackOverlay(ctl, st, poke, withClock = landscape)
-                    if (landscape) Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(Color(0x99000000)).padding(horizontal = 10.dp)) {
-                        ThinTimeline(ctl, st, onTouch = poke)
+                    // The clock stays; everything else fades with the controls.
+                    Text(
+                        playClock(ctl, st), color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.sp,
+                        modifier = Modifier.align(Alignment.BottomStart).padding(10.dp)
+                            .background(Color(0x80000000), RoundedCornerShape(8.dp)).padding(horizontal = 8.dp, vertical = 3.dp),
+                    )
+                    if (controls) {
+                        Row(
+                            Modifier.align(Alignment.TopStart).fillMaxWidth()
+                                .background(androidx.compose.ui.graphics.Brush.verticalGradient(listOf(Color(0xB0000000), Color.Transparent)))
+                                .windowInsetsPadding(WindowInsets.statusBars).height(52.dp).padding(horizontal = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RoundIcon(Ic.back, "Back", plain = true, onClick = onClose)
+                            Text(ctl.device?.name ?: sn, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(start = 4.dp))
+                            Segmented(listOf("live" to "Live", "playback" to "Playback"), ctl.tab) { if (it == "live") ctl.showLive() else ctl.showPlayback() }
+                            Spacer(Modifier.width(2.dp))
+                            RoundIcon(Ic.expand, "Fullscreen", plain = true, onClick = onFullscreen)
+                            MoreMenu(ctl, st, onAny = poke, eventsInMenu = !eventsSide && !eventsBelow)
+                        }
+                        PlaybackOverlay(ctl, st, poke, withClock = false, dayNav = true)
+                    }
+                    ctl.message?.let {
+                        Text(it, color = Color.White, fontSize = 13.sp, modifier = Modifier.align(Alignment.TopCenter).padding(top = 64.dp)
+                            .background(Color(0x99000000), RoundedCornerShape(8.dp)).padding(horizontal = 10.dp, vertical = 6.dp))
                     }
                 }
-                if (!landscape) PlaybackStrip(ctl, st, onTouch = poke)
+                if (eventsSide) EventList(ctl, st, Modifier.width(side).fillMaxHeight().background(C.bg).windowInsetsPadding(WindowInsets.statusBars))
             }
+            Box(Modifier.fillMaxWidth().height(stripH).background(C.bg).padding(horizontal = 10.dp, vertical = 4.dp)) { ThinTimeline(ctl, st, onTouch = poke) }
+            if (eventsBelow) EventList(ctl, st, Modifier.fillMaxWidth().weight(1f).background(C.bg))
+            Spacer(Modifier.fillMaxWidth().height(bottomInset).background(C.bg))
+        }
+    }
+}
+
+/** The day's events, newest first, as a vertical list (fills whatever dead space it's given). */
+@Composable
+private fun EventList(ctl: PlayerController, st: StreamPlayer.State, modifier: Modifier) {
+    val current = ctl.playheadSec(st.positionMs)
+    androidx.compose.foundation.lazy.LazyColumn(
+        modifier,
+        contentPadding = androidx.compose.foundation.layout.PaddingValues(10.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        item(key = "head") {
+            Text(plural(ctl.events.size, "event") + " · " + dayLabel(ctl.day), color = C.muted, fontSize = 12.sp, modifier = Modifier.padding(bottom = 2.dp))
+        }
+        items(ctl.events.asReversed(), key = { it.id }) { e ->
+            val on = current != null && current >= e.startSec - 2 && current <= e.endSec
+            EventChip(e, on, Modifier.fillMaxWidth()) { ctl.playEvent(e) }
         }
     }
 }
 
 /** Big transport over the picture: -10 s, play/pause, +10 s; event jumps, clock and speed along the bottom. */
 @Composable
-private fun androidx.compose.foundation.layout.BoxScope.PlaybackOverlay(ctl: PlayerController, st: StreamPlayer.State, poke: () -> Unit, withClock: Boolean) {
+private fun androidx.compose.foundation.layout.BoxScope.PlaybackOverlay(ctl: PlayerController, st: StreamPlayer.State, poke: () -> Unit, withClock: Boolean, dayNav: Boolean = false) {
     Row(Modifier.align(Alignment.Center), horizontalArrangement = Arrangement.spacedBy(28.dp), verticalAlignment = Alignment.CenterVertically) {
         RoundIcon(Ic.left, "Back 10 s", big = true) { ctl.skip(-10); poke() }
         RoundIcon(if (ctl.paused || ctl.mode == null) Ic.play else Ic.pause, "Play or pause", big = true) { ctl.togglePlay(); poke() }
         RoundIcon(Ic.right, "Forward 10 s", big = true) { ctl.skip(10); poke() }
     }
     Row(
-        Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(start = 10.dp, end = 10.dp, bottom = if (withClock) 54.dp else 8.dp),
+        Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(start = 10.dp, end = 10.dp, bottom = if (withClock) 54.dp else if (dayNav) 44.dp else 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         RoundIcon(Ic.left, "Previous event") { ctl.nextEvent(false); poke() }
@@ -201,6 +286,15 @@ private fun androidx.compose.foundation.layout.BoxScope.PlaybackOverlay(ctl: Pla
             modifier = Modifier.padding(start = 8.dp).background(Color(0x66000000), RoundedCornerShape(8.dp)).padding(horizontal = 8.dp, vertical = 4.dp),
         )
         Spacer(Modifier.weight(1f))
+        if (dayNav) {
+            Row(Modifier.clip(RoundedCornerShape(20.dp)).background(Color(0x66000000)), verticalAlignment = Alignment.CenterVertically) {
+                RoundIcon(Ic.left, "Previous day", plain = true) { ctl.setDay(ctl.day.minusDays(1), auto = "latest"); poke() }
+                Text(dayLabel(ctl.day), color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                if (!ctl.isToday()) RoundIcon(Ic.right, "Next day", plain = true) { ctl.setDay(ctl.day.plusDays(1), auto = "latest"); poke() }
+                else Spacer(Modifier.width(14.dp))
+            }
+            Spacer(Modifier.weight(1f))
+        }
         if (ctl.mode != "clip") {
             val speeds = listOf(1, 2, 4, 8, 16)
             Text(
@@ -255,7 +349,7 @@ private fun ThinTimeline(ctl: PlayerController, st: StreamPlayer.State, onTouch:
 
 /** The menu: lens, speed, timeline zoom, sound, and the day's totals. */
 @Composable
-private fun MoreMenu(ctl: PlayerController, st: StreamPlayer.State, onAny: () -> Unit) {
+private fun MoreMenu(ctl: PlayerController, st: StreamPlayer.State, onAny: () -> Unit, eventsInMenu: Boolean = false) {
     var open by remember { mutableStateOf(false) }
     Box {
         Box(Modifier.size(40.dp).clip(CircleShape).clickable { open = true; onAny() }, contentAlignment = Alignment.Center) {
@@ -279,6 +373,15 @@ private fun MoreMenu(ctl: PlayerController, st: StreamPlayer.State, onAny: () ->
                     Icon(if (ctl.muted) Ic.mute else Ic.sound, null, tint = C.text, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(10.dp))
                     Text(if (ctl.muted) "Sound off" else "Sound on", color = C.text, fontSize = 14.sp)
+                }
+                if (eventsInMenu && ctl.events.isNotEmpty()) MenuRow("Events") {
+                    val current = ctl.playheadSec(st.positionMs)
+                    androidx.compose.foundation.lazy.LazyColumn(Modifier.heightIn(max = 300.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(ctl.events.asReversed(), key = { it.id }) { e ->
+                            val on = current != null && current >= e.startSec - 2 && current <= e.endSec
+                            EventChip(e, on, Modifier.fillMaxWidth()) { ctl.playEvent(e); open = false }
+                        }
+                    }
                 }
                 if (ctl.tab == "playback") Text(
                     plural(ctl.events.size, "event") + if (ctl.ranges.isNotEmpty()) " · 24/7 ${"%.1f".format(ctl.ranges.sumOf { it.second - it.first } / 3600.0)} h" else "",
@@ -378,10 +481,10 @@ private fun playClock(ctl: PlayerController, st: StreamPlayer.State): String {
 }
 
 @Composable
-private fun EventChip(e: RecordedEvent, on: Boolean, onClick: () -> Unit) {
+private fun EventChip(e: RecordedEvent, on: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
     val t = e.types.firstOrNull() ?: "motion"
     Row(
-        Modifier.clip(RoundedCornerShape(8.dp)).background(if (on) C.warn else C.panel2).clickable(onClick = onClick).padding(horizontal = 9.dp, vertical = 6.dp),
+        modifier.clip(RoundedCornerShape(8.dp)).background(if (on) C.warn else C.panel2).clickable(onClick = onClick).padding(horizontal = 9.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         for (type in e.types.ifEmpty { listOf("motion") }) Icon(Ic.event(type), null, tint = if (on) Color(0xFF111111) else C.eventColor(type).let { if (type == "motion") Color(0xFFA9B1C0) else it }, modifier = Modifier.size(15.dp))
