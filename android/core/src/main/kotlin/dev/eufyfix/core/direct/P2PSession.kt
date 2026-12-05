@@ -155,7 +155,8 @@ internal class P2PSession(
         val buf = ByteArray(65536)
         val pkt = DatagramPacket(buf, buf.size)
         connectDeadlineNs = System.nanoTime() + 45_000_000_000L
-        cloudStartNs = System.nanoTime() + CLOUD_DELAY_NS
+        // No LAN to try (e.g. on mobile data): no reason to give it a head start.
+        cloudStartNs = System.nanoTime() + if (hasLanAddress()) CLOUD_DELAY_NS else 0L
         try {
             while (!closed.get()) {
                 var got = false
@@ -266,6 +267,13 @@ internal class P2PSession(
             append("; relay: ").append(relay?.step ?: "not started")
         }
     }
+
+    /** Whether this device has a private IPv4 address on some interface (Wi-Fi / Ethernet), i.e. a LAN to look on. */
+    private fun hasLanAddress(): Boolean = try {
+        java.net.NetworkInterface.getNetworkInterfaces()?.toList().orEmpty().any { ni ->
+            ni.isUp && !ni.isLoopback && ni.inetAddresses.toList().any { it is java.net.Inet4Address && it.isSiteLocalAddress }
+        }
+    } catch (_: Exception) { true }
 
     /** Our own outbound address (the one the OS would route to the internet); no packet is sent. */
     private fun detectSelfHost(): String? = try {
@@ -821,8 +829,11 @@ internal class P2PSession(
         /** Close reason when the OS refuses to send to the LAN (Android's local network permission). */
         /** The LAN gets this head start before the cloud lookup (a LAN answer takes ~0.3 s). */
         const val CLOUD_DELAY_NS = 1_200_000_000L
-        /** Also try a relay once the direct punch hasn't connected this long after the lookup servers accepted. */
-        const val RELAY_AFTER_NS = 8_000_000_000L
+        /**
+         * Also try a relay once the direct punch hasn't connected this long after the lookup servers accepted (a punch
+         * that works connects within a second or two; on an IPv6-only carrier with 464XLAT it never does).
+         */
+        const val RELAY_AFTER_NS = 2_500_000_000L
         const val LOCAL_NETWORK_BLOCKED = "this phone blocked the app from the local network (allow Nearby devices / local network access for eufy-fix)"
         /** Log every datagram received before the handshake completes (diagnosing firewalls/NAT). */
         private val DEBUG_P2P = try { System.getenv("EUFY_DEBUG_P2P") != null } catch (_: Exception) { false }
