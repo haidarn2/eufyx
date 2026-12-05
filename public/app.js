@@ -27,6 +27,10 @@ const ICONS = {
   bookmark: '<path d="M6.5 4h11v16l-5.5-4-5.5 4z"/><path d="M12 7.5v5M9.5 10h5"/>',
   target: '<circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2.2"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3"/>',
   trash: '<path d="M5 7h14M10 7V5h4v2M7 7l1 13h8l1-13"/>',
+  person: '<circle cx="12" cy="7" r="3.2"/><path d="M5.5 20a6.5 6.5 0 0 1 13 0"/>',
+  vehicle: '<path d="M4 16.5V12l2-5h12l2 5v4.5"/><path d="M3.5 12h17M4 16.5h16"/><circle cx="7.5" cy="16.5" r="1.8"/><circle cx="16.5" cy="16.5" r="1.8"/>',
+  pet: '<path d="M5 9.5L6 3.8l4.2 3.1a8 8 0 0 1 3.6 0L18 3.8l1 5.7c.7 1.1 1 2.4 1 3.7 0 4.2-3.6 6.8-8 6.8s-8-2.6-8-6.8c0-1.3.3-2.6 1-3.7zM9.2 13.2h.01M14.8 13.2h.01"/>',
+  motion: '<path d="M4 12h3l2.5-6 5 12 2.5-6h3"/>',
 };
 const icon = (name) =>
   `<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] ?? ""}</svg>`;
@@ -153,9 +157,30 @@ function cameraCard(d) {
 
   const thumb = document.createElement("div");
   thumb.className = "thumb";
-  thumb.textContent = "no snapshot yet";
-  thumb.title = "Open live view";
-  if (d.canLive) thumb.addEventListener("click", () => openPlayer(d.sn));
+  const thumbMsg = document.createElement("span");
+  thumbMsg.className = "thumb-msg"; // status text lives here so it never wipes the Live / Playback buttons
+  thumbMsg.textContent = "no snapshot yet";
+  thumb.append(thumbMsg);
+  const off = d.properties?.enabled === false;
+  if (off) el.classList.add("off");
+  if (d.canLive) {
+    // Hover shows Live / Playback; a click elsewhere on the picture does the first one (Playback when off).
+    thumb.title = off ? "Camera is off: open its recordings" : "Open live view";
+    thumb.addEventListener("click", () => openPlayer(d.sn, { tab: off ? "playback" : "live" }));
+    const actions = document.createElement("div");
+    actions.className = "thumb-actions";
+    for (const [tab, ic, text] of off ? [["playback", "history", "Playback"]] : [["live", "live", "Live"], ["playback", "history", "Playback"]]) {
+      const b = document.createElement("button");
+      b.className = `thumb-btn${tab === "live" ? " primary" : ""}`;
+      label(b, ic, text);
+      b.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openPlayer(d.sn, { tab });
+      });
+      actions.append(b);
+    }
+    thumb.append(actions);
+  }
 
   const meta = document.createElement("div");
   meta.className = "meta";
@@ -172,7 +197,12 @@ function cameraCard(d) {
   snapBtn.title = "Take a fresh snapshot (wakes the camera)";
   snapBtn.addEventListener("click", () => loadThumb(d.sn, true, snapBtn));
 
-  meta.append(name, tag, snapBtn);
+  if (off) {
+    const badge = document.createElement("span");
+    badge.className = "off-badge";
+    badge.textContent = "Off";
+    meta.append(name, badge, tag, snapBtn);
+  } else meta.append(name, tag, snapBtn);
   el.append(thumb, meta);
   return el;
 }
@@ -196,20 +226,21 @@ function deviceRow(d) {
 async function loadThumb(sn, live = false, btn) {
   const thumb = document.querySelector(`.cam[data-sn="${CSS.escape(sn)}"] .thumb`);
   if (!thumb) return;
+  const msg = thumb.querySelector(".thumb-msg");
   if (btn) btn.disabled = true;
-  if (live) thumb.textContent = "capturing…";
+  if (live) msg.textContent = "capturing…";
   try {
     const res = await fetch(`/api/devices/${encodeURIComponent(sn)}/snapshot${live ? "?live=1" : ""}`);
     if (!res.ok) {
       const { error } = await res.json().catch(() => ({}));
-      if (live || !thumb.style.backgroundImage) thumb.textContent = error || "no snapshot";
+      if (live || !thumb.style.backgroundImage) msg.textContent = error || "no snapshot";
       return;
     }
     const url = URL.createObjectURL(await res.blob());
     const prev = thumb.dataset.objUrl;
     thumb.style.backgroundImage = `url("${url}")`;
     thumb.dataset.objUrl = url;
-    thumb.textContent = "";
+    msg.textContent = "";
     if (prev) URL.revokeObjectURL(prev);
   } finally {
     if (btn) btn.disabled = false;
@@ -309,6 +340,7 @@ class LivePlayer {
       this.onStatus(`buffering… (${[msg.codecs.video, msg.codecs.audio].filter(Boolean).join(", ")})`);
       this.setupMse(msg.codecs);
     } else if (msg.type === "error") {
+      if (!this.playback && liveErrorFallback(msg)) return;
       this.fail(`camera error: ${msg.error}${msg.stage ? ` (${msg.stage})` : ""}`);
     } else if (msg.type === "ended") {
       this.onStatus("stream ended");
@@ -541,6 +573,7 @@ class FramePlayer {
     } else if (msg.type === "first-frame") {
       this.serverStartupMs = msg.startupMs;
     } else if (msg.type === "error") {
+      if (!this.playback && liveErrorFallback(msg)) return;
       this.fail(`camera error: ${msg.error}${msg.stage ? ` (${msg.stage})` : ""}`);
     } else if (msg.type === "flush") {
       // A seek: drop decoded and in-flight frames of the old position; the next frame is a keyframe.
@@ -873,7 +906,7 @@ function toggleSound() {
   else $("#player-video").muted = !sound;
 }
 
-function openPlayer(sn) {
+function openPlayer(sn, { tab = "live" } = {}) {
   const d = devicesBySn.get(sn);
   zoom.reset();
   currentSn = sn;
@@ -882,9 +915,24 @@ function openPlayer(sn) {
   $("#player-mode").value = mode;
   $("#player-mode").disabled = !lowLatencySupported;
   renderSound();
+  if (tab === "playback") {
+    // Straight to the recordings (also how a camera that's off opens: they're on the HomeBase).
+    pb.open(sn);
+    ptz.open(sn, d);
+    setTab("playback");
+    return;
+  }
   startCurrent();
   pb.open(sn);
   ptz.open(sn, d);
+}
+
+/** Live failed because the camera is switched off: show its recordings instead. */
+function liveErrorFallback(msg) {
+  if (msg?.name !== "CameraDisabledError" || playerTab !== "live" || !currentSn) return false;
+  setTab("playback");
+  pb.msg("This camera is switched off, so there's no live view. Showing its recordings.");
+  return true;
 }
 
 function startCurrent() {
@@ -1574,12 +1622,15 @@ const dateLabel = (iso) => {
   return new Date(`${iso}T12:00:00`).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
 };
 const PB_SPEEDS = [1, 2, 4, 8, 16];
+const EVENT_TYPES = ["person", "vehicle", "pet", "motion"];
+const EVENT_LABEL = { person: "Person", vehicle: "Vehicle", pet: "Pet", motion: "Motion" };
 
 const pb = {
   sn: null,
   day: null, // "YYYY-MM-DD" on the timeline
   events: [],
   ranges: [], // 24/7 footage, [startSec, endSec] of the day
+  hidden: new Set(), // event types filtered out ("person", "vehicle", "pet", "motion")
   mode: null, // null | "cont" (24/7 stream) | "clip" (event MP4)
   clip: null, // the event playing as a clip, with its dayStart
   speed: 1,
@@ -1659,20 +1710,58 @@ const pb = {
     if (!this.raf) this.loop();
   },
 
-  /** Start the pending autoplay: today's first 24/7 footage from midnight, else today's first event. */
+  /**
+   * Start the pending autoplay. Today: the first 24/7 footage from midnight, else the first event. Nothing
+   * today (a camera that's off, say): the most recent day with recordings, from its latest event.
+   */
   maybeAutoplay({ final = false } = {}) {
-    if (!this.autoplay || this.mode || !this.isToday() || $("#pb").hidden) return;
+    if (!this.autoplay || this.mode || $("#pb").hidden) return;
+    if (this.autoplay === "latest") {
+      if (!final && !this.events.length) return;
+      this.autoplay = false;
+      if (this.events.length) this.playEvent(this.events.at(-1));
+      else if (frames && this.ranges.length) this.seekTo((this.dayStart() + this.ranges.at(-1)[1] - 60) * 1000);
+      return;
+    }
+    if (!this.isToday()) return;
     if (frames && this.ranges.length) {
       this.autoplay = false;
       this.seekTo((this.dayStart() + this.ranges[0][0]) * 1000);
     } else if (final) {
       this.autoplay = false;
       if (this.events.length) this.playClip(this.events[0]);
+      else this.findLatestDay();
     }
   },
 
-  setDay(iso) {
-    this.autoplay = false;
+  /** Look back up to two weeks for the newest day with recordings and open it. */
+  async findLatestDay() {
+    const sn = this.sn;
+    const seq = this.loadSeq;
+    for (let i = 1; i <= 14; i++) {
+      const d = new Date();
+      d.setDate(d.getDate() - i);
+      const iso = isoDay(d);
+      let r;
+      try {
+        r = await api(`/api/devices/${sn}/events?date=${iso.replaceAll("-", "")}`);
+      } catch {
+        continue;
+      }
+      if (sn !== this.sn || seq !== this.loadSeq || this.mode) return; // the viewer moved on
+      if (r.events.length) {
+        this.setDay(iso, { autoplay: "latest" });
+        this.note = `Nothing recorded today. Showing ${dateLabel(iso)}, the most recent day with recordings.`;
+        this.msg(this.note);
+        return;
+      }
+    }
+    if (sn === this.sn && seq === this.loadSeq) this.msg("Nothing recorded in the last two weeks.");
+  },
+
+  setDay(iso, { autoplay = false } = {}) {
+    this.autoplay = autoplay;
+    this.note = "";
     if (iso > isoDay(new Date())) return;
     this.day = iso;
     this.renderDay();
@@ -1701,7 +1790,7 @@ const pb = {
     this.loadedAt = Date.now();
     this.events = hit?.events ?? (quiet ? this.events : []);
     this.ranges = hit?.ranges ?? (quiet ? this.ranges : []);
-    this.tl.setData({ events: this.events, ranges: this.ranges, now: nowSec, loading: !hit && !quiet });
+    this.tl.setData({ events: this.shownEvents(), ranges: this.ranges, now: nowSec, loading: !hit && !quiet });
     this.renderList();
     this.updateCount();
     if (!quiet) this.msg("");
@@ -1716,7 +1805,7 @@ const pb = {
       entry.events = r.events;
       if (stale()) return;
       this.events = r.events;
-      this.tl.setData({ events: this.events });
+      this.tl.setData({ events: this.shownEvents() });
       this.renderList();
       this.updateCount();
     });
@@ -1737,23 +1826,49 @@ const pb = {
     this.maybeAutoplay({ final: true });
   },
 
+  /** Events shown (type filter applied). An event shows if any of its types is shown. */
+  shownEvents() {
+    return this.hidden.size ? this.events.filter((e) => (e.types ?? ["motion"]).some((t) => !this.hidden.has(t))) : this.events;
+  },
+
   updateCount() {
     const n = this.events.length;
     const cov = this.ranges.reduce((t, [a, b]) => t + b - a, 0);
-    const parts = [`${n} event${n === 1 ? "" : "s"}`];
+    const parts = [];
     if (cov) parts.push(cov >= DAY - 120 ? "24/7 all day" : `24/7 ${cov >= 3600 ? `${(cov / 3600).toFixed(1)} h` : `${Math.max(1, Math.round(cov / 60))} min`}`);
+    if (!n) parts.push("no events");
     $("#pb-count").textContent = parts.join(" · ");
     $("#pb-autonext-wrap").hidden = !!this.ranges.length || !n;
+    // Legend: one toggle per event type present today, with its count.
+    const counts = {};
+    for (const e of this.events) for (const t of e.types ?? ["motion"]) counts[t] = (counts[t] ?? 0) + 1;
+    const legend = $("#pb-types");
+    legend.innerHTML = "";
+    for (const t of EVENT_TYPES.filter((t) => counts[t])) {
+      const b = document.createElement("button");
+      b.className = `pb-type t-${t}${this.hidden.has(t) ? " off" : ""}`;
+      b.title = `${this.hidden.has(t) ? "Show" : "Hide"} ${EVENT_LABEL[t].toLowerCase()} events`;
+      b.innerHTML = `${icon(t)}<span>${counts[t]}</span>`;
+      b.addEventListener("click", () => {
+        this.hidden.has(t) ? this.hidden.delete(t) : this.hidden.add(t);
+        this.tl.setData({ events: this.shownEvents() });
+        this.renderList();
+        this.updateCount();
+      });
+      legend.append(b);
+    }
   },
 
   renderList() {
     const list = $("#pb-list");
     list.innerHTML = "";
-    for (const e of [...this.events].reverse()) {
+    for (const e of [...this.shownEvents()].reverse()) {
       const b = document.createElement("button");
-      b.className = "pb-chip";
+      const types = e.types ?? ["motion"];
+      b.className = `pb-chip t-${types[0]}`;
       b.dataset.id = e.id;
-      b.innerHTML = `${clock12(e.startSec)}<span class="dur">${Math.max(1, e.endSec - e.startSec)}s</span>`;
+      b.title = types.map((t) => EVENT_LABEL[t]).join(" + ");
+      b.innerHTML = `${types.map((t) => `<i class="ti t-${t}">${icon(t)}</i>`).join("")}<span>${clock12(e.startSec)}</span><span class="dur">${Math.max(1, e.endSec - e.startSec)}s</span>`;
       b.addEventListener("click", () => this.playEvent(e));
       list.append(b);
     }
@@ -2125,7 +2240,7 @@ pbVideo.addEventListener("playing", () => {
     const e = pb.events.find((x) => x.id === pb.clip.id);
     if (e) e.cached = true;
   }
-  if (pb.mode === "clip") pb.msg("");
+  if (pb.mode === "clip") pb.msg(pb.note ?? "");
 });
 pbVideo.addEventListener("waiting", () => pb.mode === "clip" && pb.busy(true));
 pbVideo.addEventListener("seeked", () => pb.busy(false));

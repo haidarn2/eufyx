@@ -22,6 +22,16 @@ export function clock12(sec, { seconds = false, minutes = true } = {}) {
   return `${h}:${String(m).padStart(2, "0")} ${ap}`;
 }
 
+// Event types: colour (CSS --ev-*) and a 24×24 line glyph drawn inside the mark when it's wide enough.
+const TYPE_LABEL = { person: "Person", vehicle: "Vehicle", pet: "Pet", motion: "Motion" };
+const GLYPHS = {
+  person: "M15.2 7a3.2 3.2 0 1 1-6.4 0a3.2 3.2 0 1 1 6.4 0M5.5 20a6.5 6.5 0 0 1 13 0",
+  vehicle: "M4 16.5V12l2-5h12l2 5v4.5M3.5 12h17M4 16.5h16M9.3 16.5a1.8 1.8 0 1 1-3.6 0a1.8 1.8 0 1 1 3.6 0M18.3 16.5a1.8 1.8 0 1 1-3.6 0a1.8 1.8 0 1 1 3.6 0",
+  pet: "M5 9.5L6 3.8l4.2 3.1a8 8 0 0 1 3.6 0L18 3.8l1 5.7c.7 1.1 1 2.4 1 3.7 0 4.2-3.6 6.8-8 6.8s-8-2.6-8-6.8c0-1.3.3-2.6 1-3.7zM9.2 13.2h.01M14.8 13.2h.01",
+  motion: "M4 12h3l2.5-6 5 12 2.5-6h3",
+};
+const glyphPaths = {};
+
 const LABEL_STEPS = [60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600];
 const MINOR_FOR = { 60: 10, 120: 30, 300: 60, 600: 120, 900: 300, 1800: 300, 3600: 900, 7200: 1800, 10800: 3600, 21600: 3600 };
 
@@ -55,6 +65,10 @@ export class Timeline {
       text: v("--text", "#e7e9ee"),
       muted: v("--muted", "#8a92a3"),
       bg: v("--panel", "#181b22"),
+      person: v("--ev-person", "#4f8cff"),
+      vehicle: v("--ev-vehicle", "#a78bfa"),
+      pet: v("--ev-pet", "#34d399"),
+      motion: v("--ev-motion", "#8a92a3"),
     };
     this.font = getComputedStyle(document.body).fontFamily;
 
@@ -355,14 +369,22 @@ export class Timeline {
     const hoverEv = this.hoverX !== null && !this.drag ? this.eventAt(this.hoverX) : null;
     const ey = TRACK_Y + 7;
     const eh = TRACK_H - 17;
+    let lastGlyphX = -Infinity;
     for (const e of this.events) {
       if (e.endSec < a || e.startSec > b) continue;
       const x1 = this.x(e.startSec);
       const wd = Math.max(this.x(e.endSec) - x1, 3);
       const on = e.id === this.highlight;
-      ctx.fillStyle = on ? c.warn : e === hoverEv ? lighten(c.accent) : c.accent;
+      const type = e.types?.[0] ?? "motion";
+      const base = c[type] ?? c.accent;
+      ctx.fillStyle = on ? c.warn : e === hoverEv ? lighten(base) : base;
       roundRect(ctx, x1, ey, wd, eh, Math.min(3, wd / 2));
       ctx.fill();
+      // Its type's glyph, inside the mark once it's wide enough (zoomed in) and not crowding the last one.
+      if (wd >= 20 && x1 - lastGlyphX >= 22) {
+        drawGlyph(ctx, type, x1 + Math.min(wd / 2, 12), ey + eh / 2, 16, on ? "#111" : "#fff");
+        lastGlyphX = x1;
+      }
     }
     if (this.loading) {
       const sweep = ((performance.now() / 1200) % 1) * (w + 200) - 200;
@@ -408,7 +430,7 @@ export class Timeline {
       ctx.fillStyle = "rgb(255 255 255 / 0.35)";
       ctx.fillRect(Math.round(hovX), 22, 1, H - 24);
       const label = hoverEv
-        ? `${clock12(hoverEv.startSec)} · ${Math.max(1, hoverEv.endSec - hoverEv.startSec)}s event`
+        ? `${(hoverEv.types ?? ["motion"]).map((t) => TYPE_LABEL[t] ?? t).join(" + ")} · ${clock12(hoverEv.startSec)} · ${Math.max(1, hoverEv.endSec - hoverEv.startSec)}s`
         : this.now !== null && s > this.now
           ? clock12(s)
           : clock12(s, { seconds: span <= 3 * 3600 });
@@ -432,6 +454,22 @@ export class Timeline {
 }
 
 // ---- drawing helpers ----------------------------------------------------------------------
+
+function drawGlyph(ctx, type, cx, cy, size, color) {
+  const d = GLYPHS[type];
+  if (!d) return;
+  glyphPaths[type] ??= new Path2D(d);
+  const k = size / 24;
+  ctx.save();
+  ctx.translate(cx - size / 2, cy - size / 2);
+  ctx.scale(k, k);
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 2.4;
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  ctx.stroke(glyphPaths[type]);
+  ctx.restore();
+}
 
 function roundRect(ctx, x, y, w, h, r) {
   ctx.beginPath();

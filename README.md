@@ -100,10 +100,21 @@ The player's **Playback** tab is a transport bar, a day timeline and the day's e
   Zoom presets are 24h / 6h / 1h / 10m. All times use a 12-hour clock.
 - **Transport**: play/pause (Space), back/forward 10 s (← / →, Shift for 1 min), speed 1× 2× 4× 8× 16×
   ([ / ]), sound (M). The clock shows the recorded time of the frame on screen.
+- Each camera card has **Live** and **Playback** buttons on hover.
+- Sound is on by default. One header button (or M) mutes Live and Playback alike.
 - Entering Playback opens **today and starts playing from 12 AM** (the first 24/7 footage after midnight; cameras without 24/7 play the first event). Clicking anything first takes over.
 - **Days**: ‹ › and the date button. Each day's data is cached, so going back to one is instant. Today
   refreshes every minute.
+- **Event types**: each event is tagged person (blue), vehicle (violet), pet (green) or plain motion (grey).
+  The tags come from the HomeBase's AI crops (`record_crop_picture_info.detection_type`, a bit flag:
+  1 = face, 2 = person, 4 = vehicle, 8 = pet). Timeline marks take the colour and show the icon once you
+  zoom in. The footer legend shows per-type counts, and clicking a type hides or shows it. Chips show
+  each event's type icons.
 - **Event chips** jump to each event. The chip of the event under the playhead lights up.
+- **Cameras that are off** (`enabled: false`, e.g. Garage and Side) get an "Off" badge, and clicking them
+  opens Playback directly. If Live reports the camera is disabled, the player switches to Playback. With
+  nothing recorded today, autoplay opens the most recent day with recordings (up to two weeks back) at its
+  latest event.
 - Cameras without 24/7 play events as clips, and **Auto-play next** runs through the day.
 - **Zoom into the picture** (live and playback): scroll over the video to zoom around the pointer (up to 8×),
   drag to pan, double-click or press 0 to reset. On the S4 the bullseye still aims correctly while zoomed,

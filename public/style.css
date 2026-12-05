@@ -110,16 +110,20 @@ label { display: block; margin-bottom: 12px; color: var(--muted); }
   cursor: pointer;
   position: relative;
 }
-.cam .thumb:hover::after {
-  content: "▶ Live";
-  position: absolute;
-  inset: 0;
-  display: grid;
-  place-items: center;
-  background: rgb(0 0 0 / 0.45);
-  color: white;
-  font-size: 15px;
+/* Live / Playback buttons over the thumbnail, on hover (always on touch screens) */
+.thumb-actions {
+  position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; gap: 8px;
+  background: rgb(0 0 0 / 0.45); opacity: 0; transition: opacity 0.15s;
 }
+.cam .thumb:hover .thumb-actions, .thumb-actions:focus-within { opacity: 1; }
+@media (hover: none) { .thumb-actions { opacity: 1; background: linear-gradient(transparent 55%, rgb(0 0 0 / 0.55)); align-items: flex-end; padding-bottom: 10px; } }
+.thumb-btn {
+  display: inline-flex; align-items: center; gap: 6px; padding: 7px 14px; border-radius: 999px; font-size: 13px; font-weight: 600;
+  background: rgb(255 255 255 / 0.16); color: #fff; border: 0; backdrop-filter: blur(6px);
+}
+.thumb-btn:hover { background: rgb(255 255 255 / 0.28); filter: none; }
+.thumb-btn.primary { background: #fff; color: #111; }
+.thumb-btn.primary:hover { background: #e9ecf2; }
 .cam .meta { padding: 10px 12px; display: flex; align-items: center; gap: 8px; }
 .cam .meta .name { font-weight: 600; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cam .meta .tag { font-size: 12px; color: var(--muted); }
@@ -366,3 +370,36 @@ button:has(> svg.ic) { display: inline-flex; align-items: center; justify-conten
 .zoom-badge #zoom-reset { width: 22px; height: 22px; padding: 0; display: grid; place-items: center; }
 .zoom-badge #zoom-reset svg.ic { width: 12px; height: 12px; stroke-width: 2.6; }
 #player-tabs button svg.ic { width: 15px; height: 15px; }
+
+/* Event types: one colour each, on the timeline, the chips and the legend */
+:root { --ev-person: #4f8cff; --ev-vehicle: #a78bfa; --ev-pet: #34d399; --ev-motion: #8a92a3; }
+.pb-types { display: flex; gap: 4px; }
+.pb-type {
+  display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px 3px 7px; border-radius: 999px;
+  background: rgb(255 255 255 / 0.05); color: var(--text); border: 0; font-size: 12px; font-weight: 600;
+  font-variant-numeric: tabular-nums; transition: opacity 0.12s, background 0.12s;
+}
+.pb-type:hover { background: rgb(255 255 255 / 0.1); filter: none; }
+.pb-type svg.ic { width: 17px; height: 17px; stroke-width: 2.2; }
+.pb-type.t-person svg { color: var(--ev-person); }
+.pb-type.t-vehicle svg { color: var(--ev-vehicle); }
+.pb-type.t-pet svg { color: var(--ev-pet); }
+.pb-type.t-motion svg { color: var(--ev-motion); }
+.pb-type.off { opacity: 0.4; }
+.pb-type.off span { text-decoration: line-through; }
+.pb-chip { display: inline-flex; align-items: center; gap: 5px; }
+.pb-chip svg.ic { width: 16px; height: 16px; stroke-width: 2.2; }
+.pb-chip .ti + span { margin-left: 1px; }
+.pb-chip .ti { display: inline-flex; font-style: normal; }
+.pb-chip .ti + .ti { margin-left: -2px; }
+.ti.t-person svg { color: var(--ev-person); }
+.ti.t-vehicle svg { color: var(--ev-vehicle); }
+.ti.t-pet svg { color: var(--ev-pet); }
+.ti.t-motion svg { color: var(--ev-motion); }
+.pb-chip.current svg { color: #111; }
+.pb-chip .dur { margin-left: 0; }
+
+/* A camera that's switched off: dimmed thumbnail, "Off" badge, opens its recordings */
+.cam.off .thumb { box-shadow: inset 0 0 0 999px rgb(0 0 0 / 0.4); } /* darkens the picture, not the buttons */
+.off-badge { font-size: 11px; font-weight: 700; color: var(--bad); background: rgb(229 83 75 / 0.14); padding: 1px 7px; border-radius: 999px; }
+.cam .thumb:hover .thumb-msg { visibility: hidden; }

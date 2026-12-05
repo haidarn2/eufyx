@@ -141,9 +141,12 @@ function requireClient() {
 // Devices
 // ---------------------------------------------------------------------------------------------
 
+/** Named device properties as plain values ({value, ts, …} entries unwrapped; unnamed "unknown_*" skipped). */
 function primitiveProps(props) {
   const out = {};
-  for (const [k, v] of Object.entries(props ?? {})) {
+  for (const [k, raw] of Object.entries(props ?? {})) {
+    if (k.startsWith("unknown_")) continue;
+    const v = raw !== null && typeof raw === "object" && "value" in raw ? raw.value : raw;
     if (v === null || ["string", "number", "boolean"].includes(typeof v)) out[k] = v;
   }
   return out;
