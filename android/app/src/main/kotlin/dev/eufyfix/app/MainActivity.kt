@@ -15,7 +15,6 @@ import androidx.compose.runtime.setValue
 import dev.eufyfix.app.ui.EufyTheme
 import dev.eufyfix.app.ui.HomeScreen
 import dev.eufyfix.app.ui.PlayerScreen
-import dev.eufyfix.app.ui.SettingsScreen
 import dev.eufyfix.app.ui.SignInScreen
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.eufyfix.core.api.AuthState
@@ -23,7 +22,6 @@ import dev.eufyfix.core.api.RecordedEvent
 
 private sealed interface Screen {
     data object Home : Screen
-    data object Settings : Screen
     data class Player(val sn: String, val tab: String, val event: RecordedEvent?) : Screen
 }
 
@@ -49,7 +47,7 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         main.removeCallbacks(goBackground)
         model.onForeground()
-        if (model.settings.mode == "direct" && Build.VERSION.SDK_INT >= 37 &&
+        if (Build.VERSION.SDK_INT >= 37 &&
             checkSelfPermission(LOCAL_NETWORK) != PackageManager.PERMISSION_GRANTED
         ) localNetwork.launch(LOCAL_NETWORK)
     }
@@ -64,8 +62,8 @@ class MainActivity : ComponentActivity() {
                 val saved = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
                 val auth by model.auth.collectAsStateWithLifecycle()
                 val a = auth
-                if (a != null && a !is AuthState.SignedIn && screen != Screen.Settings) {
-                    SignInScreen(model, a, onSettings = { screen = Screen.Settings })
+                if (a != null && a !is AuthState.SignedIn) {
+                    SignInScreen(model, a)
                     return@EufyTheme
                 }
                 when (val s = screen) {
@@ -76,7 +74,6 @@ class MainActivity : ComponentActivity() {
                             onOpen = { sn, t, ev -> screen = Screen.Player(sn, t, ev) },
                         )
                     }
-                    Screen.Settings -> SettingsScreen(model) { screen = Screen.Home }
                     is Screen.Player -> PlayerScreen(
                         model, s.sn, s.tab, s.event, onClose = { screen = Screen.Home },
                         onEvents = { sn, day ->

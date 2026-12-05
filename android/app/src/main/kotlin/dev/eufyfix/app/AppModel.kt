@@ -187,13 +187,8 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         startBackend()
     }
 
-    /** Server mode: load straight away. Native mode: resume the saved session first, or ask to sign in. */
+    /** Resume the saved session first, or ask to sign in. */
     private fun startBackend() {
-        if (settings.mode != "direct" || !Backends.directAvailable) {
-            _auth.value = null
-            refresh()
-            return
-        }
         val a = Backends.auth(getApplication()) ?: return
         authApi = a
         _auth.value = AuthState.Working
@@ -384,15 +379,6 @@ class AppModel(app: Application) : AndroidViewModel(app) {
 /** Persistent app settings. */
 class Settings(context: Context) {
     private val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
-
-    /** "direct" (this phone talks to eufy and the HomeBase) or "server" (an eufy-fix server). */
-    var mode: String
-        get() = prefs.getString("mode", "direct") ?: "direct"
-        set(v) = prefs.edit().putString("mode", v).apply()
-
-    var serverUrl: String
-        get() = prefs.getString("serverUrl", "http://10.0.2.2:8080") ?: "http://10.0.2.2:8080"
-        set(v) = prefs.edit().putString("serverUrl", v).apply()
 
     var muted: Boolean
         get() = prefs.getBoolean("muted", false)

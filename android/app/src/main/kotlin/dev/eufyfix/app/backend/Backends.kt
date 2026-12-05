@@ -25,10 +25,8 @@ object Backends {
 
     fun remoteKeyStore(context: Context): SessionStore = KeystoreSessionStore(context.applicationContext, "remote-keys.bin")
 
-    fun create(context: Context, settings: Settings): EufyBackend {
-        val direct = DirectFactory.instance
-        return if (settings.mode == "direct" && direct != null) direct.backend(sessionStore(context), remoteKeyStore(context)) else ServerBackend(settings.serverUrl)
-    }
+    fun create(context: Context, @Suppress("UNUSED_PARAMETER") settings: Settings): EufyBackend =
+        checkNotNull(DirectFactory.instance) { "native core not linked" }.backend(sessionStore(context), remoteKeyStore(context))
 
     fun auth(context: Context): EufyAuth? = DirectFactory.instance?.auth(sessionStore(context))
 }

@@ -43,7 +43,7 @@ import dev.eufyfix.core.api.AuthState
 
 /** Signing in to eufy for the native mode: email + password, then a captcha or a one-time code if asked. */
 @Composable
-fun SignInScreen(model: AppModel, state: AuthState, onSettings: () -> Unit) {
+fun SignInScreen(model: AppModel, state: AuthState) {
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var country by remember { mutableStateOf("US") }
@@ -89,8 +89,6 @@ fun SignInScreen(model: AppModel, state: AuthState, onSettings: () -> Unit) {
             }
             if (working) CircularProgressIndicator(Modifier.padding(top = 16.dp), color = C.muted, strokeWidth = 2.dp)
             if (state is AuthState.Failed) Text(state.message, color = C.bad, fontSize = 13.sp, modifier = Modifier.padding(top = 14.dp))
-            Spacer(Modifier.height(28.dp))
-            Text("Use the eufy-fix server instead", color = C.accent, fontSize = 13.sp, modifier = Modifier.clickable(onClick = onSettings))
         }
     }
 }
