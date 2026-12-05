@@ -1,4 +1,4 @@
-# Handoff: eufy-fix (2026-12-05)
+# Handoff: eufy-fix (2026-12-05, updated after 24/7 playback)
 
 A self-hosted web app for the user's eufy cameras, built on `@mega-yfue/eufy-sdk` 0.6.0. The goal is
 reliable live view (the eufy app buffers and retries) and, longer term, a replacement for the app. README.md
@@ -29,42 +29,20 @@ covers how to run it, the architecture and the API. This file is the state of pl
 - PTZ clicks answer in ~40 ms. The server reuses its held `Device` instead of `getDevice` (~700 ms cloud
   round trip).
 
-## In progress: 24/7 (continuous) playback
+## 24/7 (continuous) playback: done (2026-12-05)
 
-The user confirmed 24/7 is on and the eufy app previews it. Everything below was **verified on the
-hardware**; only the build is left.
+Built in `lib/continuous.mjs`, with `/api/devices/:sn/continuous` and `WS /ws/playback`. README's
+Playback section covers the wire details and pacing. Facts worth keeping:
+- 6000 gives the ranges; 6001 `cmd:0` streams from `begin_time` (it starts at the first keyframe at or
+  after it). Media arrives on **channel 101**, clear H.264 + ADTS, and the stamp @14 (6 bytes) is epoch ms.
+- 6001 `cmd:1` stops and `cmd:3` pauses, but **nothing resumes** (tried 0/2/3/4/5/6). The server throttles
+  the ~2× feed by stopping and restarting at a keyframe (seamless).
+- Recordings change resolution (960×1080 substream in daytime on Dec 4, 2688×3040 at night).
+- Dec 3 has partial coverage (2.3 h), so ranges really have holes; the release clock skips gaps > 3 s.
+- Untested: speed (`play_speed` > 1, or 1026 `{type, frame}`), and how the stream behaves at "now".
+- `tools/pb247.cjs` is the soak/seam test.
 
-1. **Which time ranges have footage**: 1700 wrapper, `commandType` **6000** (`APP_CMD_PLAYBACK_SYNC_DATA`)
-   on the camera's channel, with data `{begin_time, end_time, device_sn: <camera sn>, sensor_id: 0}`, times
-   in unix **seconds**. The answer is a 1351 notify `{cmd:6000, payload:{begin_time, end_time, account,
-   videos:[{start_time, stop_time}, …]}}`. Dec 4 answered one block, 00:00–24:00.
-   `client.p2p.p2pControlQuery(sn, 6000, data)` should work for this; it matches on `json.cmd === param`.
-2. **Stream from a time**: 1700, `commandType` **6001** (`COMMAND_INDOOR_RECORD_PLAY`), data
-   `{play_type:0, cmd:0, begin_time:<unix s>, device_sn, file_path:"", play_speed:1, session_id:125, index:0,
-   sensor_id:0, key:null}`. `device_sn` can be the camera or the HomeBase serial.
-   - The station replies with code 0, then about 1.2 s later media arrives as session `"data"` frames:
-     `CMD_VIDEO_FRAME` 1300 and `CMD_AUDIO_FRAME` 1301, **dataType 1, channel 101**.
-   - Video: a 22-byte header (`u32LE len @0 · u8 flags @4 (bit0 keyframe) · u16 seq @6 · i16 width @10 ·
-     i16 height @12 · u32LE ms timestamp @14`), then **clear Annex-B H.264** (here 960×1080, stacked).
-     Large keyframes may split at 400000 bytes (see the SDK's `AccessUnitAssembler`).
-   - Audio: a 16-byte header, then ADTS AAC.
-   - About 20 fps arrived in the first 4 s, a bit faster than real time at the start.
-3. **Control**: same 6001 with `cmd` **1 = stop**, **3 = pause** (and resume?, untested). Speed goes through
-   `APP_CMD_RECORD_PLAY_CTRL` 1026 `{type, frame}`. Stop was sent after each test; check playback ends.
-4. **Event streaming the app's way** (alternative to whole-file download): 6001 `{cmd:0, play_type:1,
-   play_speed, device_sn:<HomeBase sn>, record_id, key, file_path}`.
-
-**Plan:** add `WS /ws/playback?sn=&t=<unix s>`. The server sends the 6001 start, forwards channel-101
-1300/1301 frames to the browser in the existing frames-mode format (16-byte header, see `streamFrames` and
-`FramePlayer` in public/app.js), and sends stop on socket close. Reuse `FramePlayer` for 24/7 playback.
-Pacing: the HomeBase sends slightly faster than real time, so watch the decoded-frame queue (consider
-pause/resume or dropping when far ahead). Draw 24/7 coverage (from 6000) as a background band on the
-timeline, with events on top; clicking anywhere on the band plays from that time.
-
-Exploration helper: `POST /api/devices/:sn/explore` in server.mjs (**marked TEMP**). It takes
-`{kind:"table", table, inner?, query?}` for station DB reads, and `{kind:"sniff", param:6000|6001, data,
-channel?, waitMs?, stop?}`, which sends a 1700 command and summarises every frame the station returns.
-Remove it once 24/7 playback is built.
+The TEMP explore endpoint has been removed.
 
 ## Wire facts (from eufy's plugins + hardware)
 
@@ -76,7 +54,7 @@ Remove it once 24/7 playback is built.
 | Calibrate | 1350 sub 6251 `{res:0}`, done notify `error_info === -503` |
 | Event list | CMD_DATABASE `history_record_info` inner **10011**, `start_date=end_date=yyyyMMdd`, `start_id:0`, `count` ≥ day size |
 | Event download | SDK `p2p.startRecordingDownload(sn, {path:()=>storage_path, sealed:false, finishChannel:255, chunkBytes:4e5, missingCode:-111}, …)` |
-| 24/7 ranges / play | 1700 6000 / 6001 (above) |
+| 24/7 ranges / play | 1700 6000 / 6001, stop `cmd:1`, pause `cmd:3` (no resume); media on channel 101 |
 
 Search tip for `reference/eufy-plugins/*.js` (eufy's scripts, kept locally and git-ignored): ids are
 written like `6e3`. **Don't match `[0-9]+` alone** (that bug cost an hour: 6000 was read as 6).
@@ -96,7 +74,7 @@ written like `6e3`. **Don't match `[0-9]+` alone** (that bug cost an hour: 6000 
 
 ## Next ideas (not started)
 
-- 24/7 playback (above), then speed control and scrubbing.
+- 24/7 speed control (try `play_speed` 2/4 on start) and drag-to-scrub on the timeline.
 - Event thumbnails: rows name `…/snapshort.jpg` on the drive, but the SDK reads station images only on a
   T9000. Try `APP_CMD_RECORD_VIEW`/GET_IMAGE-style commands from the T8030 plugin.
 - Turn off the S4's live substream lock more robustly; the RTSP state (1145/1146) reverted once.

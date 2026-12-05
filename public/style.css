@@ -257,6 +257,9 @@ select {
 .pb-tick { position: absolute; top: 0; bottom: 0; border-left: 1px solid #2c313c; }
 .pb-tick.major { border-left-color: #3a404d; }
 .pb-tick span { position: absolute; bottom: 3px; left: 4px; font-size: 11px; color: var(--muted); white-space: nowrap; }
+.pb-cont { position: absolute; left: 0; right: 0; top: 36px; height: 4px; pointer-events: none; }
+.pb-cont div { position: absolute; top: 0; height: 100%; background: color-mix(in srgb, var(--accent) 40%, transparent); border-radius: 2px; }
+.pb-cc-time { font-variant-numeric: tabular-nums; min-width: 6.5em; }
 .pb-events { position: absolute; left: 0; right: 0; top: 8px; height: 24px; pointer-events: none; }
 .pb-ev { position: absolute; top: 0; height: 100%; min-width: 3px; background: color-mix(in srgb, var(--accent) 70%, transparent); border-radius: 3px; }
 .pb-ev.cached { background: color-mix(in srgb, var(--accent) 95%, white 5%); }

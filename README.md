@@ -112,8 +112,26 @@ How it works (`lib/playback.mjs`):
 - **MP4**: ffmpeg wraps the Annex-B video and ADTS audio without re-encoding (`-c copy`, faststart). Clips
   are cached in `.playback-cache/` (gitignored; up to 1.5 GB / 7 days, oldest first) and served with
   Range support for seeking.
-- No 24/7 timeline: the S4 records events only. The app's continuous-recording sync
-  (`sync_playback_data`, 1700/6) answers -1 here.
+
+**24/7 (continuous) recording** (`lib/continuous.mjs`). When the camera records 24/7 (the S4 here), the
+timeline gets a thin band under the events showing which hours have footage. Clicking anywhere on the band
+plays from that moment; clicking an event plays the 24/7 recording from 2 s before it. The time chips
+still play the event clip. Controls: Pause/Play (space), −30 s / +30 s (← / →), Unmute.
+- **Ranges**: 1700 wrapper, `commandType` **6000** `{begin_time, end_time, device_sn, sensor_id:0}` (unix
+  seconds). The answer is a 1351 notify `{cmd:6000, payload:{videos:[{start_time, stop_time}]}}`.
+- **Stream**: 1700 / **6001** `{play_type:0, cmd:0, begin_time, device_sn, file_path:"", play_speed:1,
+  session_id:125, index:0, sensor_id:0, key:null}`. Frames arrive on **channel 101** (1300 video with the
+  22-byte header and clear Annex-B; 1301 audio, 16-byte header plus ADTS). The 6-byte stamp at byte 14 is
+  epoch ms, so the page shows the real recorded time. The first frame arrives in ~1.2–1.7 s. Resolution
+  follows the recording (960×1080 substream or 2688×3040 full).
+- **Pacing**: the HomeBase sends ~1.5–2× real time. The server queues frames and releases them on their own
+  clock, into the same frames-mode format as low-latency live, so the page reuses `FramePlayer`. 6001
+  `cmd:3` pauses the feed, but nothing resumes it (tried 0, 2, 3, 4, 5, 6). Throttling therefore uses
+  stop (`cmd:1`) and start instead. At 45 s queued, the server cuts the queue back to its last keyframe and
+  stops the feed. At 15 s it restarts 2 s before that keyframe and skips to it. Joins are seamless (150 s
+  soak: two refills, largest frame step 173 ms). Pause in the page just holds releases.
+- **Jumps** open a new socket; frames still in flight from the old stream are filtered out. The HomeBase
+  serves one 24/7 playback at a time; a new one replaces the old.
 - Not done yet: event thumbnails (rows name a `snapshort.jpg` on the drive, but the SDK only reads station
   images on a T9000).
 
@@ -139,6 +157,9 @@ reads), for identifying settings the SDK doesn't name.
 | `GET /api/devices/:sn/ptz/preset/:id/image` | preset thumbnail (JPEG) |
 | `GET /api/devices/:sn/events?date=yyyyMMdd` | that day's finished recordings (station local time) |
 | `GET /api/devices/:sn/events/:id/video` | one recording as MP4 (fetched from the HomeBase on first use, Range-capable) |
+| `GET /api/devices/:sn/continuous?from=&to=` | 24/7 footage ranges between two unix-second times (≤ 7 days) |
 | `GET /api/devices/:sn/raw-changes` | raw param change log |
 | `WS /ws/live?sn=…` | JSON `init` (codecs) then binary fMP4 |
+| `WS /ws/live?sn=…&mode=frames` | low-latency live: JSON `config` then binary frames (16-byte header + access unit) |
+| `WS /ws/playback?sn=…&t=<unix s>` | 24/7 recording from `t`, same frame format (bytes 8–15 = recorded time); send `{type:"pause"}` / `{type:"resume"}` |
 | `WS /ws/events` | auth / push / device events |

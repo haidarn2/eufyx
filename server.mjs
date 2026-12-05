@@ -17,6 +17,7 @@ import {
 import { codecsFromInit, allowInBandParameterSets } from "./lib/mp4-codecs.mjs";
 import { videoOnlyInit, videoOnlyFragment } from "./lib/fmp4-video-only.mjs";
 import { Playback } from "./lib/playback.mjs";
+import { streamContinuous, continuousRanges } from "./lib/continuous.mjs";
 
 const ROOT = import.meta.dirname;
 const PUBLIC = path.join(ROOT, "public");
@@ -332,8 +333,14 @@ async function ptzCalibrate(sn) {
   return { calibrated: reply?.error_info === -503, errorInfo: reply?.error_info ?? null, ms: Date.now() - t0 };
 }
 
-async function deviceChannel(sn) {
+async function deviceRecord(sn) {
   const rec = (await requireClient().getDevices()).find((d) => d.sn === sn);
+  if (!rec) throw httpError(404, `no device ${sn}`);
+  return rec;
+}
+
+async function deviceChannel(sn) {
+  const rec = await deviceRecord(sn);
   const channel = Number(rec?.channel ?? rec?.raw?.device_channel);
   if (!Number.isInteger(channel)) throw httpError(500, `no channel for ${sn}`);
   return channel;
@@ -494,13 +501,14 @@ async function streamLive(ws, sn, { rawInit = false, keepAudio = false } = {}) {
 
 const AUDIO_CODEC_ID = { "aac-lc": 0, g711a: 1, "aac-eld": 2 };
 
-function frameMessage(kind, flags, audioCodec, sourceTimestamp, data) {
+/** `wallMs` (default: now) fills bytes 8..15: the server receive time live, the recorded time in playback. */
+function frameMessage(kind, flags, audioCodec, sourceTimestamp, data, wallMs = Date.now()) {
   const head = Buffer.alloc(16);
   head[0] = kind;
   head[1] = flags;
   head[2] = audioCodec;
   head.writeUInt32BE((sourceTimestamp ?? 0) >>> 0, 4);
-  head.writeDoubleBE(Date.now(), 8);
+  head.writeDoubleBE(wallMs, 8);
   return Buffer.concat([head, data]);
 }
 
@@ -734,44 +742,6 @@ const server = http.createServer(async (req, res) => {
       return res.end(Buffer.from(img.data, "base64"));
     }
 
-    // TEMP exploration (continuous recording): station DB reads and 1700 queries, read-only.
-    const expM = p.match(/^\/api\/devices\/([A-Za-z0-9_-]+)\/explore$/);
-    if (expM && req.method === "POST") {
-      const client = requireClient();
-      const body = await readJson(req);
-      const t0 = Date.now();
-      const rec = (await client.getDevices()).find((d) => d.sn === expM[1]);
-      if (body.kind === "table") {
-        const opts = { timeoutMs: 30_000 };
-        if (body.inner) Object.assign(opts, { innerCmd: Number(body.inner), query: body.query ?? {} });
-        const rows = await client.readStationTable(rec.stationSn, String(body.table), opts);
-        return json(res, 200, { ms: Date.now() - t0, rows });
-      }
-      if (body.kind === "sniff") {
-        if (![6000, 6001].includes(Number(body.param))) throw httpError(400, "param not allowed");
-        await client.connectStation(expM[1]);
-        const session = client.getP2pSessions().get(rec.stationSn);
-        const seen = [];
-        const onData = (f) =>
-          seen.push({ t: Date.now() - t0, cmd: f.commandId, ch: f.channel, dt: f.dataType, len: f.data?.length, json: f.json ?? null, hex: f.json ? undefined : Buffer.from(f.data ?? []).subarray(0, 64).toString("hex") });
-        session.on("data", onData);
-        const channel = body.channel ?? (await deviceChannel(expM[1]));
-        const ok = session.sendRawLevel2(JSON.stringify({ commandType: Number(body.param), data: body.data ?? {} }), channel, 1700);
-        await new Promise((r) => setTimeout(r, Number(body.waitMs ?? 5000)));
-        session.off("data", onData);
-        const media = {};
-        for (const f of seen.filter((f) => f.cmd === 1300 || f.cmd === 1301)) {
-          const k = `cmd${f.cmd}/dt${f.dt}/ch${f.ch}`;
-          media[k] ??= { n: 0, bytes: 0, first: f.hex, firstAt: f.t };
-          media[k].n++;
-          media[k].bytes += f.len ?? 0;
-        }
-        if (body.stop) session.sendRawLevel2(JSON.stringify({ commandType: Number(body.param), data: body.stop }), channel, 1700);
-        return json(res, 200, { sent: ok, channel, media, frames: seen.filter((f) => f.cmd !== 1300 && f.cmd !== 1301).slice(0, 40) });
-      }
-      throw httpError(400, "kind must be table or sniff");
-    }
-
     // Playback: a camera's event recordings for one day, and each recording as MP4 (Range-capable).
     const evM = p.match(/^\/api\/devices\/([A-Za-z0-9_-]+)\/events$/);
     if (evM && req.method === "GET") {
@@ -783,6 +753,17 @@ const server = http.createServer(async (req, res) => {
     if (clipM && req.method === "GET") {
       requireClient();
       return serveFile(req, res, await playback.clip(clipM[1], clipM[2]), "video/mp4");
+    }
+
+    // 24/7 footage: which ranges exist between two unix-second times (?from=&to=).
+    const contM = p.match(/^\/api\/devices\/([A-Za-z0-9_-]+)\/continuous$/);
+    if (contM && req.method === "GET") {
+      const from = Math.floor(Number(url.searchParams.get("from")));
+      const to = Math.floor(Number(url.searchParams.get("to")));
+      if (!(from > 1e9 && to > from && to - from <= 7 * 86400)) throw httpError(400, "from/to must be unix seconds, at most 7 days apart");
+      const rec = await deviceRecord(contM[1]);
+      const ranges = await continuousRanges(requireClient(), rec, await deviceChannel(contM[1]), from, to);
+      return json(res, 200, { from, to, ranges });
     }
 
     // Raw param changes seen for a device (newest last) — for identifying settings the SDK doesn't name.
@@ -817,7 +798,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 // ---------------------------------------------------------------------------------------------
-// WebSockets: /ws/events (broadcast) and /ws/live?sn=… (one stream per socket)
+// WebSockets: /ws/events (broadcast), /ws/live?sn=… (one stream per socket), /ws/playback?sn=&t= (24/7)
 // ---------------------------------------------------------------------------------------------
 
 const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
@@ -825,7 +806,7 @@ const eventSockets = new Set();
 
 server.on("upgrade", (req, socket, head) => {
   const url = new URL(req.url, "http://local");
-  if (!sameOrigin(req) || !["/ws/events", "/ws/live"].includes(url.pathname)) {
+  if (!sameOrigin(req) || !["/ws/events", "/ws/live", "/ws/playback"].includes(url.pathname)) {
     socket.destroy();
     return;
   }
@@ -838,6 +819,21 @@ server.on("upgrade", (req, socket, head) => {
       return;
     }
     const sn = url.searchParams.get("sn") ?? "";
+    if (url.pathname === "/ws/playback") {
+      const t = Math.floor(Number(url.searchParams.get("t")));
+      const run = async () => {
+        if (!(t > 1e9 && t < Date.now() / 1000 + 60)) throw new Error("t must be a past unix-second time");
+        const rec = await deviceRecord(sn);
+        const channel = await deviceChannel(sn);
+        await streamContinuous({ client: requireClient(), rec, channel, beginSec: t, ws, message: frameMessage, send, log: console });
+      };
+      run().catch((e) => {
+        logger.warn(`[24/7 ${sn}]`, errMsg(e));
+        send(ws, { type: "error", error: errMsg(e) });
+        ws.close();
+      });
+      return;
+    }
     const run =
       url.searchParams.get("mode") === "frames"
         ? streamFrames(ws, sn)
