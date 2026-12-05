@@ -56,6 +56,8 @@ class VideoDecoder(
     private var mime: String? = null
     private var width = 0
     private var height = 0
+    private var maxW = 0 // the largest picture the running codec was configured for (adaptive playback)
+    private var maxH = 0
     private var needKey = true
     private var generation = 0 // bumps on every rebuild; stale callbacks are ignored
 
@@ -128,19 +130,31 @@ class VideoDecoder(
     private fun maybeReconfigure(type: VideoCodec, keyframe: Boolean, w: Int, h: Int, data: ByteArray) {
         if (!keyframe) return
         val s = surface ?: return
-        val changed = codec == null || type.mime != mime || (w > 0 && h > 0 && (w != width || h != height))
-        if (!changed) return
+        // The S4's recordings switch size often (960x1080, 1920x2160, 2688x3040, 1920x1080…). With adaptive
+        // playback the codec takes a new size from the keyframe's own parameter sets, so only a codec change or
+        // a picture bigger than it was set up for rebuilds it (a rebuild costs a visible stall).
+        val nw = if (w > 0) w else 1920
+        val nh = if (h > 0) h else 1080
+        val changed = codec == null || type.mime != mime || nw > maxW || nh > maxH
+        if (!changed) { width = nw; height = nh; return }
         releaseCodec()
         mime = type.mime
-        width = if (w > 0) w else 1920
-        height = if (h > 0) h else 1080
+        width = nw
+        height = nh
+        val adaptive = pickAdaptive(type.mime, maxOf(nw, ADAPTIVE_W), maxOf(nh, ADAPTIVE_H))
+        maxW = adaptive?.second ?: nw
+        maxH = adaptive?.third ?: nh
         val format = MediaFormat.createVideoFormat(type.mime, width, height).apply {
             setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(2 * 1024 * 1024, data.size * 2))
             setInteger(MediaFormat.KEY_PRIORITY, 0) // realtime
             if (Build.VERSION.SDK_INT >= 30) setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            if (adaptive != null) {
+                setInteger(MediaFormat.KEY_MAX_WIDTH, maxW)
+                setInteger(MediaFormat.KEY_MAX_HEIGHT, maxH)
+            }
             for ((i, csd) in ParameterSets.csd(type, data).withIndex()) setByteBuffer("csd-$i", ByteBuffer.wrap(csd))
         }
-        val name = pickDecoder(type.mime, width, height)
+        val name = adaptive?.first ?: pickDecoder(type.mime, width, height)
         try {
             val c = if (name != null) MediaCodec.createByCodecName(name) else MediaCodec.createDecoderByType(type.mime)
             val gen = ++generation
@@ -150,7 +164,7 @@ class VideoDecoder(
             codec = c
             codecName = c.name
             needKey = true
-            Log.i(TAG, "decoder ${c.name} ${type.mime} ${width}x$height")
+            Log.i(TAG, "decoder ${c.name} ${type.mime} ${width}x$height (max ${maxW}x$maxH, hw=${hardware(c.name)})")
         } catch (e: Exception) {
             Log.e(TAG, "decoder setup failed", e)
             listener.onError("This phone can't decode ${type.name} ${width}x$height: ${e.message}")
@@ -220,6 +234,8 @@ class VideoDecoder(
         }
         codec = null
         mime = null
+        maxW = 0
+        maxH = 0
     }
 
     private inner class Callbacks(private val gen: Int) : MediaCodec.Callback() {
@@ -273,6 +289,24 @@ class VideoDecoder(
     companion object {
         private const val TAG = "VideoDecoder"
         private val codecList by lazy { MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos }
+        /** Room every codec is set up with, so the S4's largest picture (4K: 2688x3040) never forces a rebuild. */
+        private const val ADAPTIVE_W = 2688
+        private const val ADAPTIVE_H = 3040
+
+        private fun hardware(name: String) = codecList.firstOrNull { it.name == name }?.let { if (Build.VERSION.SDK_INT >= 29) it.isHardwareAccelerated else null }
+
+        /** A decoder with adaptive playback that takes `w`x`h`: (name, w, h), hardware first; null if none. */
+        fun pickAdaptive(mime: String, w: Int, h: Int): Triple<String, Int, Int>? {
+            val candidates = codecList.filter { !it.isEncoder && it.supportedTypes.any { t -> t.equals(mime, true) } }
+            fun ok(info: MediaCodecInfo) = try {
+                val caps = info.getCapabilitiesForType(mime)
+                caps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_AdaptivePlayback) &&
+                    caps.videoCapabilities?.isSizeSupported(w, h) == true
+            } catch (_: Exception) { false }
+            fun hw(info: MediaCodecInfo) = if (Build.VERSION.SDK_INT >= 29) info.isHardwareAccelerated else !info.name.startsWith("OMX.google") && !info.name.startsWith("c2.android")
+            val pick = candidates.firstOrNull { hw(it) && ok(it) } ?: candidates.firstOrNull { ok(it) } ?: return null
+            return Triple(pick.name, w, h)
+        }
 
         /** A hardware decoder that supports this size, else any decoder that does, else null (system default). */
         fun pickDecoder(mime: String, w: Int, h: Int): String? {
