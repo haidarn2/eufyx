@@ -211,7 +211,7 @@ class Settings(context: Context) {
 
     /** "direct" (this phone talks to eufy and the HomeBase) or "server" (an eufy-fix server). */
     var mode: String
-        get() = prefs.getString("mode", "server") ?: "server"
+        get() = prefs.getString("mode", "direct") ?: "direct"
         set(v) = prefs.edit().putString("mode", v).apply()
 
     var serverUrl: String
