@@ -89,6 +89,14 @@ data class LinkStats(
     val gaps: Long,
 )
 
+/**
+ * How far reconnecting to a camera's station has got (since the last network switch).
+ * `stage`: "looking" (LAN search / asking the lookup servers) | "punching" (has the HomeBase's address, trying a
+ * direct path) | "relay" (connecting through a eufy relay) | "securing" (connected, getting the session key) |
+ * "connected". `path`: "LAN" | "direct" | "relay" once connected.
+ */
+data class ConnectStage(val stage: String, val path: String?)
+
 /** A stretch of 24/7 footage, unix seconds. */
 data class Range(val startSec: Long, val endSec: Long)
 
@@ -132,6 +140,9 @@ interface EufyBackend : AutoCloseable {
 
     /** Link numbers for the stats panel (null when the backend can't tell). */
     fun linkStats(sn: String): LinkStats? = null
+
+    /** Progress of the newest connection to the camera's station since the last network switch (null: none yet). */
+    fun connectStage(sn: String): ConnectStage? = null
 
     /** One event's picture (the station keeps a snapshot in each event's folder); null if there's none. */
     suspend fun eventPicture(sn: String, eventId: String): Picture? = null

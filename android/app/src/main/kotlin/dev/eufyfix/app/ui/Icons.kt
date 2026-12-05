@@ -20,6 +20,7 @@ object Ic {
         return b.build()
     }
 
+    val check by lazy { icon("check", "M5 12.5l4.5 4.5L19 7.5") }
     val close by lazy { icon("close", "M6 6l12 12M18 6L6 18") }
     val back by lazy { icon("back", "M15 5l-7 7 7 7") }
     val live by lazy {

@@ -29,6 +29,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -475,7 +477,7 @@ private fun androidx.compose.foundation.layout.BoxScope.StatusOverlay(st: Stream
     ) {
         var kind by remember { mutableStateOf("other") }
         ctl.switching?.let { kind = it } // keep showing it while fading out
-        SwitchingOverlay(kind)
+        SwitchingOverlay(kind, ctl.switchStage)
     }
     if (ctl.switching != null) return // (instead of "Seeking to…" for the restart)
     val seeking = st.seekingTo
@@ -502,7 +504,7 @@ private fun androidx.compose.foundation.layout.BoxScope.StatusOverlay(st: Stream
 
 /** Reconnecting after the phone switched networks: the frozen picture dims under the new network's icon, pulsing. */
 @Composable
-private fun SwitchingOverlay(kind: String) {
+private fun SwitchingOverlay(kind: String, stage: dev.eufyfix.core.api.ConnectStage?) {
     val t = androidx.compose.animation.core.rememberInfiniteTransition(label = "switch")
     val pulse by t.animateFloat(
         0f, 1f, androidx.compose.animation.core.infiniteRepeatable(androidx.compose.animation.core.tween(1400, easing = androidx.compose.animation.core.LinearEasing)),
@@ -530,7 +532,70 @@ private fun SwitchingOverlay(kind: String) {
                 }
             }
             Text(label + "…", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 8.dp))
-            Text("Reconnecting to the HomeBase", color = Color(0xB3FFFFFF), fontSize = 12.sp, modifier = Modifier.padding(top = 2.dp))
+            SwitchSteps(kind, stage, Modifier.padding(top = 14.dp))
+        }
+    }
+}
+
+/**
+ * The reconnect as a checklist: done steps ticked, the current one spinning, the rest dim. Never steps back (a
+ * relay that starts over is still "connecting").
+ */
+@Composable
+private fun SwitchSteps(kind: String, stage: dev.eufyfix.core.api.ConnectStage?, modifier: Modifier) {
+    val now = when (stage?.stage) {
+        "punching", "relay" -> 2
+        "securing" -> 3
+        "connected" -> 4
+        else -> 1
+    }
+    var reached by remember { mutableIntStateOf(1) }
+    if (now > reached) reached = now
+    var relayed by remember { mutableStateOf(false) }
+    if (stage?.stage == "relay" || stage?.path == "relay") relayed = true
+    var path by remember { mutableStateOf<String?>(null) }
+    stage?.path?.let { path = it }
+    val network = when (kind) { "wifi" -> "On Wi-Fi"; "cellular" -> "On mobile data"; "ethernet" -> "On Ethernet"; else -> "On the new network" }
+    val steps = listOf(
+        network to network,
+        (if (kind == "wifi" || kind == "ethernet") "Looking for the HomeBase on your network" else "Asking eufy where the HomeBase is") to "Found the HomeBase",
+        (if (relayed) "Connecting through a eufy relay" else "Trying a direct connection") to when (path) {
+            "LAN" -> "Connected on your home network"
+            "direct" -> "Connected directly over the internet"
+            "relay" -> "Connected through a eufy relay"
+            else -> "Connected"
+        },
+        "Securing the connection" to "Secured",
+        "Starting the video" to "Video ready",
+    )
+    Column(
+        modifier.widthIn(min = 250.dp).clip(RoundedCornerShape(14.dp)).background(Color(0x66000000))
+            .border(1.dp, Color(0x26FFFFFF), RoundedCornerShape(14.dp)).padding(horizontal = 14.dp, vertical = 10.dp),
+    ) {
+        steps.forEachIndexed { i, (active, done) ->
+            val state = when { i < reached -> 2; i == reached -> 1; else -> 0 } // done / current / to come
+            val tint by androidx.compose.animation.animateColorAsState(
+                when (state) { 2 -> Color(0xFF39FF88); 1 -> Color.White; else -> Color(0x66FFFFFF) }, label = "step",
+            )
+            Row(Modifier.padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.size(18.dp), contentAlignment = Alignment.Center) {
+                    when (state) {
+                        2 -> Icon(Ic.check, null, tint = tint, modifier = Modifier.size(16.dp))
+                        1 -> CircularProgressIndicator(Modifier.size(14.dp), color = Color.White, strokeWidth = 2.dp)
+                        else -> Box(Modifier.size(7.dp).border(1.5.dp, tint, CircleShape))
+                    }
+                }
+                Spacer(Modifier.width(10.dp))
+                androidx.compose.animation.AnimatedContent(
+                    if (state == 2) done else active, label = "stepText",
+                    transitionSpec = { androidx.compose.animation.fadeIn() togetherWith androidx.compose.animation.fadeOut() },
+                ) { text ->
+                    Text(
+                        text, color = if (state == 2) Color(0xD9FFFFFF) else tint, fontSize = 13.sp,
+                        fontWeight = if (state == 1) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1,
+                    )
+                }
+            }
         }
     }
 }

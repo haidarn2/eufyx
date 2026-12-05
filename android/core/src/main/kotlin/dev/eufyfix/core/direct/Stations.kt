@@ -60,7 +60,22 @@ internal class Stations(
 
     fun newSession(addr: StationAddr, label: String): P2PSession = newSessionRaw(addr, label).also { s ->
         open += s
-        s.closeListeners += { open.remove(s) }
+        genOf[s] = generation
+        s.closeListeners += { open.remove(s); genOf.remove(s) }
+    }
+
+    private val genOf = ConcurrentHashMap<P2PSession, Int>()
+
+    /**
+     * The newest session to the station begun since the last network switch, spares aside (they start after the
+     * session that matters has connected): how far it got.
+     */
+    fun connectStage(stationSn: String): Pair<String, String?>? {
+        val g = generation
+        val spareSet = spares.values.map { it.session }.toSet()
+        val s = open.filter { it.stationSn == stationSn && genOf[it] == g && it !in pendingSpares && it !in spareSet && !it.isClosed }
+            .maxByOrNull { it.createdAtMs } ?: return null
+        return s.stage to s.path
     }
 
     private fun newSessionRaw(addr: StationAddr, label: String): P2PSession = P2PSession(

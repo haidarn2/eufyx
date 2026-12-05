@@ -37,6 +37,22 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     /** Reconnecting after a network switch where it shows (the new network's kind: "wifi" | "cellular" | ...). */
     var switching by mutableStateOf<String?>(null)
         private set
+    /** While [switching]: how far the reconnect has got (polled from the backend). */
+    var switchStage by mutableStateOf<dev.eufyfix.core.api.ConnectStage?>(null)
+        private set
+    private var stageJob: kotlinx.coroutines.Job? = null
+
+    private fun showSwitch(kind: String?) {
+        switching = kind
+        stageJob?.cancel()
+        if (kind == null) return
+        stageJob = scope.launch {
+            while (true) {
+                switchStage = runCatching { model.backend.connectStage(sn) }.getOrNull()
+                kotlinx.coroutines.delay(150)
+            }
+        }
+    }
 
     var nightVision by mutableStateOf((device?.props?.get("nightVision") as? Number)?.toInt())
         private set
@@ -93,20 +109,20 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
                     player.handover { sink -> model.backend.live(sn, sink, audio = true) }
                     kotlinx.coroutines.delay(1500)
                     if (player.state.value.handingOver) {
-                        switching = kind
+                        showSwitch(kind)
                         kotlinx.coroutines.withTimeoutOrNull(30_000) { player.state.first { !it.handingOver } }
-                        switching = null
+                        showSwitch(null)
                     }
                 } else {
                     // The HomeBase serves one 24/7 stream at a time (a new one replaces the old), so carry on from the
                     // same spot over the new network, showing the switch (not a "seek") until the picture is back.
-                    switching = kind
+                    showSwitch(kind)
                     onBackground()
                     onForeground()
                     kotlinx.coroutines.withTimeoutOrNull(30_000) {
                         player.state.first { (it.phase == StreamPlayer.Phase.PLAYING && it.seekingTo == null) || it.phase == StreamPlayer.Phase.ERROR || it.phase == StreamPlayer.Phase.IDLE }
                     }
-                    switching = null
+                    showSwitch(null)
                 }
             }
         }

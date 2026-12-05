@@ -125,6 +125,7 @@ internal class P2PSession(
     val closeListeners = CopyOnWriteArrayList<() -> Unit>()
 
     private val createdAt = System.currentTimeMillis()
+    val createdAtMs get() = createdAt
     private val pump = Thread({ runPump() }, "p2p-$label").apply { isDaemon = true; priority = Thread.MAX_PRIORITY - 1 }
 
     // ---- inbound sequencing / reassembly state (pump thread only) ----
@@ -250,10 +251,10 @@ internal class P2PSession(
     private var cloudStartNs = 0L
     private var nextCloudNs = 0L
     /** When the lookup servers accepted our request (P2P_REQ_ACK result 0); 0 = not yet. */
-    private var acceptedAtNs = 0L
+    @Volatile private var acceptedAtNs = 0L
     private var selfHost: String? = null
     private var selfHostTried = false
-    private var sawLookupAddr = false
+    @Volatile private var sawLookupAddr = false
     private class Relay {
         var step = "list" // list, hello, port, request
         var stepAt = System.nanoTime()
@@ -261,13 +262,23 @@ internal class P2PSession(
         var via: InetSocketAddress? = null
         var mark = 0L
     }
-    private var relay: Relay? = null
+    @Volatile private var relay: Relay? = null
     /** Relays that didn't get us through (a handshake stuck at RLY_REQ): skipped when starting over. */
     private val badRelays = HashSet<InetSocketAddress>()
     private val didBuf by lazy { P2PWire.p2pDidToBuffer(p2pDid) }
     /** How this session reached the station: "LAN", "direct" (punched) or "relay". */
     @Volatile var path: String? = null
         private set
+
+    /** How far the connect got, for the UI (see dev.eufyfix.core.api.ConnectStage). */
+    val stage: String
+        get() = when {
+            closed.get() -> "closed"
+            peer != null -> if (level2Key == null) "securing" else "connected"
+            relay != null -> "relay"
+            sawLookupAddr -> "punching"
+            else -> "looking"
+        }
 
     /** Where the connect got to, for errors. */
     private fun lookupProgress(): String = buildString {

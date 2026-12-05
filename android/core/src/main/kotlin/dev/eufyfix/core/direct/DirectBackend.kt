@@ -198,6 +198,12 @@ class DirectBackend(
         )
     }
 
+    override fun connectStage(sn: String): dev.eufyfix.core.api.ConnectStage? {
+        val st = infos.firstOrNull { it.sn == sn }?.stationSn ?: sn
+        val (stage, path) = stations.connectStage(st) ?: return null
+        return dev.eufyfix.core.api.ConnectStage(stage, path)
+    }
+
     override fun route(sn: String): String? {
         val st = infos.firstOrNull { it.sn == sn }?.stationSn ?: sn
         return when (stations.path(st)) {
