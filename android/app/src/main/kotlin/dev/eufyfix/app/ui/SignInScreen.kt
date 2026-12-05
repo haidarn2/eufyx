@@ -260,7 +260,7 @@ fun SignInScreen(model: AppModel, state: AuthState) {
                     }
                     if (wide) {
                         Row(
-                            Modifier.widthIn(max = 980.dp).fillMaxWidth(),
+                            Modifier.widthIn(max = 920.dp).fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(40.dp),
                         ) {
@@ -269,7 +269,7 @@ fun SignInScreen(model: AppModel, state: AuthState) {
                                 Spacer(Modifier.height(22.dp))
                                 PrivacyNote(TextAlign.Start)
                             }
-                            Box(Modifier.weight(1f), contentAlignment = Alignment.Center) { card() }
+                            Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) { card() }
                         }
                     } else {
                         Column(Modifier.widthIn(max = 440.dp).fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {

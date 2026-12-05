@@ -66,7 +66,7 @@ object Countries {
     }
 
     /**
-     * Countries matching [query], best first: the exact code, then names (or other names) that start with it, then
+     * Countries matching [query], best first: the exact code (or another name, e.g. "uk"), then names (or other names) that start with it, then
      * names with a word starting with it, then names containing it. Case and accents don't matter.
      */
     fun search(query: String, locale: Locale = Locale.getDefault()): List<Country> {
@@ -75,7 +75,7 @@ object Countries {
         return all(locale).mapNotNull { c ->
             val names = listOf(fold(c.name), fold(c.englishName)) + aliases[c.code].orEmpty()
             val rank = when {
-                c.code.equals(q, ignoreCase = true) -> 0
+                c.code.equals(q, ignoreCase = true) || aliases[c.code].orEmpty().contains(q) -> 0
                 names.any { it.startsWith(q) } -> 1
                 names.any { n -> n.split(' ', '-', '(', ',').any { it.startsWith(q) } } -> 2
                 names.any { it.contains(q) } -> 3
