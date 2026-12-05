@@ -16,6 +16,8 @@ internal class Stations(
 ) {
     private val control = ConcurrentHashMap<String, P2PSession>()
     private val openLocks = ConcurrentHashMap<String, Mutex>()
+    /** stationSn → the last failed control connect, reused for [FAILURE_REUSE_MS] instead of retrying at once. */
+    private val lastFailure = ConcurrentHashMap<String, Pair<Long, Exception>>()
     private val cipherCache = ConcurrentHashMap<Int, CipherKeys>()
     private val cipherLock = Mutex()
 
@@ -50,6 +52,9 @@ internal class Stations(
         control[addr.sn]?.let { if (it.isConnected && it.pathAnswering) return it }
         val m = openLocks.getOrPut(addr.sn) { Mutex() }
         return m.withLockCompat {
+            // Many callers (each camera's picture, the 24/7 query…) ask together; when the station can't be
+            // reached, fail them all with the same error rather than each opening (and failing) a session.
+            lastFailure[addr.sn]?.let { (at, e) -> if (System.currentTimeMillis() - at < FAILURE_REUSE_MS) throw e }
             control[addr.sn]?.let { s ->
                 if (s.isConnected && s.pathAnswering) return@withLockCompat s
                 s.close(if (s.isConnected) "replaced: the station stopped answering the heartbeat" else "replaced: not connected")
@@ -62,8 +67,10 @@ internal class Stations(
                 s.awaitLevel2(10_000)
             } catch (e: Exception) {
                 s.close(if (e is kotlinx.coroutines.CancellationException) "cancelled while connecting (caller went away)" else "control connect failed: ${e.message}")
+                if (e !is kotlinx.coroutines.CancellationException) lastFailure[addr.sn] = System.currentTimeMillis() to e
                 throw e
             }
+            lastFailure.remove(addr.sn)
             log("[stations] control session to ${addr.sn.takeLast(4)} ready in ${System.currentTimeMillis() - t0} ms (level-2: ${s.hasLevel2Key})")
             s.closeListeners += { control.remove(addr.sn, s) }
             control[addr.sn] = s
@@ -131,5 +138,6 @@ internal class Stations(
 
     companion object {
         const val SPARE_TTL_MS = 180_000L
+        const val FAILURE_REUSE_MS = 2_000L
     }
 }

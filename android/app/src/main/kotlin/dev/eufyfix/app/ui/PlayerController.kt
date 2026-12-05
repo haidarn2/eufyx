@@ -50,7 +50,8 @@ class PlayerController(private val model: AppModel, val sn: String, private val 
         private set
     var speed by mutableStateOf(model.settings.playbackSpeed)
         private set
-    var view by mutableStateOf(Pair(0f, DAY.toFloat()))
+    /** Timeline zoom: seconds shown across its width (the playhead sits in the middle). */
+    var span by mutableStateOf(3 * 3600f)
 
     private var autoplay: Any? = null // true | "latest" | event id
     private var loadJob: Job? = null
@@ -163,7 +164,7 @@ class PlayerController(private val model: AppModel, val sn: String, private val 
         message = null
         day = event?.let { LocalDate.parse(it.start.substring(0, 10)) } ?: LocalDate.now()
         autoplay = event?.id ?: true
-        view = if (event != null) Pair((event.startSec - 1800f).coerceIn(0f, DAY - 3600f), 3600f) else Pair(0f, DAY.toFloat())
+        span = if (event != null) 1800f else 3 * 3600f
         loadDay()
     }
 
@@ -172,7 +173,6 @@ class PlayerController(private val model: AppModel, val sn: String, private val 
         stopPlayback()
         day = d
         autoplay = auto
-        view = Pair(0f, DAY.toFloat())
         loadDay()
     }
 
@@ -274,12 +274,23 @@ class PlayerController(private val model: AppModel, val sn: String, private val 
         }
     }
 
-    fun scrub(sec: Int) {
-        if (covered(sec)) seekTo(sec, hold = true)
-    }
-
-    fun scrubEnd(sec: Int) {
-        if (covered(sec)) seekTo(sec) else tap(sec)
+    /**
+     * The timeline came to rest at `sec`: play from there. In a gap, the event there, else the next recording
+     * after it (the previous one when nothing follows).
+     */
+    fun seekNear(sec: Int) {
+        if (isToday() && sec >= System.currentTimeMillis() / 1000 - dayStartSec()) { message = "That hasn't happened yet."; return }
+        if (covered(sec)) return seekTo(sec)
+        events.firstOrNull { sec >= it.startSec - 2 && sec <= it.endSec }?.let { return playClip(it) }
+        val nextRange = ranges.firstOrNull { it.first > sec }?.first
+        val nextEvent = events.firstOrNull { it.startSec > sec }
+        when {
+            nextRange != null && (nextEvent == null || nextRange <= nextEvent.startSec) -> seekTo(nextRange)
+            nextEvent != null -> playEvent(nextEvent)
+            ranges.isNotEmpty() -> seekTo(maxOf(ranges.last().first, ranges.last().second - 10))
+            events.isNotEmpty() -> playEvent(events.last())
+            else -> message = "Nothing recorded at ${clock12(sec)}."
+        }
     }
 
     fun togglePlay() {

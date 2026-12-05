@@ -9,11 +9,17 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * One on-screen stream: receives a backend stream as a [MediaSink], paces it ([Pacer]) and drives the
  * [VideoDecoder] and [AudioPlayer]. Live and 24/7 playback work the same way (both arrive in real time).
  * The UI observes [state]; it's updated a few times a second at most, never per frame.
+ *
+ * Every call into the backend's stream (open, seek, speed, pause, close) runs on one background thread, in
+ * order, so the UI thread never waits on network or stream locks; back-to-back seeks collapse into the last.
  */
 class StreamPlayer : MediaSink {
     enum class Phase { IDLE, CONNECTING, PLAYING, ENDED, ERROR }
@@ -37,7 +43,10 @@ class StreamPlayer : MediaSink {
 
     private val pacer = Pacer()
     private val audio = AudioPlayer()
-    private var handle: StreamHandle? = null
+    @Volatile private var handle: StreamHandle? = null // touched on [control] only
+    private val control = Executors.newSingleThreadExecutor { r -> Thread(r, "stream-control").apply { isDaemon = true } }
+    private val generation = AtomicInteger()
+    private val pendingSeek = AtomicReference<Pair<Long, Boolean>?>(null)
     private var startedNs = 0L
     private var gotFirst = false
     @Volatile private var speed = 1.0
@@ -75,51 +84,74 @@ class StreamPlayer : MediaSink {
     fun setSurface(surface: Surface?) = video.setSurface(surface)
 
     /** Start showing a stream: `open` is given this player as the sink and returns the backend's handle. */
+    private fun onControl(op: (StreamHandle) -> Unit) = runCatching {
+        control.execute { handle?.let { h -> runCatching { op(h) } } }
+    }
+
     fun play(speed: Int = 1, open: (MediaSink) -> StreamHandle) {
         stopStream()
+        val gen = generation.get()
         this.speed = speed.toDouble()
-        pacer.reset(this.speed)
+        synchronized(pacer) { pacer.reset(this.speed) }
         gotFirst = false
         startedNs = System.nanoTime()
         _state.value = State(phase = Phase.CONNECTING)
-        handle = try {
-            open(this)
-        } catch (e: Exception) {
-            _state.value = State(phase = Phase.ERROR, error = e.message ?: e.toString())
-            null
+        runCatching {
+            control.execute {
+                if (generation.get() != gen) return@execute
+                handle = try {
+                    open(this)
+                } catch (e: Exception) {
+                    _state.value = State(phase = Phase.ERROR, error = e.message ?: e.toString())
+                    null
+                }
+            }
         }
     }
 
     fun seek(timestampMs: Long, hold: Boolean = false) {
-        handle?.seek(timestampMs, hold)
+        pendingSeek.set(timestampMs to hold)
+        runCatching {
+            control.execute {
+                val (t, h) = pendingSeek.getAndSet(null) ?: return@execute
+                handle?.let { runCatching { it.seek(t, h) } }
+            }
+        }
     }
 
     fun setSpeed(value: Int) {
         speed = value.toDouble()
-        handle?.setSpeed(value)
         synchronized(pacer) { pacer.reset(speed) }
+        onControl { it.setSpeed(value) }
     }
 
     fun setAudio(on: Boolean) {
         muted = !on
-        handle?.setAudio(on)
+        onControl { it.setAudio(on) }
     }
 
-    fun pause() = handle?.pause()
+    fun pause() = onControl { it.pause() }
     fun resume() {
         synchronized(pacer) { pacer.reset(speed) }
-        handle?.resume()
+        onControl { it.resume() }
     }
 
     fun stopStream() {
-        handle?.let { runCatching { it.close() } }
-        handle = null
+        generation.incrementAndGet()
+        pendingSeek.set(null)
+        runCatching {
+            control.execute {
+                handle?.let { runCatching { it.close() } }
+                handle = null
+            }
+        }
         video.flush()
         audio.flush()
     }
 
     fun release() {
         stopStream()
+        control.shutdown()
         video.release()
         audio.release()
     }

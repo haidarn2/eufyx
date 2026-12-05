@@ -1,18 +1,24 @@
 package dev.eufyfix.app.ui
 
+import androidx.compose.animation.core.FloatExponentialDecaySpec
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.animateDecay
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.calculateCentroid
-import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -23,24 +29,31 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.eufyfix.core.api.RecordedEvent
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
 const val DAY = 86400
+const val MIN_SPAN = 300f
 
 /**
- * One day of a camera's recordings: 24/7 coverage as a tinted band, events as coloured marks, the rest of
- * today hatched. Pinch to zoom (10 min .. 24 h), drag to pan, tap to play from that moment, drag the
- * playhead to scrub. Times are seconds since the day's midnight.
+ * One day of a camera's recordings, touch-first: the white playhead stays fixed in the centre and the day
+ * moves under it. Drag (with fling) to move through time, pinch to zoom (5 min .. 24 h) around the playhead,
+ * tap a moment to jump to it. Nothing is seeked while a finger is down: one seek goes out when the timeline
+ * comes to rest, so the HomeBase isn't asked to restart its feed on every drag movement. While playing, the
+ * timeline follows the picture. Times are seconds since the day's midnight.
  */
 @Composable
 fun Timeline(
@@ -48,77 +61,107 @@ fun Timeline(
     events: List<RecordedEvent>,
     nowSec: Int?, // null for a past day
     playheadSec: Int?,
-    view: Pair<Float, Float>, // (start, span) in seconds
-    onView: (Float, Float) -> Unit,
+    span: Float,
+    onSpan: (Float) -> Unit,
     onSeek: (Int) -> Unit,
-    onScrub: (Int) -> Unit,
-    onScrubEnd: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val text = rememberTextMeasurer()
-    var scrubbing by remember { mutableStateOf<Int?>(null) }
-    val viewState by rememberUpdatedState(view)
-    val playhead by rememberUpdatedState(playheadSec)
-    var widthPx by remember { mutableFloatStateOf(1f) }
+    val scope = rememberCoroutineScope()
+    val touchSlop = LocalViewConfiguration.current.touchSlop
+    val spanNow by rememberUpdatedState(span)
+    val maxSec by rememberUpdatedState((nowSec ?: DAY).toFloat().coerceIn(0f, DAY.toFloat()))
+    val seek by rememberUpdatedState(onSeek)
 
-    fun secAt(x: Float): Float { val (a, s) = viewState; return a + x / widthPx * s }
-    fun xOf(sec: Float): Float { val (a, s) = viewState; return (sec - a) / s * widthPx }
-    fun clampView(a: Float, s: Float): Pair<Float, Float> {
-        val span = s.coerceIn(600f, DAY.toFloat())
-        return Pair(a.coerceIn(0f, DAY - span), span)
+    var center by remember { mutableFloatStateOf((playheadSec ?: nowSec ?: DAY / 2).toFloat()) }
+    var touching by remember { mutableStateOf(false) } // a finger is down or the timeline is still moving
+    var target by remember { mutableStateOf<Int?>(null) } // seek sent, picture not there yet
+    var targetAt by remember { mutableLongStateOf(0L) }
+    var widthPx by remember { mutableFloatStateOf(1f) }
+    var motion by remember { mutableStateOf<Job?>(null) }
+
+    fun clamp(v: Float) = v.coerceIn(0f, maxSec)
+
+    fun settle() {
+        val s = center.toInt().coerceIn(0, DAY - 1)
+        target = s
+        targetAt = System.currentTimeMillis()
+        touching = false
+        seek(s)
+    }
+
+    // Follow the picture, unless the user is moving the timeline or a seek hasn't landed yet.
+    LaunchedEffect(playheadSec, touching) {
+        val p = playheadSec ?: return@LaunchedEffect
+        if (touching) return@LaunchedEffect
+        target?.let { t ->
+            if (abs(p - t) > 6 && System.currentTimeMillis() - targetAt < 10_000) return@LaunchedEffect
+            target = null
+        }
+        val to = p.toFloat()
+        if (abs(to - center) > 10f) center = to
+        else animate(center, to, animationSpec = tween(260, easing = LinearEasing)) { v, _ -> center = v }
     }
 
     Canvas(
-        modifier.fillMaxWidth().height(76.dp).pointerInput(Unit) {
+        modifier.fillMaxWidth().height(84.dp).pointerInput(Unit) {
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false)
-                val ph = playhead
-                val onKnob = ph != null && abs(down.position.x - xOf(ph.toFloat())) < 28.dp.toPx()
-                var moved = false
-                var lastScrubSent = 0L
-                if (onKnob) scrubbing = ph
+                motion?.cancel()
+                touching = true
+                val vt = VelocityTracker()
+                vt.addPosition(down.uptimeMillis, down.position)
+                var dragged = 0f
+                var moving = false
+                var pinched = false
                 do {
                     val ev = awaitPointerEvent()
                     val pressed = ev.changes.filter { it.pressed }
                     if (pressed.isEmpty()) break
-                    if (onKnob && pressed.size == 1) {
+                    if (pressed.size >= 2) {
+                        pinched = true
+                        val z = ev.calculateZoom()
+                        if (z != 1f) onSpan((spanNow / z).coerceIn(MIN_SPAN, DAY.toFloat()))
+                        ev.changes.forEach { it.consume() }
+                    } else if (!pinched) {
                         val c = pressed[0]
-                        if (c.positionChanged()) {
-                            moved = true
-                            val s = secAt(c.position.x).toInt().coerceIn(0, DAY - 1)
-                            scrubbing = s
-                            val now = System.currentTimeMillis()
-                            if (now - lastScrubSent > 120) { lastScrubSent = now; onScrub(s) }
+                        val dx = c.position.x - c.previousPosition.x
+                        dragged += abs(dx)
+                        if (!moving && dragged > touchSlop) moving = true
+                        if (moving) {
+                            center = clamp(center - dx / widthPx * spanNow)
                             c.consume()
                         }
-                    } else {
-                        val zoom = ev.calculateZoom()
-                        val pan = ev.calculatePan()
-                        if (zoom != 1f || abs(pan.x) > 0.5f) {
-                            if (abs(pan.x) > 2f || zoom != 1f) moved = true
-                            val (a, s) = viewState
-                            val c = ev.calculateCentroid(useCurrent = true).x
-                            val anchor = a + c / widthPx * s
-                            val ns = s / zoom
-                            val na = anchor - c / widthPx * ns - pan.x / widthPx * ns
-                            val (ca, cs) = clampView(na, ns)
-                            onView(ca, cs)
-                            ev.changes.forEach { it.consume() }
-                        }
+                        vt.addPosition(c.uptimeMillis, c.position)
                     }
                 } while (true)
-                if (onKnob) {
-                    val s = scrubbing
-                    scrubbing = null
-                    if (s != null && moved) onScrubEnd(s)
-                } else if (!moved) {
-                    onSeek(secAt(down.position.x).toInt().coerceIn(0, DAY - 1))
+                when {
+                    pinched -> touching = false // zoom only; keep playing where we are
+                    moving -> {
+                        val v = -vt.calculateVelocity().x / widthPx * spanNow // seconds of timeline per second
+                        motion = scope.launch {
+                            if (abs(v) > spanNow * 0.15f) {
+                                animateDecay(center, v, FloatExponentialDecaySpec(frictionMultiplier = 2.2f)) { value, _ ->
+                                    val c = clamp(value)
+                                    center = c
+                                    if (c != value) throw kotlinx.coroutines.CancellationException("edge")
+                                }
+                            }
+                        }.also { j -> j.invokeOnCompletion { e -> if (e == null || e.message == "edge") settle() } }
+                    }
+                    else -> {
+                        // Tap: glide that moment to the playhead, then play it.
+                        val to = clamp(center + (down.position.x - widthPx / 2) / widthPx * spanNow)
+                        motion = scope.launch {
+                            animate(center, to, animationSpec = tween(220)) { v, _ -> center = v }
+                        }.also { j -> j.invokeOnCompletion { e -> if (e == null) settle() } }
+                    }
                 }
             }
         },
     ) {
         widthPx = size.width
-        drawTimeline(ranges, events, nowSec, scrubbing ?: playheadSec, view, text)
+        drawTimeline(ranges, events, nowSec, center, span, touching, text)
     }
 }
 
@@ -126,18 +169,21 @@ private fun DrawScope.drawTimeline(
     ranges: List<Pair<Int, Int>>,
     events: List<RecordedEvent>,
     nowSec: Int?,
-    playhead: Int?,
-    view: Pair<Float, Float>,
+    center: Float,
+    s: Float,
+    touching: Boolean,
     text: TextMeasurer,
 ) {
-    val (a, s) = view
+    val a = center - s / 2
     val w = size.width
     fun x(sec: Float) = (sec - a) / s * w
-    val bandTop = 22.dp.toPx()
-    val bandH = size.height - bandTop - 4.dp.toPx()
+    val bandTop = 26.dp.toPx()
+    val bandH = size.height - bandTop - 6.dp.toPx()
+    val dayX0 = max(0f, x(0f))
+    val dayX1 = min(w, x(DAY.toFloat()))
 
-    // band background
-    drawRoundRect(C.panel2, Offset(0f, bandTop), Size(w, bandH), CornerRadius(8.dp.toPx()))
+    // band background (only the day itself; outside it stays empty)
+    if (dayX1 > dayX0) drawRoundRect(C.panel2, Offset(dayX0, bandTop), Size(dayX1 - dayX0, bandH), CornerRadius(8.dp.toPx()))
     // 24/7 coverage
     for ((r0, r1) in ranges) {
         val x0 = max(0f, x(r0.toFloat()))
@@ -146,13 +192,14 @@ private fun DrawScope.drawTimeline(
         drawRect(C.accent.copy(alpha = 0.22f), Offset(x0, bandTop), Size(x1 - x0, bandH))
         drawRect(C.accent.copy(alpha = 0.85f), Offset(x0, bandTop + bandH - 2.dp.toPx()), Size(x1 - x0, 2.dp.toPx()))
     }
-    // later today: hatched, clipped to its own area
+    // later today: hatched
     if (nowSec != null && nowSec < DAY) {
         val xn = max(0f, x(nowSec.toFloat()))
-        if (xn < w) clipRect(xn, bandTop, w, bandTop + bandH) {
+        val xe = min(w, dayX1)
+        if (xn < xe) clipRect(xn, bandTop, xe, bandTop + bandH) {
             val step = 7.dp.toPx()
             var gx = xn - bandH
-            while (gx < w) {
+            while (gx < xe) {
                 drawLine(Color(0x22FFFFFF), Offset(gx, bandTop + bandH), Offset(gx + bandH, bandTop), 1.dp.toPx())
                 gx += step
             }
@@ -169,25 +216,28 @@ private fun DrawScope.drawTimeline(
     }
     // ticks + labels (12-hour)
     val tick = listOf(60, 300, 600, 900, 1800, 3600, 7200, 10800, 21600).firstOrNull { it / s * w >= 70.dp.toPx() } ?: 21600
-    var t = (a / tick).toInt() * tick
+    var t = max(0, (a / tick).toInt() * tick)
     val style = TextStyle(color = C.muted, fontSize = 10.5.sp)
-    while (t <= a + s) {
+    while (t <= min(DAY.toFloat(), a + s)) {
         val tx = x(t.toFloat())
         if (tx >= 0) {
             drawLine(Color(0x33FFFFFF), Offset(tx, bandTop - 4.dp.toPx()), Offset(tx, bandTop), 1.dp.toPx())
-            val label = clock12(t).replace(":00 ", " ").let { if (tick < 3600) clock12(t) else it }
+            val label = clock12(t % DAY).replace(":00 ", " ").let { if (tick < 3600) clock12(t % DAY) else it }
             val layout = text.measure(label, style)
-            val lx = (tx - layout.size.width / 2f).coerceIn(0f, w - layout.size.width)
-            drawText(layout, topLeft = Offset(lx, 2.dp.toPx()))
+            drawText(layout, topLeft = Offset(tx - layout.size.width / 2f, 4.dp.toPx()))
         }
         t += tick
     }
-    // playhead
-    if (playhead != null) {
-        val px = x(playhead.toFloat())
-        if (px in -2f..w + 2f) {
-            drawLine(Color.White, Offset(px, bandTop - 2.dp.toPx()), Offset(px, size.height), 2.dp.toPx())
-            drawCircle(Color.White, 5.dp.toPx(), Offset(px, size.height - 4.dp.toPx()))
-        }
+    // the fixed playhead
+    val px = w / 2
+    drawLine(Color.White, Offset(px, bandTop - 6.dp.toPx()), Offset(px, size.height), 2.dp.toPx())
+    // while moving the timeline, the time under the playhead
+    if (touching) {
+        val layout = text.measure(clock12(center.toInt().coerceIn(0, DAY - 1), seconds = s <= 1800f), TextStyle(color = Color(0xFF111111), fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold))
+        val pad = 6.dp.toPx()
+        val bw = layout.size.width + pad * 2
+        val bh = layout.size.height + 4.dp.toPx()
+        drawRoundRect(Color.White, Offset(px - bw / 2, 0f), Size(bw, bh), CornerRadius(bh / 2))
+        drawText(layout, topLeft = Offset(px - layout.size.width / 2f, 2.dp.toPx()))
     }
 }

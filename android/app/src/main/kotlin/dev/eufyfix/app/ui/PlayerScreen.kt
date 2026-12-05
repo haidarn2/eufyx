@@ -250,11 +250,9 @@ private fun PlaybackPanel(ctl: PlayerController, st: StreamPlayer.State) {
             events = ctl.events,
             nowSec = nowSec,
             playheadSec = ctl.playheadSec(st.positionMs),
-            view = ctl.view,
-            onView = { a, s -> ctl.view = Pair(a, s) },
-            onSeek = { ctl.tap(it) },
-            onScrub = { ctl.scrub(it) },
-            onScrubEnd = { ctl.scrubEnd(it) },
+            span = ctl.span,
+            onSpan = { ctl.span = it },
+            onSeek = { ctl.seekNear(it) },
         )
         // speed + zoom presets
         Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -264,10 +262,7 @@ private fun PlaybackPanel(ctl: PlayerController, st: StreamPlayer.State) {
             Spacer(Modifier.weight(1f))
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 for ((span, label) in listOf(86400f to "24h", 21600f to "6h", 3600f to "1h", 600f to "10m")) {
-                    Chip(label, kotlin.math.abs(ctl.view.second - span) < 1f, small = true) {
-                        val center = ctl.playheadSec(st.positionMs)?.toFloat() ?: (ctl.view.first + ctl.view.second / 2)
-                        ctl.view = Pair((center - span / 2).coerceIn(0f, DAY - span), span)
-                    }
+                    Chip(label, kotlin.math.abs(ctl.span - span) < 1f, small = true) { ctl.span = span }
                 }
             }
         }
