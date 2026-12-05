@@ -389,7 +389,7 @@ private fun CameraCard(d: Device, pic: CardPicture?, noPicture: Boolean, onOpen:
                     pic?.takenAt != null -> "Last event ${whenLabel(pic.takenAt)}"
                     else -> " "
                 },
-                fontSize = 12.5.sp, color = C.muted, maxLines = 1, modifier = Modifier.padding(start = 15.dp, top = 2.dp),
+                fontSize = 12.5.sp, color = C.muted, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(start = 15.dp, top = 2.dp),
             )
         }
     }
