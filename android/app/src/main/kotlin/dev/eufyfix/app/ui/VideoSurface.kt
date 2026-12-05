@@ -87,55 +87,70 @@ fun VideoSurface(
         val boxY = (maxH - boxH) / 2
         if (split && (zoom != 1f || tx != 0f || ty != 0f)) { zoom = 1f; tx = 0f; ty = 0f } // no zoom side by side
 
-        // The frame as if laid out at full size: twice the box height for a single lens of a stacked frame.
-        val surfH = if (dual && lens != "both" && !split) boxH * 2 else boxH
-        val baseY = if (dual && lens == "ptz") -boxH else 0f
+        // The lens shown, as rows of the decoded frame (fractions from its top).
+        val l0 = if (dual && lens == "ptz") 0.5f else 0f
+        val l1 = if (dual && lens == "wide") 0.5f else 1f
         val rendererRef = remember { arrayOfNulls<SplitRenderer>(1) }
         val crop = remember { floatArrayOf(0f, 1f, 0f, 1f) }
         val rect = remember { floatArrayOf(0f, 0f, 1f, 1f) }
         val viewSize = remember { floatArrayOf(1f, 1f) }
         viewSize[0] = maxW; viewSize[1] = maxH
-        // Visible part of the frame in texture space (t=1 at the top).
-        val fullW = boxW * zoom
-        val fullH = surfH * zoom
-        val sx0 = (-tx) / fullW
-        val vy0 = -(baseY * zoom + ty) / fullH
-        val vy1 = vy0 + boxH / fullH
-        crop[0] = sx0; crop[1] = sx0 + 1f / zoom; crop[2] = 1f - vy1; crop[3] = 1f - vy0
-        // Where it's drawn: the fitted box, scaled about its centre and offset by the rubber band.
+
+        // Zoomed, the picture grows past its fitted box into the whole view (like a photo viewer): (tx, ty) is its
+        // top-left in the view. Along a side where it's still smaller than the view it stays centred; where it's
+        // larger, it can't leave a gap at either edge.
+        fun clampX(v: Float): Float { val w = boxW * zoom; return if (w <= maxW) (maxW - w) / 2 else v.coerceIn(maxW - w, 0f) }
+        fun clampY(v: Float): Float { val h = boxH * zoom; return if (h <= maxH) (maxH - h) / 2 else v.coerceIn(maxH - h, 0f) }
+
+        // Where it's drawn: that rectangle, scaled about its centre and offset by the rubber band...
         val bz = bandZ.value
-        rect[2] = boxW * bz; rect[3] = boxH * bz
-        rect[0] = boxX + (boxW - rect[2]) / 2 + bandX.value
-        rect[1] = boxY + (boxH - rect[3]) / 2 + bandY.value
+        val pw0 = boxW * zoom
+        val ph0 = boxH * zoom
+        val pw = pw0 * bz
+        val ph = ph0 * bz
+        val px = clampX(tx) + (pw0 - pw) / 2 + bandX.value
+        val py = clampY(ty) + (ph0 - ph) / 2 + bandY.value
+        if (split) {
+            rect[0] = px; rect[1] = py; rect[2] = pw; rect[3] = ph
+        } else {
+            // ...cut to the part inside the view, and the matching part of the frame (texture space, t=1 at the top).
+            val vx0 = maxOf(px, 0f); val vx1 = minOf(px + pw, maxW)
+            val vy0 = maxOf(py, 0f); val vy1 = minOf(py + ph, maxH)
+            if (vx1 - vx0 >= 1f && vy1 - vy0 >= 1f) {
+                val a0 = (vy0 - py) / ph
+                val a1 = (vy1 - py) / ph
+                crop[0] = (vx0 - px) / pw; crop[1] = (vx1 - px) / pw
+                crop[2] = 1f - (l0 + a1 * (l1 - l0)); crop[3] = 1f - (l0 + a0 * (l1 - l0))
+                rect[0] = vx0; rect[1] = vy0; rect[2] = vx1 - vx0; rect[3] = vy1 - vy0
+            }
+        }
         rendererRef[0]?.let { r ->
             if (!split) r.setCrop(crop[0], crop[1], crop[2], crop[3])
             r.setTarget(rect[0], rect[1], rect[2], rect[3], viewSize[0], viewSize[1])
         }
-
-        fun clampX(v: Float) = v.coerceIn(boxW - boxW * zoom, 0f)
-        fun clampY(v: Float) = v.coerceIn(boxH - boxH * zoom, 0f)
         // Resistance: the pull grows ever slower towards `limit` (like iOS overscroll).
         fun rubber(d: Float, limit: Float) = sign(d) * limit * (1f - 1f / (abs(d) / limit * 0.55f + 1f))
 
         Box(
             Modifier
                 .fillMaxSize()
-                .pointerInput(boxW, boxH) {
+                .pointerInput(boxW, boxH, maxW, maxH, split) {
                     detectTapGestures(
                         onTap = { onTap() },
                         onDoubleTap = { p ->
                             if (split) return@detectTapGestures
                             if (zoom > 1.01f) { zoom = 1f; tx = 0f; ty = 0f }
                             else {
-                                val cx = p.x - boxX; val cy = p.y - boxY
                                 val nz = 2.5f
-                                tx = clampX(cx - (cx - tx) * nz / zoom); ty = clampY(cy - (cy - ty) * nz / zoom); zoom = nz
-                                tx = clampX(tx); ty = clampY(ty)
+                                val wantX = p.x - (p.x - clampX(tx)) * nz / zoom
+                                val wantY = p.y - (p.y - clampY(ty)) * nz / zoom
+                                zoom = nz
+                                tx = clampX(wantX); ty = clampY(wantY)
                             }
                         },
                     )
                 }
-                .pointerInput(boxW, boxH, split) {
+                .pointerInput(boxW, boxH, maxW, maxH, split) {
                     awaitEachGesture {
                         awaitFirstDown(requireUnconsumed = false)
                         var overX = 0f; var overY = 0f // how far past the edges the fingers have gone (raw)
@@ -157,11 +172,11 @@ fun VideoSurface(
                             // (that was the picture going black, then grey, the moment a zoom gesture ended).
                             if (dragging && !split && pressed > 0) {
                                 val c = ev.calculateCentroid(useCurrent = true)
-                                val cx = c.x - boxX; val cy = c.y - boxY
                                 rawZ *= z
                                 val nz = rawZ.coerceIn(1f, 8f)
-                                val wantX = cx - (cx - tx) * nz / zoom + pan.x + overX
-                                val wantY = cy - (cy - ty) * nz / zoom + pan.y + overY
+                                // Scale about the fingers from where the picture is under them (including any pull).
+                                val wantX = c.x - (c.x - (clampX(tx) + overX)) * nz / zoom + pan.x
+                                val wantY = c.y - (c.y - (clampY(ty) + overY)) * nz / zoom + pan.y
                                 zoom = nz
                                 tx = clampX(wantX); ty = clampY(wantY)
                                 overX = wantX - tx; overY = wantY - ty

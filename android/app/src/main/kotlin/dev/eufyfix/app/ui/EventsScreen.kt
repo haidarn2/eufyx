@@ -19,6 +19,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -165,11 +167,12 @@ fun EventsScreen(model: AppModel, onPlay: (RecordedEvent) -> Unit) {
                 )
                 else -> LazyVerticalGrid(
                     state = gridState,
-                    columns = GridCells.Adaptive(minSize = 330.dp),
+                    // One column on every screen (same list folded or unfolded); rows stop growing past 720 dp.
+                    columns = GridCells.Fixed(1),
                     contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 24.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier.fillMaxSize().wrapContentWidth(Alignment.CenterHorizontally).widthIn(max = 720.dp),
                 ) {
                     // Grouped by hour: "5 PM".
                     var lastHour = -1
