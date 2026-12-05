@@ -1,0 +1,18 @@
+{
+  "name": "eufy-fix",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A self-hosted web app for eufy cameras, built on @mega-yfue/eufy-sdk",
+  "type": "module",
+  "scripts": {
+    "start": "node --env-file-if-exists=.env server.mjs",
+    "check": "node --check server.mjs && node --check lib/mp4-codecs.mjs && node --check lib/fmp4-video-only.mjs && node --check lib/playback.mjs && node --check public/app.js"
+  },
+  "dependencies": {
+    "@mega-yfue/eufy-sdk": "0.6.0",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "node": "24.23.0"
+  }
+}

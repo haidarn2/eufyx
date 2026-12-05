@@ -1,0 +1,11 @@
+node_modules/
+.env
+.eufy-session.json
+.eufy-account.json
+*.log
+.eufy-ptz-state.json
+.playback-cache/
+
+# eufy's proprietary plugin scripts: kept locally for reference, not committed (see reference/eufy-plugins/README.md)
+reference/eufy-plugins/*.js
+tools/*.jpg

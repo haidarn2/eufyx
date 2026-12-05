@@ -1,0 +1,899 @@
+// eufy-fix — a small self-hosted server that talks to eufy through @mega-yfue/eufy-sdk and serves
+// a web UI. The browser never talks to eufy directly: this process holds the session, keeps the
+// HomeBase P2P connection warm, and relays live video as fragmented MP4 over a WebSocket.
+
+import http from "node:http";
+import path from "node:path";
+import { readFile } from "node:fs/promises";
+import { readFileSync, writeFileSync, existsSync, statSync, createReadStream } from "node:fs";
+import { WebSocketServer } from "ws";
+import {
+  EufyMega,
+  FileSessionStore,
+  LoginStatus,
+  ConsoleLogger,
+  StoredSnapshotUnavailableError,
+} from "@mega-yfue/eufy-sdk";
+import { codecsFromInit, allowInBandParameterSets } from "./lib/mp4-codecs.mjs";
+import { videoOnlyInit, videoOnlyFragment } from "./lib/fmp4-video-only.mjs";
+import { Playback } from "./lib/playback.mjs";
+
+const ROOT = import.meta.dirname;
+const PUBLIC = path.join(ROOT, "public");
+const SESSION_FILE = path.join(ROOT, ".eufy-session.json");
+const ACCOUNT_FILE = path.join(ROOT, ".eufy-account.json"); // just the email, for display after a restart
+const PTZ_STATE_FILE = path.join(ROOT, ".eufy-ptz-state.json"); // last tracking/linkage values set from here
+const HOST = process.env.HOST || "127.0.0.1";
+const PORT = Number(process.env.PORT || 8080);
+const logger = new ConsoleLogger(process.env.EUFY_LOG || "warn");
+// Event recordings played back from the HomeBase, cached as MP4 here (camera footage: keep it local).
+const playback = new Playback(() => requireClient(), path.join(ROOT, ".playback-cache"), console);
+
+// ---------------------------------------------------------------------------------------------
+// eufy client + login state machine
+// ---------------------------------------------------------------------------------------------
+
+/** @type {EufyMega | null} */
+let eufy = null;
+/** @type {{status: string, image?: string, retry?: boolean, method?: string, error?: string, email?: string}} */
+let auth = { status: "logged-out" };
+let authEmail;
+let pushUp = null;
+
+function applyLoginResult(r) {
+  if (r.status === LoginStatus.Ok) {
+    auth = { status: "ok", email: authEmail };
+    if (authEmail) writeFileSync(ACCOUNT_FILE, JSON.stringify({ email: authEmail }));
+  }
+  else if (r.status === LoginStatus.Captcha) auth = { status: "captcha", image: r.image, retry: r.retry };
+  else if (r.status === LoginStatus.TwoFactor) auth = { status: "2fa", method: r.method };
+  else auth = { status: "error", error: `unexpected login status ${JSON.stringify(r)}` };
+  broadcast({ type: "auth", auth: publicAuth() });
+  return publicAuth();
+}
+
+function publicAuth() {
+  return auth;
+}
+
+/**
+ * After a restart, pick up the cached session without asking for the password again. The SDK adopts
+ * a still-valid stored token with no network. If eufy later rejects it, the SDK can't silently
+ * re-login (no password in memory), so `sessionExpired` fires and the page shows the login form.
+ */
+async function resumeSession() {
+  let saved, account;
+  try {
+    saved = JSON.parse(readFileSync(SESSION_FILE, "utf8"));
+    account = existsSync(ACCOUNT_FILE) ? JSON.parse(readFileSync(ACCOUNT_FILE, "utf8")) : {};
+  } catch {
+    return;
+  }
+  // tokenExpiresAt is unix seconds; keep a 5-minute margin like the SDK does.
+  if (!saved?.authToken || !(saved.tokenExpiresAt * 1000 > Date.now() + 5 * 60_000)) return;
+  const a = await startLogin(
+    { email: account.email ?? "", password: "", country: saved.countryCode ?? "US" },
+    { resume: true },
+  );
+  console.log(`resumed cached session: ${a.status}`);
+}
+
+async function startLogin({ email, password, country }, { resume = false } = {}) {
+  if (!resume && (!email || !password)) throw httpError(400, "email and password are required");
+  if (eufy) await eufy.disconnect().catch(() => {});
+  deviceRefs.clear();
+  deviceFetchedAt.clear();
+  authEmail = email;
+  eufy = new EufyMega({
+    email,
+    password,
+    countryCode: (country || "US").toUpperCase(),
+    store: new FileSessionStore(SESSION_FILE),
+    logger,
+  });
+  wireEvents(eufy);
+  auth = { status: "logging-in" };
+  try {
+    return applyLoginResult(await eufy.login());
+  } catch (e) {
+    auth = { status: "error", error: errMsg(e) };
+    throw e;
+  }
+}
+
+async function continueLogin(fn) {
+  if (!eufy) throw httpError(409, "no login in progress");
+  try {
+    return applyLoginResult(await fn(eufy));
+  } catch (e) {
+    auth = { status: "error", error: errMsg(e) };
+    throw e;
+  }
+}
+
+function wireEvents(client) {
+  client.on("event", (e) => broadcast({ type: "event", ts: Date.now(), event: e }));
+  client.on("p2pConnect", (sn) => broadcast({ type: "link", stationSn: sn, up: true }));
+  client.on("p2pClose", (sn) => broadcast({ type: "link", stationSn: sn, up: false }));
+  client.on("pushConnect", () => {
+    pushUp = true;
+    broadcast({ type: "push", up: true });
+  });
+  client.on("pushDisconnect", () => {
+    pushUp = false;
+    broadcast({ type: "push", up: false });
+  });
+  client.on("sessionExpired", (err) => {
+    auth = { status: "logged-out", error: `session expired: ${errMsg(err)}` };
+    broadcast({ type: "auth", auth: publicAuth() });
+  });
+  client.on("error", (err) => logger.warn("[eufy] error:", errMsg(err)));
+}
+
+function requireClient() {
+  if (!eufy || auth.status !== "ok") throw httpError(401, "not logged in");
+  return eufy;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Devices
+// ---------------------------------------------------------------------------------------------
+
+function primitiveProps(props) {
+  const out = {};
+  for (const [k, v] of Object.entries(props ?? {})) {
+    if (v === null || ["string", "number", "boolean"].includes(typeof v)) out[k] = v;
+  }
+  return out;
+}
+
+const deviceRefs = new Map();
+const deviceFetchedAt = new Map();
+/** Per device: last raw param values seen, and a ring of changes (id, from, to) — for finding params the SDK doesn't name yet. */
+const rawParams = new Map();
+const rawChanges = new Map();
+const RAW_LOG_MAX = 300;
+
+/**
+ * Get a Device and hold it. The SDK keeps only a weak reference to the latest Device it handed out
+ * per serial and pushes live updates to that one, so every fetch must replace the held reference.
+ */
+async function device(sn) {
+  // getDevice re-reads the cloud param list when the last read is a few seconds old (~700 ms), which
+  // put a cloud round trip in front of every PTZ click. The held Device keeps receiving live updates,
+  // so serve it and refresh in the background at most once a minute.
+  const held = deviceRefs.get(sn);
+  if (held) {
+    if (Date.now() - (deviceFetchedAt.get(sn) ?? 0) > 60_000) {
+      deviceFetchedAt.set(sn, Date.now());
+      fetchDevice(sn).catch((e) => logger.warn(`[eufy] refresh ${sn}:`, errMsg(e)));
+    }
+    return held;
+  }
+  return fetchDevice(sn);
+}
+
+async function fetchDevice(sn) {
+  const client = requireClient();
+  const dev = await client.getDevice(sn);
+  if (client !== eufy) return dev; // logged out/in meanwhile
+  deviceFetchedAt.set(sn, Date.now());
+  if (deviceRefs.get(sn) !== dev) {
+    deviceRefs.set(sn, dev);
+    const apply = dev.applyParams.bind(dev);
+    dev.applyParams = (params, ts) => {
+      noteRawParams(sn, params, "live");
+      return apply(params, ts);
+    };
+  }
+  return dev;
+}
+
+/**
+ * Record raw params from one source ("live" = pushed into the Device, "read" = full inspect read) and
+ * log each change. Sources are tracked apart because they can disagree (cloud copy vs live report),
+ * which would otherwise log the same flip-flop on every poll.
+ */
+function noteRawParams(sn, params, source) {
+  if (!params || typeof params !== "object") return;
+  const key = `${sn}|${source}`;
+  let state = rawParams.get(key);
+  const first = !state;
+  if (!state) rawParams.set(key, (state = new Map()));
+  let log = rawChanges.get(sn);
+  if (!log) rawChanges.set(sn, (log = []));
+  for (const [id, raw] of Object.entries(params)) {
+    if (!/^\d+$/.test(id)) continue;
+    const v = typeof raw === "object" ? JSON.stringify(raw) : String(raw);
+    const prev = state.get(id);
+    state.set(id, v);
+    if (first || prev === v) continue;
+    const change = { ts: Date.now(), source, id: Number(id), from: prev === undefined ? null : prev.slice(0, 200), to: v.slice(0, 200) };
+    log.push(change);
+    if (log.length > RAW_LOG_MAX) log.shift();
+    broadcast({ type: "rawParam", sn, ...change });
+  }
+}
+
+async function listDevices() {
+  const client = requireClient();
+  const list = await client.getDevices();
+  return Promise.all(
+    list.map(async (d) => {
+      const base = {
+        sn: d.sn,
+        name: d.name || d.sn,
+        model: d.model,
+        deviceClass: d.deviceClass,
+        stationSn: d.stationSn,
+      };
+      try {
+        const dev = await device(d.sn);
+        const cam = dev.camera?.();
+        return {
+          ...base,
+          capabilities: dev.capabilities,
+          properties: primitiveProps(dev.getProperties()),
+          canLive: typeof cam?.recordFragments === "function",
+          canSnapshot: typeof cam?.snapshotStored === "function" || typeof cam?.snapshotLive === "function",
+        };
+      } catch (e) {
+        return { ...base, capabilities: [], properties: {}, error: errMsg(e) };
+      }
+    }),
+  );
+}
+
+const PTZ_DIRS = new Set(["left", "right", "up", "down"]);
+// No "goto": on the S4 the goto frame is byte-identical to save and OVERWRITES an occupied slot. "preview" moves.
+const PRESET_VERBS = new Set(["save", "delete", "preview", "setDefault"]);
+
+async function ptzState(ptz, sn) {
+  let presets = null;
+  try {
+    presets = (await ptz.preset().list?.({ timeoutMs: 8000 }))?.map((x) => ({ id: x.id, ...x.raw })) ?? null;
+  } catch (e) {
+    logger.warn("[ptz] preset list:", errMsg(e));
+  }
+  return {
+    speed: ptz.rotationSpeed ?? null,
+    zoom: typeof ptz.zoom === "function",
+    sweep: typeof ptz.rotate360 === "function",
+    aim: typeof ptz.zoom === "function", // zoom is offered on second-lens evidence; go-anywhere needs the wide lens
+    ...(typeof ptz.zoom === "function" ? dualSettings(sn) : {}),
+    presets,
+  };
+}
+
+/**
+ * Dual-lens "go anywhere" (the eufy app's bullseye): turn the PTZ to a point picked on the wide
+ * (bullet) lens. From eufy's T8172 plugin (`camera_set_ptz_go_and_enlargement`): SET_PAYLOAD (1350)
+ * sub-command 6475, `{func, id, x, y, w:0, h:0, camera_id}`. Found on the S4: func 1 = go (0 and 2 do
+ * nothing), x/y = 0..1 of the wide image, camera_id 0 = the wide lens the point was picked on. The
+ * bullet→PTZ linkage switch (6474) does not need to be on. The SDK has no member for it, so it goes
+ * through the SDK's own command sink, the path its zoom (also a 1350 sub-command) takes.
+ */
+const PTZ_GO_ANYWHERE = 6475;
+
+/**
+ * S4 dual-lens settings, from eufy's T8172 plugin:
+ *  - tracking (`ai_tracking_status`): 1700 wrapper, command 6016 `{value}` (the SDK's motionTracking
+ *    write, which the SDK hides on the S4 for lack of `motion_track_status` evidence). Default on.
+ *  - linkage (`camera_gun_ball_linkage_switch`): SET_PAYLOAD 1350 sub-command 6474 `{enable}`. The PTZ
+ *    follows what the bullet lens detects. Default off.
+ * The camera doesn't report either back as a param here, so the value shown is: the camera's report
+ * if one arrives, else the last value set from this app (saved), else eufy's default.
+ */
+const DUAL_SETTINGS = {
+  tracking: { param: "6016", def: true },
+  linkage: { param: "6474", def: false },
+};
+
+function savedPtzState() {
+  try {
+    return JSON.parse(readFileSync(PTZ_STATE_FILE, "utf8"));
+  } catch {
+    return {};
+  }
+}
+
+function dualSettings(sn) {
+  const saved = savedPtzState()[sn] ?? {};
+  const out = {};
+  for (const [name, { param, def }] of Object.entries(DUAL_SETTINGS)) {
+    const reported = rawParams.get(`${sn}|live`)?.get(param) ?? rawParams.get(`${sn}|read`)?.get(param);
+    if (reported !== undefined) out[name] = { value: reported === "1", source: "camera" };
+    else if (typeof saved[name] === "boolean") out[name] = { value: saved[name], source: "set here" };
+    else out[name] = { value: def, source: "default" };
+  }
+  return out;
+}
+
+async function setDualSetting(sn, name, value) {
+  const channel = await deviceChannel(sn);
+  const cmd =
+    name === "tracking"
+      ? { kind: "set-json", param: 6016, data: { value: value ? 1 : 0 } }
+      : { kind: "set-payload", cmd: 6474, payload: { enable: value ? 1 : 0 }, channel, mValue3: 0, form: "auto" };
+  await requireClient().commandSinkFor(sn).dispatch(cmd);
+  const all = savedPtzState();
+  all[sn] = { ...all[sn], [name]: value };
+  writeFileSync(PTZ_STATE_FILE, JSON.stringify(all, null, 2));
+}
+
+/**
+ * Pan/tilt calibration (`ptz_calibrate`, plugin parser v2 for the T8172): SET_PAYLOAD sub-command 6251
+ * `{res:0}`; the camera sweeps its motors and reports on a 1351 notify for 6251, where
+ * `error_info === -503` is the plugin's "done". Up to 60 s.
+ */
+async function ptzCalibrate(sn) {
+  const t0 = Date.now();
+  const reply = await requireClient().p2pQuery(sn, 6251, { payload: { res: 0 }, timeoutMs: 70_000 });
+  return { calibrated: reply?.error_info === -503, errorInfo: reply?.error_info ?? null, ms: Date.now() - t0 };
+}
+
+async function deviceChannel(sn) {
+  const rec = (await requireClient().getDevices()).find((d) => d.sn === sn);
+  const channel = Number(rec?.channel ?? rec?.raw?.device_channel);
+  if (!Number.isInteger(channel)) throw httpError(500, `no channel for ${sn}`);
+  return channel;
+}
+
+// Measured on this S4 (2026-12-05): landing error of an aimed point in the PTZ frame at 1×, by the
+// target's height in the wide view. x error is ~constant.
+const AIM_ERR_X = 0.04;
+const AIM_ERR_Y = [ // [wide y, error]
+  [0.3, -0.21],
+  [0.55, -0.096],
+  [0.8, -0.067],
+];
+
+function correctAim(x, y) {
+  const t = AIM_ERR_Y;
+  let ey;
+  if (y <= t[0][0]) ey = t[0][1];
+  else if (y >= t.at(-1)[0]) ey = t.at(-1)[1];
+  else {
+    const i = t.findIndex(([ty]) => ty >= y);
+    const [y0, e0] = t[i - 1], [y1, e1] = t[i];
+    ey = e0 + ((y - y0) / (y1 - y0)) * (e1 - e0);
+  }
+  const clamp = (v) => Math.min(1, Math.max(0, v));
+  return [clamp(x + AIM_ERR_X), clamp(y + ey)];
+}
+
+async function ptzAim(sn, x, y) {
+  if (!(x >= 0 && x <= 1 && y >= 0 && y <= 1)) throw httpError(400, "x and y must be 0..1");
+  const channel = await deviceChannel(sn);
+  // The camera's own wide→PTZ mapping misses: at 1× the target lands ~4% right of and 6–21% above
+  // the PTZ centre (more toward the horizon), and zoom multiplies the miss. The PTZ at 1× sees the same
+  // scale as the wide lens, so aiming at the point shifted by the measured miss centres it.
+  [x, y] = correctAim(x, y);
+  const round = (v) => Math.round(v * 1000) / 1000;
+  await requireClient().commandSinkFor(sn).dispatch({
+    kind: "set-payload",
+    cmd: PTZ_GO_ANYWHERE,
+    payload: { func: 1, id: 0, x: round(x), y: round(y), w: 0, h: 0, camera_id: 0 },
+    channel,
+    mValue3: 0,
+    form: "auto",
+  });
+}
+
+async function ptzAct(ptz, body, sn) {
+  const op = String(body.op ?? "");
+  if (op === "tracking" || op === "linkage") {
+    await setDualSetting(sn, op, body.value === true);
+    return dualSettings(sn);
+  } else if (op === "calibrate") {
+    return await ptzCalibrate(sn);
+  } else if (op === "aim") {
+    await ptzAim(sn, Number(body.x), Number(body.y));
+  } else if (op === "move") {
+    const dir = String(body.dir);
+    if (!PTZ_DIRS.has(dir)) throw httpError(400, "dir must be left/right/up/down");
+    // `zoom` shrinks the step: the camera divides its turn by it (the app sends the current zoom level).
+    const z = Number(body.zoom);
+    if (z > 0 && z !== 1) await ptz.rotate(dir, Math.min(Math.max(z, 1), 16));
+    else await ptz[dir]();
+  } else if (op === "sweep") {
+    if (typeof ptz.rotate360 !== "function") throw httpError(400, "no 360° pan on this camera");
+    await ptz.rotate360();
+  } else if (op === "speed") {
+    const v = Number(body.value);
+    if (![1, 2, 3, 4, 5].includes(v)) throw httpError(400, "speed must be 1–5");
+    await ptz.setRotationSpeed(v);
+  } else if (op === "zoom") {
+    const v = Number(body.value);
+    if (typeof ptz.zoom !== "function") throw httpError(400, "no zoom on this camera");
+    if (!(v >= 1 && v <= 16)) throw httpError(400, "zoom must be 1–16");
+    const r = body.region;
+    const region = r && typeof r === "object"
+      ? { x: Number(r.x) || 0, y: Number(r.y) || 0, w: Number(r.w) || 0, h: Number(r.h) || 0, offset: r.offset !== false, orgZoom: Number(r.orgZoom) || 0 }
+      : undefined;
+    await ptz.zoom(v, region);
+  } else if (op === "preset") {
+    const verb = String(body.verb), id = Number(body.id);
+    if (!PRESET_VERBS.has(verb) || !Number.isInteger(id) || id < 0 || id > 15) throw httpError(400, "bad preset verb/id");
+    await ptz.preset()[verb](id);
+  } else throw httpError(400, `unknown op ${op}`);
+  return {};
+}
+
+async function snapshot(sn, live) {
+  const client = requireClient();
+  const cam = (await device(sn)).camera?.();
+  if (!cam) throw httpError(404, "not a camera");
+  if (!live && cam.snapshotStored) {
+    try {
+      return await cam.snapshotStored();
+    } catch (e) {
+      if (!(e instanceof StoredSnapshotUnavailableError)) throw e;
+      throw httpError(404, `no stored snapshot (${e.reason ?? "unavailable"})`);
+    }
+  }
+  if (!cam.snapshotLive) throw httpError(404, "live snapshot not supported");
+  const r = await cam.snapshotLive({ timeoutMs: 15000 });
+  return r.jpeg;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Live video: one WebSocket per viewer, fMP4 fragments as binary messages
+// ---------------------------------------------------------------------------------------------
+
+async function streamLive(ws, sn, { rawInit = false, keepAudio = false } = {}) {
+  const client = requireClient();
+  const dev = await device(sn);
+  const cam = dev.camera?.();
+  if (!cam?.recordFragments) throw new Error("this device has no live stream");
+
+  const rec = cam.recordFragments({ fragmentSeconds: 0.5 });
+  let closed = false;
+  ws.on("close", () => {
+    closed = true;
+    rec.stop();
+  });
+  // Battery cameras stop after a budget unless extended — keep going while someone is watching.
+  rec.on("budget", (notice) => {
+    if (!closed) notice.extend();
+  });
+
+  const t0 = Date.now();
+  let videoTrackId = null; // set when we strip audio (see lib/fmp4-video-only.mjs for why)
+  for await (const frag of rec) {
+    if (closed) break;
+    if (frag.init) {
+      let init = rawInit ? frag.init : allowInBandParameterSets(frag.init);
+      if (!keepAudio) {
+        const stripped = videoOnlyInit(init);
+        if (stripped) ({ init, videoTrackId } = stripped);
+      }
+      const codecs = codecsFromInit(init);
+      send(ws, { type: "init", codecs, startupMs: Date.now() - t0 });
+      ws.send(init);
+    }
+    if (frag.data.length) ws.send(videoTrackId === null ? frag.data : videoOnlyFragment(frag.data, videoTrackId));
+  }
+  if (!closed) send(ws, { type: "ended" });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Low-latency live video: every access unit is forwarded the moment it arrives, for the browser to
+// decode with WebCodecs. No fragmenting, so no waiting for a whole GOP (~2 s) before anything moves.
+//
+// Binary message = 16-byte header + payload:
+//   [0] kind: 1 = video (Annex-B access unit), 2 = audio
+//   [1] flags: bit0 = keyframe (video)
+//   [2] audio codec: 0 = aac-lc (ADTS), 1 = g711a, 2 = aac-eld
+//   [3] reserved
+//   [4..7]  sourceTimestamp (u32 BE, camera clock, unit unspecified; 0 if absent)
+//   [8..15] server receive time (f64 BE, ms since epoch) — the browser runs on the same clock here
+// JSON messages: {type:"config", codec, width, height} before the first frame of each geometry,
+// {type:"error"}, {type:"ended"}.
+// ---------------------------------------------------------------------------------------------
+
+const AUDIO_CODEC_ID = { "aac-lc": 0, g711a: 1, "aac-eld": 2 };
+
+function frameMessage(kind, flags, audioCodec, sourceTimestamp, data) {
+  const head = Buffer.alloc(16);
+  head[0] = kind;
+  head[1] = flags;
+  head[2] = audioCodec;
+  head.writeUInt32BE((sourceTimestamp ?? 0) >>> 0, 4);
+  head.writeDoubleBE(Date.now(), 8);
+  return Buffer.concat([head, data]);
+}
+
+async function streamFrames(ws, sn) {
+  const client = requireClient();
+  const dev = await device(sn);
+  const cam = dev.camera?.();
+  if (!cam?.live) throw new Error("this device has no live stream");
+
+  const abort = new AbortController();
+  let closed = false;
+  ws.on("close", () => {
+    closed = true;
+    abort.abort();
+  });
+
+  const t0 = Date.now();
+  const stream = await cam.live({ signal: abort.signal });
+  if (closed) {
+    stream.stop();
+    return;
+  }
+  ws.on("close", () => stream.stop());
+
+  // Backpressure: if the browser can't keep up, pause this consumer. The SDK then drops the backlog
+  // and resumes at the next keyframe instead of letting latency pile up.
+  const HIGH = 4 * 1024 * 1024;
+  const LOW = 512 * 1024;
+  let paused = false;
+  const drainTimer = setInterval(() => {
+    if (paused && ws.bufferedAmount < LOW) {
+      paused = false;
+      stream.resume();
+    }
+  }, 50);
+  ws.on("close", () => clearInterval(drainTimer));
+  const out = (buf) => {
+    if (ws.readyState !== ws.OPEN) return;
+    ws.send(buf);
+    if (!paused && ws.bufferedAmount > HIGH) {
+      paused = true;
+      stream.pause();
+    }
+  };
+
+  let first = true;
+  stream.on("video-config", (cfg) => send(ws, { type: "config", ...cfg }));
+  stream.on("video", (frame) => {
+    if (first) {
+      first = false;
+      send(ws, { type: "first-frame", startupMs: Date.now() - t0 });
+    }
+    out(frameMessage(1, frame.keyframe ? 1 : 0, 0, frame.sourceTimestamp, frame.data));
+  });
+  stream.on("audio", (frame) => {
+    out(frameMessage(2, 0, AUDIO_CODEC_ID[frame.codec] ?? 255, 0, frame.data));
+  });
+  stream.on("budget", (notice) => {
+    if (!closed) notice.extend();
+  });
+  stream.on("error", (e) => {
+    send(ws, { type: "error", error: errMsg(e), name: e?.name, stage: e?.stage, reason: e?.reason });
+    ws.close();
+  });
+  stream.on("stop", () => {
+    if (!closed) {
+      send(ws, { type: "ended" });
+      ws.close();
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------------------------
+// HTTP
+// ---------------------------------------------------------------------------------------------
+
+const MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+};
+
+function httpError(status, message) {
+  return Object.assign(new Error(message), { status });
+}
+const errMsg = (e) => (e instanceof Error ? e.message : String(e));
+
+/** Reject cross-site requests (another tab's page can't drive this server through your browser). */
+function sameOrigin(req) {
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  try {
+    return new URL(origin).host === req.headers.host;
+  } catch {
+    return false;
+  }
+}
+
+async function readJson(req) {
+  let body = "";
+  for await (const chunk of req) {
+    body += chunk;
+    if (body.length > 64 * 1024) throw httpError(413, "body too large");
+  }
+  try {
+    return body ? JSON.parse(body) : {};
+  } catch {
+    throw httpError(400, "invalid JSON");
+  }
+}
+
+/** Serve a file with HTTP Range support, so the browser can seek inside a clip. */
+function serveFile(req, res, file, type) {
+  const size = statSync(file).size;
+  const m = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range ?? "");
+  const headers = { "content-type": type, "accept-ranges": "bytes", "cache-control": "private, max-age=3600" };
+  if (m && (m[1] || m[2])) {
+    let start = m[1] ? Number(m[1]) : size - Number(m[2]);
+    let end = m[1] && m[2] ? Number(m[2]) : size - 1;
+    start = Math.max(0, start);
+    end = Math.min(end, size - 1);
+    if (start > end) {
+      res.writeHead(416, { "content-range": `bytes */${size}` });
+      return res.end();
+    }
+    res.writeHead(206, { ...headers, "content-range": `bytes ${start}-${end}/${size}`, "content-length": end - start + 1 });
+    return createReadStream(file, { start, end }).pipe(res);
+  }
+  res.writeHead(200, { ...headers, "content-length": size });
+  return createReadStream(file).pipe(res);
+}
+
+function json(res, status, value) {
+  res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
+  res.end(JSON.stringify(value, jsonReplacer));
+}
+
+async function serveStatic(res, urlPath) {
+  const rel = urlPath === "/" ? "index.html" : decodeURIComponent(urlPath).replace(/^\/+/, "");
+  const file = path.resolve(PUBLIC, rel);
+  if (!file.startsWith(PUBLIC + path.sep)) throw httpError(403, "forbidden");
+  try {
+    const data = await readFile(file);
+    res.writeHead(200, { "content-type": MIME[path.extname(file)] ?? "application/octet-stream" });
+    res.end(data);
+  } catch {
+    throw httpError(404, "not found");
+  }
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, "http://local");
+  const p = url.pathname;
+  try {
+    if (!sameOrigin(req)) throw httpError(403, "cross-origin request refused");
+
+    if (p === "/api/auth" && req.method === "GET") return json(res, 200, publicAuth());
+    if (p === "/api/auth/login" && req.method === "POST") return json(res, 200, await startLogin(await readJson(req)));
+    if (p === "/api/auth/captcha" && req.method === "POST") {
+      const { answer } = await readJson(req);
+      return json(res, 200, await continueLogin((c) => c.solveCaptcha(String(answer ?? "").trim())));
+    }
+    if (p === "/api/auth/2fa" && req.method === "POST") {
+      const { code } = await readJson(req);
+      return json(res, 200, await continueLogin((c) => c.submitVerifyCode(String(code ?? "").trim())));
+    }
+    if (p === "/api/auth/logout" && req.method === "POST") {
+      if (eufy) {
+        await eufy.logout().catch(() => {});
+        await eufy.disconnect().catch(() => {});
+      }
+      eufy = null;
+      auth = { status: "logged-out" };
+      return json(res, 200, auth);
+    }
+    if (p === "/api/devices" && req.method === "GET") return json(res, 200, await listDevices());
+
+    const insp = p.match(/^\/api\/devices\/([A-Za-z0-9_-]+)\/inspect$/);
+    if (insp && req.method === "GET") {
+      const client = requireClient();
+      const rec = (await client.getDevices()).find((d) => d.sn === insp[1]);
+      // Network-related fields of the raw cloud record only (it also holds keys we don't want to echo).
+      const network = Object.fromEntries(
+        Object.entries(rec?.raw ?? {}).filter(([k, v]) =>
+          /ip|mac|wifi|ssid|wan|lan|bridge|net|conn|parent|station|channel/i.test(k) && /^(string|number|boolean)$/.test(typeof v),
+        ),
+      );
+      return json(res, 200, { ...(await client.inspectDevice(insp[1])), network });
+    }
+
+    const desc = p.match(/^\/api\/devices\/([A-Za-z0-9_-]+)\/describe$/);
+    if (desc && req.method === "GET") {
+      const dev = await device(desc[1]);
+      return json(res, 200, { describe: dev.describe(), properties: dev.getProperties() });
+    }
+
+    // Generic control: POST {property, value} → setProperty, or {capability, action, args} → dev.<cap>().<action>(...args)
+    const ctl = p.match(/^\/api\/devices\/([A-Za-z0-9_-]+)\/control$/);
+    if (ctl && req.method === "POST") {
+      const client = requireClient();
+      const body = await readJson(req);
+      if (body.property) {
+        await client.setProperty(ctl[1], String(body.property), body.value);
+        return json(res, 200, { ok: true });
+      }
+      const dev = await device(ctl[1]);
+      const cap = dev[body.capability]?.();
+      const fn = cap?.[body.action];
+      if (typeof fn !== "function") throw httpError(400, `no action ${body.capability}.${body.action} on this device`);
+      return json(res, 200, { ok: true, result: (await fn.apply(cap, body.args ?? [])) ?? null });
+    }
+
+    // Pan/tilt/zoom. GET → what this camera offers + stored presets; POST {op, …} → act.
+    const ptzM = p.match(/^\/api\/devices\/([A-Za-z0-9_-]+)\/ptz$/);
+    if (ptzM) {
+      const ptz = (await device(ptzM[1])).ptz?.();
+      if (!ptz) throw httpError(404, "this device has no pan/tilt");
+      if (req.method === "GET") return json(res, 200, await ptzState(ptz, ptzM[1]));
+      if (req.method === "POST") return json(res, 200, { ok: true, ...(await ptzAct(ptz, await readJson(req), ptzM[1])) });
+    }
+    const presetImg = p.match(/^\/api\/devices\/([A-Za-z0-9_-]+)\/ptz\/preset\/(\d+)\/image$/);
+    if (presetImg && req.method === "GET") {
+      const presets = (await device(presetImg[1])).ptz?.()?.preset();
+      if (!presets?.image) throw httpError(404, "preset images not available");
+      const img = await presets.image(Number(presetImg[2]), { timeoutMs: 8000 });
+      if (!img?.data) throw httpError(404, "no image for this preset");
+      res.writeHead(200, { "content-type": "image/jpeg", "cache-control": "no-store" });
+      return res.end(Buffer.from(img.data, "base64"));
+    }
+
+    // TEMP exploration (continuous recording): station DB reads and 1700 queries, read-only.
+    const expM = p.match(/^\/api\/devices\/([A-Za-z0-9_-]+)\/explore$/);
+    if (expM && req.method === "POST") {
+      const client = requireClient();
+      const body = await readJson(req);
+      const t0 = Date.now();
+      const rec = (await client.getDevices()).find((d) => d.sn === expM[1]);
+      if (body.kind === "table") {
+        const opts = { timeoutMs: 30_000 };
+        if (body.inner) Object.assign(opts, { innerCmd: Number(body.inner), query: body.query ?? {} });
+        const rows = await client.readStationTable(rec.stationSn, String(body.table), opts);
+        return json(res, 200, { ms: Date.now() - t0, rows });
+      }
+      if (body.kind === "sniff") {
+        if (![6000, 6001].includes(Number(body.param))) throw httpError(400, "param not allowed");
+        await client.connectStation(expM[1]);
+        const session = client.getP2pSessions().get(rec.stationSn);
+        const seen = [];
+        const onData = (f) =>
+          seen.push({ t: Date.now() - t0, cmd: f.commandId, ch: f.channel, dt: f.dataType, len: f.data?.length, json: f.json ?? null, hex: f.json ? undefined : Buffer.from(f.data ?? []).subarray(0, 64).toString("hex") });
+        session.on("data", onData);
+        const channel = body.channel ?? (await deviceChannel(expM[1]));
+        const ok = session.sendRawLevel2(JSON.stringify({ commandType: Number(body.param), data: body.data ?? {} }), channel, 1700);
+        await new Promise((r) => setTimeout(r, Number(body.waitMs ?? 5000)));
+        session.off("data", onData);
+        const media = {};
+        for (const f of seen.filter((f) => f.cmd === 1300 || f.cmd === 1301)) {
+          const k = `cmd${f.cmd}/dt${f.dt}/ch${f.ch}`;
+          media[k] ??= { n: 0, bytes: 0, first: f.hex, firstAt: f.t };
+          media[k].n++;
+          media[k].bytes += f.len ?? 0;
+        }
+        if (body.stop) session.sendRawLevel2(JSON.stringify({ commandType: Number(body.param), data: body.stop }), channel, 1700);
+        return json(res, 200, { sent: ok, channel, media, frames: seen.filter((f) => f.cmd !== 1300 && f.cmd !== 1301).slice(0, 40) });
+      }
+      throw httpError(400, "kind must be table or sniff");
+    }
+
+    // Playback: a camera's event recordings for one day, and each recording as MP4 (Range-capable).
+    const evM = p.match(/^\/api\/devices\/([A-Za-z0-9_-]+)\/events$/);
+    if (evM && req.method === "GET") {
+      requireClient();
+      const day = url.searchParams.get("date") ?? "";
+      return json(res, 200, { date: day, events: await playback.events(evM[1], day) });
+    }
+    const clipM = p.match(/^\/api\/devices\/([A-Za-z0-9_-]+)\/events\/(\d+)\/video$/);
+    if (clipM && req.method === "GET") {
+      requireClient();
+      return serveFile(req, res, await playback.clip(clipM[1], clipM[2]), "video/mp4");
+    }
+
+    // Raw param changes seen for a device (newest last) — for identifying settings the SDK doesn't name.
+    const rawM = p.match(/^\/api\/devices\/([A-Za-z0-9_-]+)\/raw-changes$/);
+    if (rawM && req.method === "GET") {
+      await device(rawM[1]);
+      // Also diff the full param read (cloud record + whatever the device reported live).
+      const insp = await requireClient().inspectDevice(rawM[1]);
+      noteRawParams(rawM[1], Object.fromEntries((insp.params ?? []).map((x) => [String(x.paramType), x.value])), "read");
+      return json(res, 200, { changes: rawChanges.get(rawM[1]) ?? [], known: Object.fromEntries(rawParams.get(`${rawM[1]}|read`) ?? []) });
+    }
+
+    const rtspUrl = p.match(/^\/api\/devices\/([A-Za-z0-9_-]+)\/rtsp-url$/);
+    if (rtspUrl && req.method === "GET") return json(res, 200, { url: (await requireClient().reportedRtspUrl(rtspUrl[1])) ?? null });
+
+    const snap = p.match(/^\/api\/devices\/([A-Za-z0-9_-]+)\/snapshot$/);
+    if (snap && req.method === "GET") {
+      const jpeg = await snapshot(snap[1], url.searchParams.get("live") === "1");
+      res.writeHead(200, { "content-type": "image/jpeg", "cache-control": "no-store" });
+      return res.end(jpeg);
+    }
+
+    if (p.startsWith("/api/")) throw httpError(404, "unknown endpoint");
+    if (req.method !== "GET") throw httpError(405, "method not allowed");
+    return await serveStatic(res, p);
+  } catch (e) {
+    const status = e.status ?? 500;
+    if (status >= 500) logger.error(`[http] ${req.method} ${p}:`, errMsg(e));
+    if (!res.headersSent) json(res, status, { error: errMsg(e), name: e?.name });
+    else res.end();
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// WebSockets: /ws/events (broadcast) and /ws/live?sn=… (one stream per socket)
+// ---------------------------------------------------------------------------------------------
+
+const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+const eventSockets = new Set();
+
+server.on("upgrade", (req, socket, head) => {
+  const url = new URL(req.url, "http://local");
+  if (!sameOrigin(req) || !["/ws/events", "/ws/live"].includes(url.pathname)) {
+    socket.destroy();
+    return;
+  }
+  wss.handleUpgrade(req, socket, head, (ws) => {
+    if (url.pathname === "/ws/events") {
+      eventSockets.add(ws);
+      ws.on("close", () => eventSockets.delete(ws));
+      send(ws, { type: "auth", auth: publicAuth() });
+      if (pushUp !== null) send(ws, { type: "push", up: pushUp });
+      return;
+    }
+    const sn = url.searchParams.get("sn") ?? "";
+    const run =
+      url.searchParams.get("mode") === "frames"
+        ? streamFrames(ws, sn)
+        : streamLive(ws, sn, {
+            rawInit: url.searchParams.get("raw") === "1",
+            keepAudio: url.searchParams.get("audio") === "1",
+          });
+    run.catch((e) => {
+      logger.warn(`[live ${sn}]`, errMsg(e));
+      send(ws, { type: "error", error: errMsg(e), name: e?.name, stage: e?.stage, reason: e?.reason });
+      ws.close();
+    });
+  });
+});
+
+function send(ws, msg) {
+  if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(msg, jsonReplacer));
+}
+
+function broadcast(msg) {
+  for (const ws of eventSockets) send(ws, msg);
+}
+
+/** Keep event payloads JSON-safe: summarise binary blobs, stringify bigints. */
+function jsonReplacer(_key, value) {
+  if (typeof value === "bigint") return value.toString();
+  if (value && value.type === "Buffer" && Array.isArray(value.data)) return `[${value.data.length} bytes]`;
+  if (value instanceof Uint8Array) return `[${value.length} bytes]`;
+  return value;
+}
+
+// ---------------------------------------------------------------------------------------------
+
+server.listen(PORT, HOST, () => {
+  console.log(`eufy-fix running at http://${HOST === "0.0.0.0" ? "localhost" : HOST}:${PORT}`);
+  if (HOST !== "127.0.0.1" && HOST !== "localhost") {
+    console.warn("WARNING: listening beyond localhost with no authentication — anyone on your network can view your cameras.");
+  }
+});
+
+if (process.env.EUFY_EMAIL && process.env.EUFY_PASSWORD) {
+  startLogin({
+    email: process.env.EUFY_EMAIL,
+    password: process.env.EUFY_PASSWORD,
+    country: process.env.EUFY_COUNTRY,
+  })
+    .then((a) => console.log(`login: ${a.status}${a.status === "ok" ? "" : " — finish it in the web page"}`))
+    .catch((e) => console.error("login failed:", errMsg(e)));
+} else {
+  resumeSession().catch((e) => console.error("could not resume session:", errMsg(e)));
+}
+
+async function shutdown() {
+  console.log("shutting down…");
+  await eufy?.disconnect().catch(() => {});
+  process.exit(0);
+}
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);

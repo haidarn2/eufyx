@@ -1,0 +1,144 @@
+# eufy-fix
+
+A self-hosted web app for eufy cameras, built on [`@mega-yfue/eufy-sdk`](https://github.com/mega-yfue/eufy-sdk).
+
+## Run it
+
+```powershell
+npm install      # also pulls a project-local Node 24 (the SDK needs >= 24.5; system Node is untouched)
+npm start        # http://127.0.0.1:8080
+```
+
+Sign in on the page. eufy may ask for a captcha or an emailed 2FA code the first time; after that the
+session is cached in `.eufy-session.json` and restarts skip login. To log in automatically on start, copy
+`.env.example` to `.env` and fill it in.
+
+## How it works
+
+```
+browser ──HTTP/WS──► server.mjs (EufyMega) ──P2P──► HomeBase 3 ──► cameras
+                                      └─push/cloud──► eufy cloud (login, device list, events)
+```
+
+- The server holds **one** long-lived eufy session. Wired stations (the HomeBase) keep a warm P2P
+  connection, so opening a live view skips the cold handshake the phone app pays every time.
+- **Live view, low-latency mode (default):** `cam.live()` → every access unit forwarded as it arrives
+  (`/ws/live?mode=frames&sn=…`, 16-byte header + Annex-B) → WebCodecs `VideoDecoder` → canvas. Frames are
+  paced by the camera's own millisecond clock through an adaptive jitter buffer (95th-percentile lateness,
+  60–1500 ms). Audio (AAC-LC via `AudioDecoder`, G.711 A-law by table) is decoded only after Unmute.
+- **Live view, compatible mode (fallback):** `cam.recordFragments()` → fMP4 fragments → WebSocket
+  `/ws/live?sn=…` → Media Source Extensions in the browser. `lib/mp4-codecs.mjs` reads the exact codec string from the init segment.
+- **Audio is stripped from live view for now** (`lib/fmp4-video-only.mjs`). eufy audio is timestamped by
+  network arrival with 50–300 ms gaps; Chrome syncs video to that clock and drops to ~4–7 fps. Video-only
+  plays at the full ~14–15 fps. `?audio=1` on the WebSocket keeps it (for experiments).
+- The cameras switch resolution mid-stream (e.g. 4K ↔ 2304×1296). The init segment is re-tagged
+  `hvc1`→`hev1` so the browser expects in-band parameter-set changes.
+- The player runs ~1 GOP (≈2 s) + 0.8 s behind live as a jitter buffer, nudging speed ±10% to hold it.
+
+### Measured (Chrome 158, RTX 5070 Ti, HomeBase 3, Dec 2026)
+
+| Camera / mode | First frame | fps | Behind the HomeBase |
+| --- | --- | --- | --- |
+| S4 (T8172, MultiBridge Wi-Fi), compatible | 4.5 s | 14.3 | ~2–3 s |
+| S4, low latency | 3.8 s (0.9 s warm) | 14.6 | 150–300 ms calm, buffer up to ~1.4 s in Wi-Fi hiccups |
+| South Gate (T8160, HomeBase radio), low latency | 3.5 s | 15.0 | 80–115 ms |
+
+The S4's hiccups come from its own 2.4 GHz link (pings to it: median 5 ms but p99 150–270 ms, up to 1.2 s
+video gaps). The HomeBase↔PC leg is wired and clean (<1 ms). `GET /api/devices/:sn/inspect` shows a
+device's raw params plus its network fields (SSID, IP, Wi-Fi RSSI).
+### Pan/tilt/zoom (S4 and other `ptz` cameras)
+
+The player shows a PTZ bar under the video for cameras with the `ptz` capability:
+
+- **Pan/tilt pad**: one step per click (hold to repeat). The arrow keys work too. Shift makes a ⅓-size step,
+  and steps shrink as you zoom in (the camera divides its turn by the `zoom` value sent with the move).
+  ⌂ / `H` returns to the home preset.
+- **Zoom** 1–8× (`+`/`-`), **turn speed** Slow/Mid/Fast (param 6015).
+- **Presets**: thumbnails of the saved slots (the PTZ half of the stacked image). Click one to move there,
+  save the current view into the next free slot, set home, or delete (two clicks).
+- **Bullseye (go anywhere)**: on dual-lens cameras, a target sits on the wide (bullet) lens. Drag it onto
+  something, or just click the wide view, and the PTZ turns to that spot. This is the eufy app's
+  bullet→PTZ bullseye: SET_PAYLOAD (1350) sub-command 6475 `{func:1, id:0, x, y, w:0, h:0, camera_id:0}`,
+  with x/y 0–1 of the wide image (from eufy's T8172 plugin; `func` 1 = go, found on hardware). It works
+  without the app's bullet/PTZ linkage switch. The camera's own mapping misses: at 1× the target lands
+  ~4% right of and 6–21% above centre, and zoom multiplies the miss. So the server shifts each point by
+  the measured miss (`correctAim`, a per-height table measured on this S4); afterwards it lands within
+  ~2% at 1× and stays centred at 4×. Targets at the horizon (top ~third of the wide view) are above the
+  PTZ's tilt limit and can't be centred; they sit in the upper part of the PTZ view.
+- **Lens view**: the S4 streams both sensors stacked in one frame (bullet on top, PTZ below). The header
+  picker shows both, the wide lens only or the PTZ only, remembered per camera.
+
+S4 gotchas, found on hardware:
+- **Never send preset `goto`.** Its frame is byte-identical to save, and the S4 *overwrites* the slot with
+  wherever the camera is pointing. Use `preview` to move to a preset (the server refuses `goto`).
+- **A save is stored a few seconds late.** Moving straight after a save stores the new position, so the UI
+  blocks moves for 10 s after saving.
+- Zoom with a region (`x/y/w/h`) does not aim the PTZ; it zooms around the centre. Aiming is the
+  bullseye command above.
+- PTZ commands get an answer in ~30–40 ms. Motion reaches the PC ~0.4–0.8 s after a click (motor plus
+  the video's trip from the camera through the HomeBase). The server reuses its held `Device`, because
+  `getDevice` re-reads the cloud param list (~700 ms) when the last read is a few seconds old.
+
+Tracking switches and calibration (from eufy's T8172 plugin):
+- **Auto-tracking** (`ai_tracking_status`): 1700 wrapper, command 6016 `{value}`. This is the SDK's
+  `motionTracking`, hidden on the S4 because it lacks `motion_track_status` evidence. eufy's default is on.
+- **Bullet → PTZ linkage** (`camera_gun_ball_linkage_switch`): 1350/6474 `{enable}`. eufy's default is off.
+- The camera accepts both (answer code 0) but never reports them back, and these writes don't reach
+  eufy's cloud copy. So the switch shows the camera's report if one arrives, else the last value set
+  here (saved in `.eufy-ptz-state.json`), else eufy's default. The eufy app may show a different value.
+- **Calibrate pan/tilt** (`ptz_calibrate`, plugin parser v2): 1350/6251 `{res:0}` via `p2pQuery`. It
+  waits up to 70 s for the camera's 1351 notify; `error_info === -503` is the plugin's "done". Moves are
+  blocked while it runs.
+
+### Playback (event recordings on the HomeBase)
+
+The player's **Playback** tab shows a day's recordings for the camera on a 24 h timeline: scroll to zoom,
+drag to pan, click a bar (or a time chip) to play it. **Auto-play next** runs through the day like the
+app, and the next clip is fetched in the background. The lens-view picker applies to recordings too. The
+live stream stops while you're in Playback, so the two don't compete for the camera's Wi-Fi.
+
+How it works (`lib/playback.mjs`):
+- **List**: the station's event album query, which is what the eufy app's event list uses: a
+  `CMD_DATABASE` read of `history_record_info` with inner cmd **10011** and `start_date = end_date =
+  yyyyMMdd`, with `count` large enough for a whole day. It answers every camera's rows; the server keeps
+  this camera's finished ones. The SDK's `queryRecordPage` (inner 10017) and `event_record_info` (10072)
+  are refused here (-6006). A full-table read only holds rows since the station's last restart, and
+  `start_time` cursors don't page.
+- **Download**: the row's `storage_path`. This HomeBase keeps recordings on its expansion drive
+  (`/zx/hdd_data1/CameraNN/…`), which the SDK's HomeBase 3 download (`/zx/emmcdata/…` only) can't
+  reach. The server calls the SDK's internal `p2p.startRecordingDownload` with a station description
+  whose `path` answers the real path, so the SDK's transfer and decoding are reused. A 10 s clip takes
+  ~2.4 s, a 48 s clip ~3 s.
+- **MP4**: ffmpeg wraps the Annex-B video and ADTS audio without re-encoding (`-c copy`, faststart). Clips
+  are cached in `.playback-cache/` (gitignored; up to 1.5 GB / 7 days, oldest first) and served with
+  Range support for seeking.
+- No 24/7 timeline: the S4 records events only. The app's continuous-recording sync
+  (`sync_playback_data`, 1700/6) answers -1 here.
+- Not done yet: event thumbnails (rows name a `snapshort.jpg` on the drive, but the SDK only reads station
+  images on a T9000).
+
+`GET /api/devices/:sn/raw-changes` lists raw param changes seen for a device (live pushes and full
+reads), for identifying settings the SDK doesn't name.
+
+- Events (motion, doorbell, …) stream to the page over `/ws/events`; a motion push refreshes that
+  camera's thumbnail.
+- The server listens on `127.0.0.1` only and refuses cross-origin requests. It has no login of its own,
+  so don't expose it (HOST=0.0.0.0) without adding auth.
+
+## API
+
+| Endpoint | |
+| --- | --- |
+| `GET /api/auth` | login state (`logged-out`, `captcha`, `2fa`, `ok`, `error`) |
+| `POST /api/auth/login` `{email,password,country}` | start login |
+| `POST /api/auth/captcha` `{answer}` · `POST /api/auth/2fa` `{code}` | continue login |
+| `GET /api/devices` | devices with capabilities + properties |
+| `GET /api/devices/:sn/snapshot[?live=1]` | last push JPEG, or a fresh capture |
+| `GET /api/devices/:sn/ptz` | PTZ features + stored presets |
+| `POST /api/devices/:sn/ptz` | `{op:"aim",x,y}` (0–1 on the wide lens) · `{op:"tracking"\|"linkage",value}` · `{op:"calibrate"}` · `{op:"move",dir,zoom?}` · `{op:"zoom",value}` · `{op:"speed",value}` · `{op:"preset",verb:"preview"\|"save"\|"delete"\|"setDefault",id}` |
+| `GET /api/devices/:sn/ptz/preset/:id/image` | preset thumbnail (JPEG) |
+| `GET /api/devices/:sn/events?date=yyyyMMdd` | that day's finished recordings (station local time) |
+| `GET /api/devices/:sn/events/:id/video` | one recording as MP4 (fetched from the HomeBase on first use, Range-capable) |
+| `GET /api/devices/:sn/raw-changes` | raw param change log |
+| `WS /ws/live?sn=…` | JSON `init` (codecs) then binary fMP4 |
+| `WS /ws/events` | auth / push / device events |

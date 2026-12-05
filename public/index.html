@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>eufy-fix</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <h1>eufy-fix</h1>
+      <div class="status">
+        <span id="push-status" class="pill" title="Push event channel">push</span>
+        <span id="who" class="muted"></span>
+        <button id="logout" class="ghost" hidden>Log out</button>
+      </div>
+    </header>
+
+    <!-- Login -->
+    <section id="login-view" class="card narrow" hidden>
+      <h2>Sign in to eufy</h2>
+      <p class="muted">Credentials go only to this local server, which talks to the eufy cloud. The session is cached in <code>.eufy-session.json</code> next to the server.</p>
+
+      <form id="login-form">
+        <label>Email <input name="email" type="email" autocomplete="username" required /></label>
+        <label>Password <input name="password" type="password" autocomplete="current-password" required /></label>
+        <label>Country <input name="country" value="US" maxlength="2" size="3" required /></label>
+        <button type="submit">Sign in</button>
+      </form>
+
+      <form id="captcha-form" hidden>
+        <p>eufy wants a captcha <span id="captcha-retry" class="warn" hidden>(that answer was wrong — try again)</span></p>
+        <img id="captcha-img" alt="captcha" />
+        <label>Characters <input name="answer" autocomplete="off" required /></label>
+        <button type="submit">Submit</button>
+      </form>
+
+      <form id="tfa-form" hidden>
+        <p>A verification code was sent <span id="tfa-method"></span>.</p>
+        <label>Code <input name="code" inputmode="numeric" autocomplete="one-time-code" required /></label>
+        <button type="submit">Verify</button>
+      </form>
+
+      <p id="login-msg" class="error"></p>
+    </section>
+
+    <!-- Main -->
+    <main id="main-view" hidden>
+      <div class="layout">
+        <section>
+          <div class="section-head">
+            <h2>Cameras</h2>
+            <button id="refresh" class="ghost">Refresh</button>
+          </div>
+          <div id="cameras" class="grid"></div>
+
+          <div class="section-head"><h2>Other devices</h2></div>
+          <div id="others" class="list"></div>
+        </section>
+
+        <aside class="card events">
+          <h2>Events</h2>
+          <ol id="events"></ol>
+        </aside>
+      </div>
+    </main>
+
+    <!-- Live player -->
+    <div id="player" class="overlay" hidden>
+      <div class="player-box">
+        <div class="player-head">
+          <strong id="player-title"></strong>
+          <span id="player-status" class="muted"></span>
+          <span class="spacer"></span>
+          <div class="seg" id="player-tabs">
+            <button data-tab="live" class="ghost on">Live</button>
+            <button data-tab="playback" class="ghost">Playback</button>
+          </div>
+          <select id="player-mode" title="Playback mode">
+            <option value="low-latency">Low latency</option>
+            <option value="compatible">Compatible</option>
+          </select>
+          <select id="player-view" title="Which lens to show" hidden>
+            <option value="both">Both lenses</option>
+            <option value="wide">Wide (bullet)</option>
+            <option value="ptz">PTZ</option>
+          </select>
+          <button id="player-unmute" class="ghost">Unmute</button>
+          <button id="player-full" class="ghost">Fullscreen</button>
+          <button id="player-close">Close</button>
+        </div>
+        <div id="stage" class="stage">
+          <video id="player-video" muted playsinline></video>
+          <canvas id="player-canvas" hidden></canvas>
+          <video id="pb-video" controls playsinline hidden></video>
+          <div id="aim" class="aim" hidden title="Drag onto something in the wide view to aim the PTZ there (or click the wide view)"><span></span></div>
+        </div>
+        <div id="pb" class="pb" hidden>
+          <div class="pb-bar">
+            <button id="pb-prev-day" class="ghost" title="Previous day">‹</button>
+            <input id="pb-date" type="date" />
+            <button id="pb-next-day" class="ghost" title="Next day">›</button>
+            <span id="pb-count" class="muted"></span>
+            <span class="spacer"></span>
+            <label class="switch" title="When a clip ends, play the next recording"><input type="checkbox" id="pb-autonext" checked /> <span>Auto-play next</span></label>
+            <button id="pb-zoom-out" class="ghost" title="Zoom the timeline out (or scroll on it)">−</button>
+            <button id="pb-zoom-in" class="ghost" title="Zoom the timeline in (or scroll on it)">+</button>
+          </div>
+          <div id="pb-timeline" class="pb-timeline" title="Click a recording to play it · scroll to zoom · drag to pan">
+            <div id="pb-ticks" class="pb-ticks"></div>
+            <div id="pb-events" class="pb-events"></div>
+            <div id="pb-cursor" class="pb-cursor" hidden></div>
+            <div id="pb-hover" class="pb-hover" hidden></div>
+          </div>
+          <div id="pb-list" class="pb-list"></div>
+          <div id="pb-msg" class="muted ptz-msg"></div>
+        </div>
+        <div id="ptz" class="ptz" hidden>
+          <div class="ptz-pad" aria-label="Pan and tilt">
+            <span></span><button data-dir="up" title="Tilt up (↑) · Shift for a small step">▲</button><span></span>
+            <button data-dir="left" title="Pan left (←) · Shift for a small step">◀</button>
+            <button id="ptz-home" class="ghost" title="Go to the home position (H)">⌂</button>
+            <button data-dir="right" title="Pan right (→) · Shift for a small step">▶</button>
+            <span></span><button data-dir="down" title="Tilt down (↓) · Shift for a small step">▼</button><span></span>
+          </div>
+          <div class="ptz-col">
+            <label class="ptz-label">Zoom <output id="ptz-zoom-val">1×</output></label>
+            <div class="ptz-row">
+              <button id="ptz-zoom-out" class="ghost" title="Zoom out (−)">−</button>
+              <input id="ptz-zoom" type="range" min="1" max="8" step="1" value="1" />
+              <button id="ptz-zoom-in" class="ghost" title="Zoom in (+)">+</button>
+            </div>
+            <label class="ptz-label">Turn speed</label>
+            <div class="seg" id="ptz-speed">
+              <button data-speed="1" class="ghost">Slow</button>
+              <button data-speed="3" class="ghost">Mid</button>
+              <button data-speed="5" class="ghost">Fast</button>
+            </div>
+            <div id="ptz-dual" class="ptz-dual" hidden>
+              <label class="ptz-label">Tracking</label>
+              <label class="switch" title="The PTZ follows a person it detects on its own">
+                <input type="checkbox" id="ptz-tracking" /> <span>Auto-tracking</span>
+              </label>
+              <label class="switch" title="The PTZ turns to whatever the wide (bullet) lens detects">
+                <input type="checkbox" id="ptz-linkage" /> <span>Bullet → PTZ linkage</span>
+              </label>
+              <button id="ptz-calibrate" class="ghost" title="Re-home the pan/tilt motors (the camera sweeps for up to a minute)">Calibrate pan/tilt</button>
+            </div>
+          </div>
+          <div class="ptz-presets">
+            <div class="ptz-row ptz-presets-head">
+              <span class="ptz-label">Presets</span>
+              <span class="spacer"></span>
+              <button id="ptz-save" class="ghost" title="Save where the PTZ is pointing now">Save current view</button>
+            </div>
+            <div id="ptz-preset-list" class="ptz-preset-list"></div>
+            <div id="ptz-msg" class="muted ptz-msg"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>
