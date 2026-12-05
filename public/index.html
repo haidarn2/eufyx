@@ -8,11 +8,14 @@
   </head>
   <body>
     <header class="topbar">
-      <h1>eufy-fix</h1>
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 10.5L12 4l8.5 6.5"/><path d="M6 9v10.5h12V9"/><circle cx="12" cy="14" r="2.6"/></svg></span>
+        <span class="brand-name">eufy-fix</span>
+      </div>
       <div class="status">
-        <span id="push-status" class="pill" title="Push event channel">push</span>
-        <span id="who" class="muted"></span>
-        <button id="logout" class="ghost" data-icon="logout" hidden>Log out</button>
+        <span id="push-status" class="conn" title="Live event channel (push notifications from eufy)"><i></i><span>Live events</span></span>
+        <span id="who" class="who"></span>
+        <button id="logout" class="ib" title="Log out" aria-label="Log out" data-icon="logout" hidden></button>
       </div>
     </header>
 
@@ -47,20 +50,27 @@
     <!-- Main -->
     <main id="main-view" hidden>
       <div class="layout">
-        <section>
-          <div class="section-head">
-            <h2>Cameras</h2>
-            <button id="refresh" class="ghost" data-icon="refresh">Refresh</button>
+        <section class="home">
+          <div class="home-head">
+            <div>
+              <h2>Cameras</h2>
+              <p id="cam-summary" class="sub"></p>
+            </div>
+            <button id="refresh" class="btn-quiet" data-icon="refresh" title="Reload devices and pictures">Refresh</button>
           </div>
           <div id="cameras" class="grid"></div>
 
-          <div class="section-head"><h2>Other devices</h2></div>
-          <div id="others" class="list"></div>
+          <div class="home-head home-head-sm"><h2>Other devices</h2></div>
+          <div id="others" class="devices"></div>
         </section>
 
-        <aside class="card events">
-          <h2>Events</h2>
-          <ol id="events"></ol>
+        <aside class="activity">
+          <div class="activity-head">
+            <h2>Today</h2>
+            <span id="activity-count" class="sub"></span>
+          </div>
+          <ol id="activity" class="feed"></ol>
+          <p id="activity-empty" class="feed-empty" hidden></p>
         </aside>
       </div>
     </main>
@@ -85,6 +95,10 @@
             <option value="wide">Wide (bullet)</option>
             <option value="ptz">PTZ</option>
           </select>
+          <label id="player-nv-wrap" class="nv" title="Night vision (saved on the camera)" hidden>
+            <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/></svg>
+            <select id="player-nv" aria-label="Night vision"></select>
+          </label>
           <button id="player-sound" class="ib" title="Mute (M)" aria-label="Sound"><span class="i-on" data-icon="sound"></span><span class="i-off" data-icon="mute"></span></button>
           <button id="player-full" class="ib" title="Fullscreen" aria-label="Fullscreen"><span class="i-enter" data-icon="expand"></span><span class="i-exit" data-icon="collapse"></span></button>
           <button id="player-close" class="ib" title="Close (Esc)" aria-label="Close" data-icon="close"></button>

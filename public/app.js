@@ -128,14 +128,18 @@ $("#logout").addEventListener("click", async () => {
 // Devices
 // ------------------------------------------------------------------------------------------
 
+// Home: camera cards with each camera's latest event picture, other devices, and today's activity.
+const WIRED_MODELS = new Set(["T8172"]); // mains powered: its battery reading means nothing
+
 async function loadDevices() {
-  $("#cameras").textContent = "Loading devices…";
-  $("#others").textContent = "";
+  const grid = $("#cameras");
+  if (!grid.children.length || grid.querySelector(".grid-msg")) grid.innerHTML = Array.from({ length: 6 }, () => '<div class="cam cam-skel"><div class="thumb"><div class="skel"></div></div><div class="meta"><span class="skel-line"></span><span class="skel-line short"></span></div></div>').join("");
   let devices;
   try {
     devices = await api("/api/devices");
   } catch (e) {
-    $("#cameras").textContent = `Could not load devices: ${e.message}`;
+    grid.innerHTML = "";
+    grid.append(gridMsg(`Couldn't load devices: ${e.message}`));
     return;
   }
   devices.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
@@ -143,35 +147,76 @@ async function loadDevices() {
 
   const cams = devices.filter((d) => d.canLive || d.canSnapshot);
   const others = devices.filter((d) => !(d.canLive || d.canSnapshot));
+  const on = cams.filter((d) => d.properties?.enabled !== false).length;
+  $("#cam-summary").textContent = cams.length ? `${cams.length} camera${cams.length === 1 ? "" : "s"} · ${on} on${on < cams.length ? ` · ${cams.length - on} off` : ""}` : "";
 
-  $("#cameras").replaceChildren(...cams.map(cameraCard));
-  if (!cams.length) $("#cameras").textContent = "No cameras found on this account.";
-  $("#others").replaceChildren(...others.map(deviceRow));
+  grid.replaceChildren(...cams.map(cameraCard));
+  if (!cams.length) grid.append(gridMsg("No cameras on this account."));
+  $("#others").replaceChildren(...others.map(deviceTile));
+  $("#others").previousElementSibling.hidden = !others.length;
   for (const c of cams) loadThumb(c.sn);
+  loadActivity();
 }
 
-function cameraCard(d) {
-  const el = document.createElement("div");
-  el.className = "cam";
-  el.dataset.sn = d.sn;
+function gridMsg(text) {
+  const p = document.createElement("p");
+  p.className = "grid-msg";
+  p.textContent = text;
+  return p;
+}
 
-  const thumb = document.createElement("div");
-  thumb.className = "thumb";
-  const thumbMsg = document.createElement("span");
-  thumbMsg.className = "thumb-msg"; // status text lives here so it never wipes the Live / Playback buttons
-  thumbMsg.textContent = "no snapshot yet";
-  thumb.append(thumbMsg);
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+/** Wi-Fi bars 1–4 from RSSI (dBm). */
+function wifiBars(rssi) {
+  return rssi >= -50 ? 4 : rssi >= -60 ? 3 : rssi >= -70 ? 2 : 1;
+}
+function wifiIcon(bars) {
+  return `<svg class="ic wifi" viewBox="0 0 24 24" aria-hidden="true">${[0, 1, 2, 3].map((i) => `<rect x="${3 + i * 5}" y="${17 - i * 4}" width="3.2" height="${4 + i * 4}" rx="1" fill="currentColor"${i < bars ? "" : ' opacity="0.28"'}/>`).join("")}</svg>`;
+}
+function batteryIcon(pct) {
+  const w = Math.max(1.5, Math.round((Math.min(100, pct) / 100) * 130) / 10);
+  return `<svg class="ic batt" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="2.5" y="7" width="17" height="10" rx="2.4"/><path d="M21.5 10.5v3" stroke-linecap="round"/><rect x="4.5" y="9" width="${w}" height="6" rx="1" fill="currentColor" stroke="none"/></svg>`;
+}
+const PLUG_ICON = '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 3v5M15 3v5M6.5 8h11v3.5a5.5 5.5 0 0 1-11 0zM12 17v4"/></svg>';
+
+function cameraCard(d) {
   const off = d.properties?.enabled === false;
-  if (off) el.classList.add("off");
+  const card = el("article", `cam${off ? " off" : ""}`);
+  card.dataset.sn = d.sn;
+
+  const thumb = el("div", "thumb");
+  const img = el("img", "shot");
+  img.alt = "";
+  img.decoding = "async";
+  thumb.append(el("div", "skel"), img, el("span", "thumb-msg"));
+
+  const top = el("div", "thumb-top");
+  if (off) top.append(el("span", "chip chip-off", "Off"));
+  top.append(el("span", "spacer"));
+  const snap = el("button", "snap");
+  snap.innerHTML = icon("camera");
+  snap.title = off ? "The camera is off" : "Take a fresh snapshot (wakes the camera)";
+  snap.setAttribute("aria-label", "Take a fresh snapshot");
+  snap.disabled = off;
+  snap.addEventListener("click", (e) => {
+    e.stopPropagation();
+    loadThumb(d.sn, true, snap);
+  });
+  top.append(snap);
+  thumb.append(top);
+
   if (d.canLive) {
-    // Hover shows Live / Playback; a click elsewhere on the picture does the first one (Playback when off).
     thumb.title = off ? "Camera is off: open its recordings" : "Open live view";
     thumb.addEventListener("click", () => openPlayer(d.sn, { tab: off ? "playback" : "live" }));
-    const actions = document.createElement("div");
-    actions.className = "thumb-actions";
-    for (const [tab, ic, text] of off ? [["playback", "history", "Playback"]] : [["live", "live", "Live"], ["playback", "history", "Playback"]]) {
-      const b = document.createElement("button");
-      b.className = `thumb-btn${tab === "live" ? " primary" : ""}`;
+    const actions = el("div", "thumb-actions");
+    for (const [tab, ic, text] of off ? [["playback", "history", "Recordings"]] : [["live", "live", "Live"], ["playback", "history", "Playback"]]) {
+      const b = el("button", `thumb-btn${tab === "live" ? " primary" : ""}`);
       label(b, ic, text);
       b.addEventListener("click", (e) => {
         e.stopPropagation();
@@ -182,72 +227,158 @@ function cameraCard(d) {
     thumb.append(actions);
   }
 
-  const meta = document.createElement("div");
-  meta.className = "meta";
-  const name = document.createElement("span");
-  name.className = "name";
-  name.textContent = d.name;
-  const tag = document.createElement("span");
-  tag.className = "tag";
-  const battery = d.properties?.battery;
-  tag.textContent = [d.model, typeof battery === "number" ? `🔋${battery}%` : null].filter(Boolean).join(" · ");
-  const snapBtn = document.createElement("button");
-  snapBtn.className = "ghost";
-  label(snapBtn, "camera", "Snap");
-  snapBtn.title = "Take a fresh snapshot (wakes the camera)";
-  snapBtn.addEventListener("click", () => loadThumb(d.sn, true, snapBtn));
-
-  if (off) {
-    const badge = document.createElement("span");
-    badge.className = "off-badge";
-    badge.textContent = "Off";
-    meta.append(name, badge, tag, snapBtn);
-  } else meta.append(name, tag, snapBtn);
-  el.append(thumb, meta);
-  return el;
+  const meta = el("div", "meta");
+  const line1 = el("div", "meta-row");
+  const name = el("span", "name", d.name);
+  name.title = `${d.name} · ${d.model}`;
+  line1.append(el("span", `cam-dot${off ? " off" : ""}`), name);
+  const stats = el("span", "stats");
+  const p = d.properties ?? {};
+  if (!off && typeof p.wifiRssi === "number" && p.wifiRssi > -100) {
+    const s = el("span", "stat");
+    s.innerHTML = wifiIcon(wifiBars(p.wifiRssi));
+    s.title = `Wi-Fi ${p.wifiRssi} dBm`;
+    stats.append(s);
+  }
+  if (WIRED_MODELS.has(d.model)) {
+    const s = el("span", "stat");
+    s.innerHTML = PLUG_ICON;
+    s.title = "Wired power";
+    stats.append(s);
+  } else if (typeof p.battery === "number") {
+    const s = el("span", `stat${p.battery <= 20 ? " low" : ""}`);
+    s.innerHTML = `${batteryIcon(p.battery)}<span>${p.battery}%</span>`;
+    s.title = `Battery ${p.battery}%`;
+    stats.append(s);
+  }
+  line1.append(stats);
+  const line2 = el("div", "meta-sub", off ? "Switched off" : " ");
+  line2.dataset.off = off ? "1" : "";
+  meta.append(line1, line2);
+  card.append(thumb, meta);
+  return card;
 }
 
-function deviceRow(d) {
-  const el = document.createElement("div");
-  el.className = "row";
-  const name = document.createElement("span");
-  name.className = "name";
-  name.textContent = d.name;
-  const kind = document.createElement("span");
-  kind.className = "muted";
-  kind.textContent = `${d.deviceClass} · ${d.model}`;
-  const caps = document.createElement("span");
-  caps.className = "caps";
-  caps.textContent = d.error ? `error: ${d.error}` : (d.capabilities ?? []).join(", ");
-  el.append(name, kind, caps);
-  return el;
+const DEVICE_ICONS = {
+  lock: '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="10.5" width="14" height="10" rx="2.5"/><path d="M8 10.5V8a4 4 0 0 1 8 0v2.5M12 14.5v2"/></svg>',
+  base: '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="12" width="16" height="7.5" rx="2.5"/><path d="M8 15.8h.01M12 15.8h.01M8.5 8.5a5 5 0 0 1 7 0M6 6a8.5 8.5 0 0 1 12 0"/></svg>',
+  chip: '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="5" y="5" width="14" height="14" rx="3"/></svg>',
+};
+
+function deviceTile(d) {
+  const tile = el("div", "device");
+  const kind = d.capabilities?.includes("lock") ? "lock" : d.deviceClass === "homebase" ? "base" : "chip";
+  const ic = el("span", "device-ic");
+  ic.innerHTML = DEVICE_ICONS[kind];
+  const text = el("div", "device-text");
+  text.append(el("span", "name", d.name));
+  const p = d.properties ?? {};
+  const bits = [kind === "lock" ? "Smart lock" : kind === "base" ? "HomeBase" : d.deviceClass, d.model];
+  if (typeof p.battery === "number") bits.push(`${p.battery}%`);
+  text.append(el("span", "sub", d.error ? `error: ${d.error}` : bits.join(" · ")));
+  tile.append(ic, text);
+  return tile;
+}
+
+/** "2026-12-05 05:53:48" (station local) → "today, 5:53 AM" / "yesterday, 4:20 PM" / "Nov 30, 10:49 AM". */
+function whenLabel(stamp) {
+  const m = /^(\d{4}-\d{2}-\d{2}) (\d{2}):(\d{2})/.exec(stamp ?? "");
+  if (!m) return "";
+  const t = clock12(Number(m[2]) * 3600 + Number(m[3]) * 60, { minutes: true });
+  const day = dateLabel(m[1]);
+  if (day === "Today" || day === "Yesterday") return `${day.toLowerCase()}, ${t}`;
+  return `${new Date(`${m[1]}T12:00:00`).toLocaleDateString(undefined, { month: "short", day: "numeric" })}, ${t}`;
 }
 
 async function loadThumb(sn, live = false, btn) {
-  const thumb = document.querySelector(`.cam[data-sn="${CSS.escape(sn)}"] .thumb`);
-  if (!thumb) return;
+  const card = document.querySelector(`.cam[data-sn="${CSS.escape(sn)}"]`);
+  if (!card) return;
+  const thumb = card.querySelector(".thumb");
+  const img = thumb.querySelector(".shot");
   const msg = thumb.querySelector(".thumb-msg");
+  const sub = card.querySelector(".meta-sub");
   if (btn) btn.disabled = true;
-  if (live) msg.textContent = "capturing…";
+  if (live) thumb.classList.add("capturing");
   try {
-    const res = await fetch(`/api/devices/${encodeURIComponent(sn)}/snapshot${live ? "?live=1" : ""}`);
+    let res = await fetch(`/api/devices/${encodeURIComponent(sn)}/${live ? "snapshot?live=1" : "thumb"}`);
+    if (!res.ok && !live) res = await fetch(`/api/devices/${encodeURIComponent(sn)}/snapshot`); // a push thumbnail, if one came in
     if (!res.ok) {
       const { error } = await res.json().catch(() => ({}));
-      if (live || !thumb.style.backgroundImage) msg.textContent = error || "no snapshot";
+      if (live) msg.textContent = error || "Couldn't take a snapshot";
+      else if (!thumb.classList.contains("loaded")) {
+        msg.textContent = "No picture yet";
+        thumb.classList.add("empty");
+      }
       return;
     }
+    const at = res.headers.get("x-event-time");
     const url = URL.createObjectURL(await res.blob());
+    await new Promise((ok) => {
+      img.onload = img.onerror = ok;
+      img.src = url;
+    });
     const prev = thumb.dataset.objUrl;
-    thumb.style.backgroundImage = `url("${url}")`;
     thumb.dataset.objUrl = url;
-    msg.textContent = "";
     if (prev) URL.revokeObjectURL(prev);
+    // A dual-lens camera's picture is both lenses stacked: the card shows the wide (top) one.
+    thumb.classList.toggle("dual", img.naturalHeight > img.naturalWidth * 0.9);
+    thumb.classList.add("loaded");
+    thumb.classList.remove("empty");
+    msg.textContent = "";
+    if (!sub.dataset.off) {
+      if (live) sub.textContent = "Snapshot just now";
+      else if (at) sub.textContent = `Last event ${whenLabel(at)}`;
+    }
+  } catch {
+    if (!thumb.classList.contains("loaded")) msg.textContent = "No picture yet";
   } finally {
+    thumb.classList.remove("capturing");
     if (btn) btn.disabled = false;
   }
 }
 
 $("#refresh").addEventListener("click", loadDevices);
+
+// ---- Today's activity: every camera's recorded events, from the HomeBase ------------------------
+
+let activityTimer = 0;
+async function loadActivity() {
+  clearTimeout(activityTimer);
+  activityTimer = setTimeout(loadActivity, 120_000);
+  const list = $("#activity");
+  const empty = $("#activity-empty");
+  const day = isoDay(new Date());
+  if (!list.children.length) list.innerHTML = Array.from({ length: 6 }, () => '<li class="feed-skel"><span class="skel-dot"></span><span class="skel-line"></span></li>').join("");
+  let events;
+  try {
+    ({ events } = await api(`/api/activity?date=${day.replaceAll("-", "")}`));
+  } catch (e) {
+    if (list.querySelector(".feed-skel")) list.replaceChildren();
+    empty.hidden = !!list.children.length;
+    empty.textContent = `Couldn't load today's activity: ${e.message}`;
+    return;
+  }
+  $("#activity-count").textContent = events.length ? `${events.length} event${events.length === 1 ? "" : "s"}` : "";
+  empty.hidden = !!events.length;
+  empty.textContent = "Nothing recorded yet today.";
+  list.replaceChildren(...events.slice(0, 150).map((e) => activityItem(e, day)));
+}
+
+function activityItem(e, day) {
+  const li = el("li");
+  const b = el("button", "feed-item");
+  const types = e.types?.length ? e.types : ["motion"];
+  const names = types.map((t) => EVENT_LABEL[t] ?? t);
+  const cam = devicesBySn.get(e.sn)?.name ?? e.sn;
+  b.innerHTML = `<span class="feed-ic t-${types[0]}">${icon(types[0])}</span><span class="feed-text"><span class="feed-title"></span><span class="feed-sub"></span></span><time></time>`;
+  b.querySelector(".feed-title").textContent = names.join(" · ");
+  b.querySelector(".feed-sub").textContent = cam;
+  b.querySelector("time").textContent = clock12(e.startSec, { minutes: true });
+  b.title = `${cam}: ${names.join(", ")} at ${clock12(e.startSec, { seconds: true })}, ${Math.max(1, e.endSec - e.startSec)} s. Click to play it.`;
+  b.addEventListener("click", () => openPlayer(e.sn, { tab: "playback", event: { day, id: e.id } }));
+  li.append(b);
+  return li;
+}
 
 // ------------------------------------------------------------------------------------------
 // Events WebSocket
@@ -265,29 +396,23 @@ function connectEvents() {
   ws.onclose = () => setTimeout(connectEvents, 2000);
 }
 
-function setPill(el, up) {
-  el.classList.toggle("up", up);
-  el.classList.toggle("down", !up);
+function setPill(pill, up) {
+  pill.classList.toggle("up", up);
+  pill.classList.toggle("down", !up);
+  pill.title = up ? "Live events: connected" : "Live events: disconnected (pictures and activity still refresh on their own)";
 }
 
-function onDeviceEvent({ ts, event }) {
+function onDeviceEvent({ event }) {
   const sn = event.deviceSn ?? event.sn;
-  const dev = devicesBySn.get(sn);
-  const li = document.createElement("li");
-  const time = document.createElement("time");
-  time.textContent = new Date(ts).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", second: "2-digit", hour12: true });
-  li.append(time, `${event.eventName}${dev ? ` — ${dev.name}` : sn ? ` — ${sn}` : ""}`);
-  li.title = JSON.stringify(event, null, 1);
-  const list = $("#events");
-  list.prepend(li);
-  while (list.children.length > 200) list.lastChild.remove();
-
-  // A motion/doorbell push usually carries a fresh thumbnail — refresh the card and flash it.
+  console.debug("[event]", event.eventName, sn, event);
+  // A detection: flash the card, then pick up the new picture and the finished recording.
   const card = sn && document.querySelector(`.cam[data-sn="${CSS.escape(sn)}"]`);
   if (card && /motion|person|doorbell|ring|pet|vehicle|face/i.test(event.eventName)) {
     card.classList.add("flash");
     setTimeout(() => card.classList.remove("flash"), 4000);
-    setTimeout(() => loadThumb(sn), 1500);
+    setTimeout(() => loadThumb(sn), 4000);
+    setTimeout(() => loadThumb(sn), 30_000);
+    setTimeout(loadActivity, 45_000);
   }
 }
 
@@ -906,7 +1031,7 @@ function toggleSound() {
   else $("#player-video").muted = !sound;
 }
 
-function openPlayer(sn, { tab = "live" } = {}) {
+function openPlayer(sn, { tab = "live", event = null } = {}) {
   const d = devicesBySn.get(sn);
   zoom.reset();
   currentSn = sn;
@@ -918,13 +1043,16 @@ function openPlayer(sn, { tab = "live" } = {}) {
   if (tab === "playback") {
     // Straight to the recordings (also how a camera that's off opens: they're on the HomeBase).
     pb.open(sn);
+    pb.pendingEvent = event; // {day, id}: open on that day and play that event
     ptz.open(sn, d);
+    nightVision.open(sn, d);
     setTab("playback");
     return;
   }
   startCurrent();
   pb.open(sn);
   ptz.open(sn, d);
+  nightVision.open(sn, d);
 }
 
 /** Live failed because the camera is switched off: show its recordings instead. */
@@ -959,6 +1087,7 @@ function closePlayer() {
   $("#player").hidden = true;
   ptz.close();
   pb.close();
+  nightVision.close();
 }
 
 $("#player-mode").addEventListener("change", (e) => {
@@ -983,6 +1112,87 @@ document.addEventListener("keydown", (e) => {
   if (e.target.closest?.("input, select, textarea")) return;
   if (e.key.toLowerCase() === "m") toggleSound();
 });
+
+// ------------------------------------------------------------------------------------------
+// Night vision (Live): the camera's own setting, written through the SDK's nightVision property
+// ------------------------------------------------------------------------------------------
+
+const NV_LABELS = { 0: "Off", 1: "Black & white", 2: "Color", 3: "B&W always on" };
+
+const nightVision = {
+  sn: null,
+  current: null,
+
+  /** Find the nightVision entry in a describe() result, wherever it sits. */
+  findSpec(node, depth = 0) {
+    if (!node || typeof node !== "object" || depth > 6) return null;
+    if (node.property === "nightVision" || node.accessor === "nightVision") return node;
+    for (const v of Object.values(node)) {
+      const hit = this.findSpec(v, depth + 1);
+      if (hit) return hit;
+    }
+    return null;
+  },
+
+  async open(sn, d) {
+    this.sn = sn;
+    this.current = null;
+    const wrap = $("#player-nv-wrap");
+    const sel = $("#player-nv");
+    wrap.hidden = true;
+    const v = d?.properties?.nightVision;
+    if (typeof v !== "number") return;
+    let values = [0, 1, 2];
+    let labels = {};
+    try {
+      const spec = this.findSpec((await api(`/api/devices/${encodeURIComponent(sn)}/describe`)).describe);
+      if (spec?.writable === false) return;
+      if (Array.isArray(spec?.values) && spec.values.length) values = spec.values.map(Number);
+      labels = spec?.labels ?? {};
+    } catch {}
+    if (sn !== this.sn) return;
+    if (!values.includes(v)) values.push(v);
+    // Colour first, as the eufy app lists them
+    values.sort((a, b) => [2, 1, 3, 0].indexOf(a) - [2, 1, 3, 0].indexOf(b));
+    sel.replaceChildren(
+      ...values.map((x) => {
+        const o = document.createElement("option");
+        o.value = String(x);
+        o.textContent = NV_LABELS[x] ?? labels[x] ?? `Mode ${x}`;
+        return o;
+      }),
+    );
+    sel.value = String(v);
+    this.current = v;
+    wrap.hidden = playerTab !== "live";
+  },
+
+  close() {
+    this.sn = null;
+    $("#player-nv-wrap").hidden = true;
+  },
+
+  async set(value) {
+    const sn = this.sn;
+    const sel = $("#player-nv");
+    const prev = this.current;
+    sel.disabled = true;
+    try {
+      await api(`/api/devices/${encodeURIComponent(sn)}/control`, { property: "nightVision", value });
+      this.current = value;
+      const d = devicesBySn.get(sn);
+      if (d?.properties) d.properties.nightVision = value;
+      if (sn === currentSn) $("#player-status").textContent = `Night vision: ${NV_LABELS[value] ?? value}`;
+    } catch (e) {
+      if (sn === this.sn) sel.value = String(prev);
+      if (sn === currentSn) $("#player-status").textContent = `Couldn't change night vision: ${e.message}`;
+    } finally {
+      sel.disabled = false;
+    }
+  },
+};
+
+$("#player-nv").addEventListener("change", (e) => nightVision.set(Number(e.target.value)));
 
 // ------------------------------------------------------------------------------------------
 // Pan/tilt/zoom controls + lens view (dual-lens cameras like the S4)
@@ -1702,8 +1912,10 @@ const pb = {
 
   /** Entering the Playback tab: today, playing from 12 AM (once the day's footage is known). */
   show() {
-    this.day = isoDay(new Date());
-    this.autoplay = true;
+    const ev = this.pendingEvent;
+    this.pendingEvent = null;
+    this.day = ev?.day ?? isoDay(new Date());
+    this.autoplay = ev ? { id: ev.id } : true;
     this.tl.setView(0, DAY, false);
     this.renderDay();
     this.loadDay();
@@ -1716,6 +1928,17 @@ const pb = {
    */
   maybeAutoplay({ final = false } = {}) {
     if (!this.autoplay || this.mode || $("#pb").hidden) return;
+    if (typeof this.autoplay === "object") {
+      // Opened from an event in the home feed: play that one once it's in the list.
+      const e = this.events.find((x) => x.id === this.autoplay.id);
+      if (!e && !final) return;
+      this.autoplay = false;
+      if (e) {
+        this.tl.setView(Math.max(0, e.startSec - 1800), 3600, false);
+        this.playEvent(e);
+      } else this.msg("That event isn't on the HomeBase any more.");
+      return;
+    }
     if (this.autoplay === "latest") {
       if (!final && !this.events.length) return;
       this.autoplay = false;
@@ -2167,6 +2390,7 @@ function setTab(tab) {
   $("#pb-video").hidden = live || pb.mode === "cont";
   $("#player-mode").hidden = !live;
   $("#player-status").hidden = !live;
+  $("#player-nv-wrap").hidden = !live || nightVision.current == null || !nightVision.sn;
   $("#ptz").hidden = !live || !ptz.has;
   if (live) {
     pb.stop();

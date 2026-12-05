@@ -141,6 +141,13 @@ How it works (`lib/playback.mjs`):
   are cached in `.playback-cache/` (gitignored; up to 1.5 GB / 7 days, oldest first) and served with
   Range support for seeking.
 
+**Latest event picture** (`Playback.latestThumb`): a `history_record_info` read with inner cmd **10013**
+(GET_EVENT_COUNT, from eufy's "device_thumbnail_path" handler) answers one row per camera,
+`{device_sn, payload:{crop_hb3_path, event_count}}`. The path is the event folder's `snapshort.jpg`
+(eufy's spelling), fetched over P2P with CMD_DATABASE_IMAGE (`session.requestImage`, plain JPEG; 640×360,
+640×720 stacked for the S4). The cloud's `cover_path` is empty on a HomeBase 3. Note the picture is only
+refreshed on some events, so it can be days older than the newest recording.
+
 **24/7 (continuous) recording** (`lib/continuous.mjs`, `WS /ws/playback`):
 - **Ranges**: 1700 wrapper, `commandType` **6000** `{begin_time, end_time, device_sn, sensor_id:0}` (unix
   seconds). The answer is a 1351 notify `{cmd:6000, payload:{videos:[{start_time, stop_time}]}}`.
@@ -192,10 +199,12 @@ reads), for identifying settings the SDK doesn't name.
 | `POST /api/auth/captcha` `{answer}` · `POST /api/auth/2fa` `{code}` | continue login |
 | `GET /api/devices` | devices with capabilities + properties |
 | `GET /api/devices/:sn/snapshot[?live=1]` | last push JPEG, or a fresh capture |
+| `GET /api/devices/:sn/thumb` | the camera's latest event picture from the HomeBase (what the eufy app's device list shows); `x-event-time` header = when |
 | `GET /api/devices/:sn/ptz` | PTZ features + stored presets |
 | `POST /api/devices/:sn/ptz` | `{op:"aim",x,y}` (0–1 on the wide lens) · `{op:"tracking"\|"linkage",value}` · `{op:"calibrate"}` · `{op:"move",dir,zoom?}` · `{op:"zoom",value}` · `{op:"speed",value}` · `{op:"preset",verb:"preview"\|"save"\|"delete"\|"setDefault",id}` |
 | `GET /api/devices/:sn/ptz/preset/:id/image` | preset thumbnail (JPEG) |
 | `GET /api/devices/:sn/events?date=yyyyMMdd` | that day's finished recordings (station local time) |
+| `GET /api/activity?date=yyyyMMdd` | every camera's recordings that day, newest first (the home "Today" feed) |
 | `GET /api/devices/:sn/events/:id/video` | one recording as MP4 (fetched from the HomeBase on first use, Range-capable) |
 | `GET /api/devices/:sn/continuous?from=&to=` | 24/7 footage ranges between two unix-second times (≤ 7 days) |
 | `GET /api/devices/:sn/raw-changes` | raw param change log |

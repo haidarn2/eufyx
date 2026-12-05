@@ -760,6 +760,17 @@ const server = http.createServer(async (req, res) => {
       const day = url.searchParams.get("date") ?? "";
       return json(res, 200, { date: day, events: await playback.events(evM[1], day) });
     }
+    // Every camera's events for one day, newest first (one station read covers all its cameras).
+    if (p === "/api/activity" && req.method === "GET") {
+      const client = requireClient();
+      const day = url.searchParams.get("date") ?? "";
+      const cams = (await client.getDevices()).filter((d) => d.deviceClass === "camera" && d.stationSn);
+      const lists = await Promise.allSettled(cams.map((d) => playback.events(d.sn, day)));
+      const events = lists
+        .flatMap((r, i) => (r.status === "fulfilled" ? r.value.map((e) => ({ sn: cams[i].sn, ...e })) : []))
+        .sort((a, b) => b.start.localeCompare(a.start));
+      return json(res, 200, { date: day, events });
+    }
     const clipM = p.match(/^\/api\/devices\/([A-Za-z0-9_-]+)\/events\/(\d+)\/video$/);
     if (clipM && req.method === "GET") {
       requireClient();
@@ -785,6 +796,14 @@ const server = http.createServer(async (req, res) => {
       const insp = await requireClient().inspectDevice(rawM[1]);
       noteRawParams(rawM[1], Object.fromEntries((insp.params ?? []).map((x) => [String(x.paramType), x.value])), "read");
       return json(res, 200, { changes: rawChanges.get(rawM[1]) ?? [], known: Object.fromEntries(rawParams.get(`${rawM[1]}|read`) ?? []) });
+    }
+
+    // The picture of the camera's latest event, as the eufy app's device list shows it.
+    const thumbM = p.match(/^\/api\/devices\/([A-Za-z0-9_-]+)\/thumb$/);
+    if (thumbM && req.method === "GET") {
+      const { jpeg, at } = await playback.latestThumb(thumbM[1]);
+      res.writeHead(200, { "content-type": "image/jpeg", "cache-control": "no-store", ...(at ? { "x-event-time": at } : {}) });
+      return res.end(jpeg);
     }
 
     const rtspUrl = p.match(/^\/api\/devices\/([A-Za-z0-9_-]+)\/rtsp-url$/);
