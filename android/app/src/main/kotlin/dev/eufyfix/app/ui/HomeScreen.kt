@@ -64,15 +64,44 @@ import dev.eufyfix.core.api.Device
 import dev.eufyfix.core.api.DeviceKind
 import dev.eufyfix.core.api.RecordedEvent
 import java.time.LocalDate
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.mutableStateOf
+import kotlinx.coroutines.launch
+import androidx.compose.ui.zIndex
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 
 private val WIRED_MODELS = setOf("T8172", "T8600")
 
 @Composable
 fun HomeScreen(model: AppModel, onOpen: (sn: String, tab: String, event: RecordedEvent?) -> Unit, onSettings: () -> Unit) {
     val state by model.home.collectAsStateWithLifecycle()
+    // Camera order: press and hold a card, then drag it. Saved on this phone; cameras added later go last.
+    val gridState = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
+    val order = remember { androidx.compose.runtime.mutableStateListOf<String>().apply { addAll(model.settings.cameraOrder) } }
+    val cams = remember(state.cameras, order.toList()) {
+        state.cameras.sortedWith(compareBy<Device>({ order.indexOf(it.sn).let { i -> if (i < 0) Int.MAX_VALUE else i } }, { it.name.lowercase() }))
+    }
+    val currentCams by androidx.compose.runtime.rememberUpdatedState(cams)
+    var dragging by remember { mutableStateOf<String?>(null) }
+    var dragOffset by remember { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val haptics = androidx.compose.ui.platform.LocalHapticFeedback.current
+    fun move(from: String, to: String) {
+        val list = currentCams.map { it.sn }.toMutableList()
+        val i = list.indexOf(from)
+        val j = list.indexOf(to)
+        if (i < 0 || j < 0) return
+        list.add(j, list.removeAt(i))
+        order.clear()
+        order.addAll(list)
+    }
     Column(Modifier.fillMaxSize().background(C.bg).windowInsetsPadding(WindowInsets.safeDrawing)) {
         TopBar(onRefresh = model::refresh, onSettings = onSettings)
         LazyVerticalGrid(
+            state = gridState,
             columns = GridCells.Adaptive(minSize = 300.dp),
             contentPadding = PaddingValues(16.dp),
             horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -93,14 +122,77 @@ fun HomeScreen(model: AppModel, onOpen: (sn: String, tab: String, event: Recorde
             if (state.loading && state.cameras.isEmpty()) {
                 items(4, key = { "skel$it" }) { SkeletonCard() }
             }
-            items(state.cameras, key = { it.sn }) { d ->
-                CameraCard(
-                    d,
-                    state.pictures[d.sn],
-                    noPicture = d.sn in state.noPicture,
-                    onOpen = { tab -> onOpen(d.sn, tab, null) },
-                    onSnapshot = { model.snapshot(d.sn) },
-                )
+            items(cams, key = { it.sn }) { d ->
+                val isDragged = dragging == d.sn
+                Box(
+                    Modifier
+                        .then(if (isDragged) Modifier else Modifier.animateItem())
+                        .zIndex(if (isDragged) 1f else 0f)
+                        .graphicsLayer {
+                            if (isDragged) {
+                                translationX = dragOffset.x
+                                translationY = dragOffset.y
+                                scaleX = 1.03f
+                                scaleY = 1.03f
+                                shadowElevation = 28f
+                            }
+                        }
+                        .pointerInput(d.sn) {
+                            detectDragGesturesAfterLongPress(
+                                onDragStart = {
+                                    haptics.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+                                    dragging = d.sn
+                                    dragOffset = androidx.compose.ui.geometry.Offset.Zero
+                                },
+                                onDrag = { change, amount ->
+                                    change.consume()
+                                    dragOffset += amount
+                                    val info = gridState.layoutInfo.visibleItemsInfo
+                                    val me = info.firstOrNull { it.key == d.sn }
+                                    if (me != null) {
+                                        val cx = me.offset.x + me.size.width / 2f + dragOffset.x
+                                        val cy = me.offset.y + me.size.height / 2f + dragOffset.y
+                                        val keys = currentCams.map { it.sn }
+                                        val over = info.firstOrNull {
+                                            it.key != d.sn && it.key in keys &&
+                                                cx >= it.offset.x && cx <= it.offset.x + it.size.width && cy >= it.offset.y && cy <= it.offset.y + it.size.height
+                                        }
+                                        if (over != null) {
+                                            // Takes the other card's place; stays under the finger meanwhile.
+                                            dragOffset -= androidx.compose.ui.geometry.Offset((over.offset.x - me.offset.x).toFloat(), (over.offset.y - me.offset.y).toFloat())
+                                            move(d.sn, over.key as String)
+                                        }
+                                        // Near the top or bottom edge: scroll the list along.
+                                        val edge = 140f
+                                        val end = gridState.layoutInfo.viewportEndOffset
+                                        val dy = when { cy < edge -> -24f; cy > end - edge -> 24f; else -> 0f }
+                                        if (dy != 0f) scope.launch {
+                                            val used = gridState.scrollBy(dy)
+                                            dragOffset += androidx.compose.ui.geometry.Offset(0f, used)
+                                        }
+                                    }
+                                },
+                                onDragEnd = {
+                                    dragging = null
+                                    dragOffset = androidx.compose.ui.geometry.Offset.Zero
+                                    model.settings.cameraOrder = currentCams.map { it.sn }
+                                },
+                                onDragCancel = {
+                                    dragging = null
+                                    dragOffset = androidx.compose.ui.geometry.Offset.Zero
+                                    model.settings.cameraOrder = currentCams.map { it.sn }
+                                },
+                            )
+                        },
+                ) {
+                    CameraCard(
+                        d,
+                        state.pictures[d.sn],
+                        noPicture = d.sn in state.noPicture,
+                        onOpen = { tab -> onOpen(d.sn, tab, null) },
+                        onSnapshot = { model.snapshot(d.sn) },
+                    )
+                }
             }
             if (state.cameras.isNotEmpty()) item(span = { GridItemSpan(maxLineSpan) }, key = "today") {
                 TodayFeed(state.activity, state.activityError, model) { e -> onOpen(e.sn, "playback", e) }

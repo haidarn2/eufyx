@@ -295,4 +295,9 @@ class Settings(context: Context) {
     var playbackSpeed: Int
         get() = prefs.getInt("pbSpeed", 1)
         set(v) = prefs.edit().putInt("pbSpeed", v).apply()
+
+    /** The home screen's camera order (serial numbers), as arranged by dragging; empty = by name. */
+    var cameraOrder: List<String>
+        get() = prefs.getString("cameraOrder", "")?.split(',')?.filter { it.isNotBlank() } ?: emptyList()
+        set(v) = prefs.edit().putString("cameraOrder", v.joinToString(",")).apply()
 }
