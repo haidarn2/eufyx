@@ -124,7 +124,6 @@ fun PlayerScreen(model: AppModel, sn: String, startTab: String, event: RecordedE
                 if (chrome) {
                     Row(
                         Modifier.align(Alignment.TopStart).fillMaxWidth()
-                            .background(androidx.compose.ui.graphics.Brush.verticalGradient(listOf(Color(0xB0000000), Color.Transparent)))
                             .windowInsetsPadding(WindowInsets.displayCutout).padding(top = 6.dp).height(52.dp).padding(horizontal = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
