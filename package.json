@@ -6,7 +6,7 @@
   "type": "module",
   "scripts": {
     "start": "node --env-file-if-exists=.env server.mjs",
-    "check": "node --check server.mjs && node --check lib/mp4-codecs.mjs && node --check lib/fmp4-video-only.mjs && node --check lib/playback.mjs && node --check lib/continuous.mjs && node --check public/app.js"
+    "check": "node --check server.mjs && node --check lib/mp4-codecs.mjs && node --check lib/fmp4-video-only.mjs && node --check lib/playback.mjs && node --check lib/continuous.mjs && node --check public/app.js && node --check public/timeline.js"
   },
   "dependencies": {
     "@mega-yfue/eufy-sdk": "0.6.0",

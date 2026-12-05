@@ -90,12 +90,22 @@ Tracking switches and calibration (from eufy's T8172 plugin):
   waits up to 70 s for the camera's 1351 notify; `error_info === -503` is the plugin's "done". Moves are
   blocked while it runs.
 
-### Playback (event recordings on the HomeBase)
+### Playback (24/7 and event recordings on the HomeBase)
 
-The player's **Playback** tab shows a day's recordings for the camera on a 24 h timeline: scroll to zoom,
-drag to pan, click a bar (or a time chip) to play it. **Auto-play next** runs through the day like the
-app, and the next clip is fetched in the background. The lens-view picker applies to recordings too. The
-live stream stops while you're in Playback, so the two don't compete for the camera's Wi-Fi.
+The player's **Playback** tab is a transport bar, a day timeline and the day's events:
+- **Timeline** (`public/timeline.js`, canvas). The tinted band with a line along its foot is 24/7 footage,
+  blue marks are events, and later today is hatched. Scroll or pinch to zoom (it glides). Swipe or drag to
+  pan, and a fling keeps moving. Click anywhere to play from that moment; an event plays from 2 s before
+  it. **Drag the playhead to scrub**: the picture follows the drag and playback resumes where you let go.
+  Zoom presets are 24h / 6h / 1h / 10m. All times use a 12-hour clock.
+- **Transport**: play/pause (Space), back/forward 10 s (← / →, Shift for 1 min), speed 1× 2× 4× 8× 16×
+  ([ / ]), sound (M). The clock shows the recorded time of the frame on screen.
+- **Days**: ‹ › and the date button. Each day's data is cached, so going back to one is instant. Today
+  refreshes every minute.
+- **Event chips** jump to each event. The chip of the event under the playhead lights up.
+- Cameras without 24/7 play events as clips, and **Auto-play next** runs through the day.
+- The lens-view picker applies to recordings too. The live stream stops while you're in Playback, so the
+  two don't compete for the camera's Wi-Fi.
 
 How it works (`lib/playback.mjs`):
 - **List**: the station's event album query, which is what the eufy app's event list uses: a
@@ -113,25 +123,37 @@ How it works (`lib/playback.mjs`):
   are cached in `.playback-cache/` (gitignored; up to 1.5 GB / 7 days, oldest first) and served with
   Range support for seeking.
 
-**24/7 (continuous) recording** (`lib/continuous.mjs`). When the camera records 24/7 (the S4 here), the
-timeline gets a thin band under the events showing which hours have footage. Clicking anywhere on the band
-plays from that moment; clicking an event plays the 24/7 recording from 2 s before it. The time chips
-still play the event clip. Controls: Pause/Play (space), −30 s / +30 s (← / →), Unmute.
+**24/7 (continuous) recording** (`lib/continuous.mjs`, `WS /ws/playback`):
 - **Ranges**: 1700 wrapper, `commandType` **6000** `{begin_time, end_time, device_sn, sensor_id:0}` (unix
   seconds). The answer is a 1351 notify `{cmd:6000, payload:{videos:[{start_time, stop_time}]}}`.
-- **Stream**: 1700 / **6001** `{play_type:0, cmd:0, begin_time, device_sn, file_path:"", play_speed:1,
-  session_id:125, index:0, sensor_id:0, key:null}`. Frames arrive on **channel 101** (1300 video with the
-  22-byte header and clear Annex-B; 1301 audio, 16-byte header plus ADTS). The 6-byte stamp at byte 14 is
-  epoch ms, so the page shows the real recorded time. The first frame arrives in ~1.2–1.7 s. Resolution
-  follows the recording (960×1080 substream or 2688×3040 full).
-- **Pacing**: the HomeBase sends ~1.5–2× real time. The server queues frames and releases them on their own
-  clock, into the same frames-mode format as low-latency live, so the page reuses `FramePlayer`. 6001
-  `cmd:3` pauses the feed, but nothing resumes it (tried 0, 2, 3, 4, 5, 6). Throttling therefore uses
-  stop (`cmd:1`) and start instead. At 45 s queued, the server cuts the queue back to its last keyframe and
-  stops the feed. At 15 s it restarts 2 s before that keyframe and skips to it. Joins are seamless (150 s
-  soak: two refills, largest frame step 173 ms). Pause in the page just holds releases.
-- **Jumps** open a new socket; frames still in flight from the old stream are filtered out. The HomeBase
-  serves one 24/7 playback at a time; a new one replaces the old.
+- **Stream**: 1700 / **6001** `{play_type:0, cmd:0, begin_time, device_sn, file_path:"", play_speed,
+  session_id:125, index:0, sensor_id:0, key:null}`. It starts at the first keyframe at or after
+  `begin_time`. Frames arrive on **channel 101**: 1300 video with the 22-byte header and clear Annex-B, and
+  1301 audio with a 16-byte header plus ADTS. The 6-byte stamp at byte 14 is epoch ms, so the page shows the
+  real recorded time. Resolution follows the recording (960×1080 substream or 2688×3040 full).
+- **`play_speed` is the feed rate, not the playback speed**:
+
+  | `play_speed` | What the HomeBase sends |
+  | --- | --- |
+  | 1 | about 2× real time, with audio |
+  | 2–4 | every frame, no audio, about 300× real time (45 s of footage in ~150 ms) |
+  | 8 or more | keyframes only (one per ~3.4 s of footage), about 300× real time |
+
+  The server uses the fast feed by default, which gives a first frame ~0.3–0.6 s after a click. It switches
+  to the audio feed when you unmute at 1×, and uses the keyframe feed for 16×. A feed change continues from
+  a keyframe just ahead, so it's seamless.
+- **Pacing**: the server queues frames and releases them on the recording's clock × speed, into the
+  frames-mode format of low-latency live, so the page reuses `FramePlayer`. Each frame is stamped with its
+  release time, so the page paces it like live whatever the speed, pause or seek.
+- **Throttling**: 6001 `cmd:3` pauses the feed, but nothing resumes it (tried 0, 2, 3, 4, 5, 6). So when the
+  queue gets far ahead, the server cuts it at its last keyframe and stops the feed (`cmd:1`). When the queue
+  runs low it restarts 2 s early and skips to that keyframe. The 150 s soak showed no visible join.
+- **Seeking happens in one socket** (`{type:"seek", t, hold}`). Inside the buffer or the last 45 s of
+  played footage it's instant: ~20–75 ms to a picture. Otherwise the feed restarts (~0.4–0.7 s). Frames
+  still in flight from the old feed are filtered out. `hold` shows one frame and stays paused; that's how
+  scrub previews work. The HomeBase serves one 24/7 playback at a time, so a new one replaces the old.
+- Measured with `tools/pb247-controls.cjs`: speeds hold 4.00×, 7.96× and 16.06×, and the audio feed starts
+  within ~2 s of unmuting.
 - Not done yet: event thumbnails (rows name a `snapshort.jpg` on the drive, but the SDK only reads station
   images on a T9000).
 
@@ -161,5 +183,5 @@ reads), for identifying settings the SDK doesn't name.
 | `GET /api/devices/:sn/raw-changes` | raw param change log |
 | `WS /ws/live?sn=…` | JSON `init` (codecs) then binary fMP4 |
 | `WS /ws/live?sn=…&mode=frames` | low-latency live: JSON `config` then binary frames (16-byte header + access unit) |
-| `WS /ws/playback?sn=…&t=<unix s>` | 24/7 recording from `t`, same frame format (bytes 8–15 = recorded time); send `{type:"pause"}` / `{type:"resume"}` |
+| `WS /ws/playback?sn=…&t=<unix s>[&speed=1\|2\|4\|8\|16][&audio=1]` | 24/7 recording from `t`, same frame format (bytes 8–15 = recorded time). Send `{type:"seek",t:<epoch ms>,hold}`, `{type:"speed",value}`, `{type:"audio",on}`, `{type:"pause"}` / `{type:"resume"}`; receives `config`, `flush` (before a seek's first frame), `ended`, `error` |
 | `WS /ws/events` | auth / push / device events |

@@ -1,5 +1,7 @@
 // eufy-fix web UI — talks only to the local server (REST + two WebSockets).
 
+import { Timeline, clock12, DAY } from "./timeline.js";
+
 const $ = (sel) => document.querySelector(sel);
 const wsUrl = (p) => `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${p}`;
 
@@ -207,7 +209,7 @@ function onDeviceEvent({ ts, event }) {
   const dev = devicesBySn.get(sn);
   const li = document.createElement("li");
   const time = document.createElement("time");
-  time.textContent = new Date(ts).toLocaleTimeString();
+  time.textContent = new Date(ts).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", second: "2-digit", hour12: true });
   li.append(time, `${event.eventName}${dev ? ` — ${dev.name}` : sn ? ` — ${sn}` : ""}`);
   li.title = JSON.stringify(event, null, 1);
   const list = $("#events");
@@ -443,7 +445,10 @@ class FramePlayer {
     this.onStatus = onStatus;
   }
 
-  /** `playback: {t}` streams the HomeBase's 24/7 recording from unix second `t` instead of live. */
+  /**
+   * `playback: {t, speed, audio}` streams the HomeBase's 24/7 recording from unix second `t` instead of live;
+   * then seek() / setSpeed() / setAudio() / pause() / resume() steer it without reconnecting.
+   */
   start(sn, { playback = null } = {}) {
     this.stop();
     this.playback = playback;
@@ -461,7 +466,7 @@ class FramePlayer {
     this.onStatus(playback ? "asking the HomeBase for footage…" : "connecting to camera…");
 
     const path = playback
-      ? `/ws/playback?sn=${encodeURIComponent(sn)}&t=${Math.floor(playback.t)}`
+      ? `/ws/playback?sn=${encodeURIComponent(sn)}&t=${Math.floor(playback.t)}&speed=${playback.speed ?? 1}&audio=${playback.audio ? 1 : 0}`
       : `/ws/live?mode=frames&sn=${encodeURIComponent(sn)}`;
     const ws = (this.ws = new WebSocket(wsUrl(path)));
     ws.binaryType = "arraybuffer";
@@ -498,6 +503,16 @@ class FramePlayer {
       this.serverStartupMs = msg.startupMs;
     } else if (msg.type === "error") {
       this.fail(`camera error: ${msg.error}${msg.stage ? ` (${msg.stage})` : ""}`);
+    } else if (msg.type === "flush") {
+      // A seek: drop decoded and in-flight frames of the old position; the next frame is a keyframe.
+      for (const f of this.queue) f.close();
+      this.queue = [];
+      if (this.decoderConfig) this.makeDecoder();
+      this.base = null;
+      this.lateness = [];
+      this.audioNext = 0;
+      this.position = null;
+      this.onFlush?.();
     } else if (msg.type === "ended") {
       this.ended = true;
       this.onStatus(this.playback ? "end of the recording" : "stream ended");
@@ -505,11 +520,32 @@ class FramePlayer {
     }
   }
 
+  send(msg) {
+    if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(msg));
+  }
+
+  /** Playback: jump to recorded time `ms` (epoch ms). `hold` shows that frame and stays paused (scrubbing). */
+  seek(ms, hold = false) {
+    this.send({ type: "seek", t: Math.floor(ms), hold });
+  }
+
+  setSpeed(v) {
+    this.playback && (this.playback.speed = v);
+    this.send({ type: "speed", value: v });
+  }
+
+  /** Playback sound: the server switches to the HomeBase's audio feed (1× only). */
+  setAudio(on) {
+    this.setMuted(!on);
+    this.playback && (this.playback.audio = on);
+    this.send({ type: "audio", on });
+  }
+
   /** Playback only: hold the picture (the server stops releasing frames) and carry on later. */
   pause() {
     if (!this.playback || this.paused) return;
     this.paused = true;
-    if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify({ type: "pause" }));
+    this.send({ type: "pause" });
     this.audioCtx?.suspend();
     this.updateStatus();
   }
@@ -519,7 +555,7 @@ class FramePlayer {
     this.paused = false;
     this.base = null; // arrival vs. recorded clock restarts after the pause
     this.lateness = [];
-    if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify({ type: "resume" }));
+    this.send({ type: "resume" });
     this.audioCtx?.resume();
     this.audioNext = 0;
     this.updateStatus();
@@ -600,7 +636,7 @@ class FramePlayer {
   }
 
   render() {
-    if (this.paused || !this.queue.length || this.base === null) return;
+    if (!this.queue.length || this.base === null) return;
     // Allowance follows the 95th percentile of recent lateness, eased so it doesn't twitch.
     if (this.lateness.length > 10) {
       const s = [...this.lateness].sort((a, b) => a - b);
@@ -1266,194 +1302,172 @@ document.addEventListener("keydown", (e) => {
 });
 
 // ------------------------------------------------------------------------------------------
-// Playback: a day's event recordings on a zoomable 24 h timeline, played from the HomeBase
+// Playback: a day on a timeline. 24/7 footage streams from any moment (lib/continuous.mjs); cameras
+// without it play their event recordings as clips.
 // ------------------------------------------------------------------------------------------
 
-const DAY = 86400;
 const pad2 = (n) => String(n).padStart(2, "0");
-const hms = (s, secs = true) => `${pad2(Math.floor(s / 3600))}:${pad2(Math.floor((s % 3600) / 60))}${secs ? `:${pad2(Math.floor(s % 60))}` : ""}`;
-const clock = (ms) => {
-  const d = new Date(ms);
-  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
-};
 const isoDay = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+const dayStartOf = (iso) => new Date(`${iso}T00:00:00`).getTime() / 1000;
+/** 12-hour wall clock for an epoch-ms time. */
+const clockOf = (ms, seconds = true) => {
+  const d = new Date(ms);
+  return clock12(d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds(), { seconds });
+};
+const dateLabel = (iso) => {
+  const today = isoDay(new Date());
+  const y = new Date();
+  y.setDate(y.getDate() - 1);
+  if (iso === today) return "Today";
+  if (iso === isoDay(y)) return "Yesterday";
+  return new Date(`${iso}T12:00:00`).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
+};
+const PB_SPEEDS = [1, 2, 4, 8, 16];
 
 const pb = {
   sn: null,
-  day: null, // "YYYY-MM-DD"
+  day: null, // "YYYY-MM-DD" on the timeline
   events: [],
-  ranges: [], // 24/7 footage on this day, [startSec, endSec] of day
-  current: null, // event being played
-  cont: null, // 24/7 playback: {t (unix s it started at), pos (epoch ms on screen)}
-  view: [0, DAY], // visible window, seconds of day
-  pan: null,
+  ranges: [], // 24/7 footage, [startSec, endSec] of the day
+  mode: null, // null | "cont" (24/7 stream) | "clip" (event MP4)
+  clip: null, // the event playing as a clip, with its dayStart
+  speed: 1,
+  sound: false,
+  target: null, // epoch ms a seek is heading to, until its first frame shows
+  awaitFlush: false,
+  cache: new Map(), // "sn|day" → {events, ranges, at}
   loadSeq: 0,
+  loadedAt: 0,
+  tl: null,
+  raf: 0,
+  lastClock: "",
+  lastNowAt: 0,
+  scrubTimer: 0,
+  lastScrubAt: 0,
+
+  init() {
+    this.tl = new Timeline($("#pb-tl"), {
+      onSeek: (sec, ev) => this.clickAt(sec, ev),
+      onScrub: (sec) => this.scrub(sec),
+      onScrubEnd: (sec) => this.scrubEnd(sec),
+    });
+    try {
+      const s = Number(localStorage.getItem("eufy-fix.pb-speed"));
+      if (PB_SPEEDS.includes(s)) this.speed = s;
+    } catch {}
+    this.syncButtons();
+  },
 
   open(sn) {
+    this.stop();
     this.sn = sn;
-    this.current = null;
     this.events = [];
+    this.ranges = [];
+    this.day = isoDay(new Date());
     setTab("live");
   },
 
   close() {
+    this.stop();
     this.sn = null;
-    this.stopVideo();
+    cancelAnimationFrame(this.raf);
+    this.raf = 0;
   },
 
   msg(t) {
     $("#pb-msg").textContent = t;
   },
 
-  stopVideo() {
-    this.stopClip();
-    this.stopCont();
-  },
-
-  stopClip() {
-    const v = $("#pb-video");
-    v.pause();
-    v.removeAttribute("src");
-    v.load();
-  },
-
-  stopCont() {
-    if (!this.cont) return;
-    this.cont = null;
-    frames.onPosition = frames.onEnded = null;
-    frames.stop();
-    $("#player-canvas").hidden = true;
-    $("#player-status").textContent = "";
-    $("#pb-cc").hidden = true;
-    if (playerTab === "playback") $("#pb-video").hidden = false;
-  },
-
   dayStart() {
-    return new Date(`${this.day}T00:00:00`).getTime() / 1000;
+    return dayStartOf(this.day);
+  },
+
+  isToday() {
+    return this.day === isoDay(new Date());
   },
 
   covered(sec) {
     return this.ranges.some(([a, b]) => sec >= a && sec < b);
   },
 
-  async loadRanges(sn, day, seq) {
+  // ---- day + data -----------------------------------------------------------------------
+
+  show() {
+    this.day ??= isoDay(new Date());
+    this.renderDay();
+    this.loadDay();
+    if (!this.raf) this.loop();
+  },
+
+  setDay(iso) {
+    if (iso > isoDay(new Date())) return;
+    this.day = iso;
+    this.renderDay();
+    this.tl.setView(0, DAY, false);
+    this.loadDay();
+  },
+
+  renderDay() {
+    const today = this.isToday();
+    $("#pb-date-label").textContent = dateLabel(this.day);
+    $("#pb-date").value = this.day;
+    $("#pb-date").max = isoDay(new Date());
+    $("#pb-next-day").disabled = today;
+    $("#pb-today").hidden = today;
+  },
+
+  /** Load a day's events and 24/7 ranges: instantly from cache, then fresh from the HomeBase. */
+  async loadDay({ quiet = false } = {}) {
+    const sn = this.sn;
+    const day = this.day;
+    const seq = ++this.loadSeq;
+    const key = `${sn}|${day}`;
+    const hit = this.cache.get(key);
+    const today = this.isToday();
+    const nowSec = today ? Date.now() / 1000 - this.dayStart() : null;
+    this.loadedAt = Date.now();
+    this.events = hit?.events ?? (quiet ? this.events : []);
+    this.ranges = hit?.ranges ?? (quiet ? this.ranges : []);
+    this.tl.setData({ events: this.events, ranges: this.ranges, now: nowSec, loading: !hit && !quiet });
+    this.renderList();
+    this.updateCount();
+    if (!quiet) this.msg("");
+    if (hit && (!today || Date.now() - hit.at < 60_000)) return;
+
+    const stale = () => seq !== this.loadSeq || sn !== this.sn || day !== this.day;
+    const entry = { events: hit?.events ?? [], ranges: hit?.ranges ?? [], at: Date.now() };
     const from = this.dayStart();
     const to = Math.min(from + DAY, Math.floor(Date.now() / 1000));
-    if (to <= from) return;
-    try {
-      const r = await api(`/api/devices/${sn}/continuous?from=${from}&to=${to}`);
-      if (seq !== this.loadSeq || sn !== this.sn || day !== this.day) return;
-      this.ranges = r.ranges.map((x) => [Math.max(0, x.start - from), Math.min(DAY, x.end - from)]).filter(([a, b]) => b > a);
-      this.render();
+    const evP = api(`/api/devices/${sn}/events?date=${day.replaceAll("-", "")}`).then((r) => {
+      entry.events = r.events;
+      if (stale()) return;
+      this.events = r.events;
+      this.tl.setData({ events: this.events });
+      this.renderList();
       this.updateCount();
-      if (this.ranges.length && !this.events.length) this.msg("");
-    } catch {} // no 24/7 on this camera (or the HomeBase didn't answer): events only
+    });
+    const rgP = (to > from ? api(`/api/devices/${sn}/continuous?from=${from}&to=${to}`) : Promise.resolve({ ranges: [] })).then((r) => {
+      entry.ranges = r.ranges.map((x) => [Math.max(0, x.start - from), Math.min(DAY, x.end - from)]).filter(([a, b]) => b > a);
+      if (stale()) return;
+      this.ranges = entry.ranges;
+      this.tl.setData({ ranges: this.ranges });
+      this.updateCount();
+    });
+    const [ev, rg] = await Promise.allSettled([evP, rgP]);
+    if (stale()) return;
+    this.tl.setData({ loading: false });
+    if (ev.status === "fulfilled" || rg.status === "fulfilled") this.cache.set(key, entry);
+    if (ev.status === "rejected" && rg.status === "rejected") this.msg(`Couldn't load this day: ${ev.reason?.message ?? ev.reason}`);
+    else if (!quiet && !this.events.length && !this.ranges.length) this.msg("Nothing recorded on this day.");
   },
 
   updateCount() {
     const n = this.events.length;
     const cov = this.ranges.reduce((t, [a, b]) => t + b - a, 0);
-    $("#pb-count").textContent =
-      `${n} recording${n === 1 ? "" : "s"}` + (cov ? ` · 24/7 ${cov >= 3600 ? `${(cov / 3600).toFixed(1)} h` : `${Math.round(cov / 60)} min`}` : "");
-  },
-
-  async show() {
-    if (!this.day) this.day = isoDay(new Date());
-    $("#pb-date").value = this.day;
-    $("#pb-date").max = isoDay(new Date());
-    await this.loadDay();
-  },
-
-  async loadDay() {
-    const sn = this.sn;
-    const day = this.day;
-    const seq = ++this.loadSeq;
-    $("#pb-count").textContent = "loading…";
-    this.msg("");
-    this.ranges = [];
-    this.loadRanges(sn, day, seq);
-    try {
-      const r = await api(`/api/devices/${sn}/events?date=${day.replaceAll("-", "")}`);
-      if (seq !== this.loadSeq || sn !== this.sn) return;
-      this.events = r.events;
-      this.updateCount();
-      // Frame the day's recordings (with an hour of margin), or the whole day when there are none.
-      if (r.events.length) {
-        const a = Math.max(0, r.events[0].startSec - 3600);
-        const b = Math.min(DAY, r.events.at(-1).endSec + 3600);
-        this.view = [a, Math.max(b, a + 3 * 3600)];
-      } else this.view = [0, DAY];
-      if (!r.events.length && !this.ranges.length) this.msg("No event recordings for this camera on this day.");
-      this.render();
-      this.renderList();
-    } catch (e) {
-      if (seq === this.loadSeq) {
-        $("#pb-count").textContent = "";
-        this.msg(`Couldn't load recordings: ${e.message}`);
-      }
-    }
-  },
-
-  // ---- timeline -------------------------------------------------------------------------
-
-  x(sec) {
-    const [a, b] = this.view;
-    return ((sec - a) / (b - a)) * 100;
-  },
-
-  secAt(clientX) {
-    const r = $("#pb-timeline").getBoundingClientRect();
-    const [a, b] = this.view;
-    return a + ((clientX - r.left) / r.width) * (b - a);
-  },
-
-  render() {
-    const [a, b] = this.view;
-    const span = b - a;
-    // Tick spacing: the smallest "nice" step giving at most ~12 labels.
-    const steps = [60, 300, 600, 900, 1800, 3600, 7200, 10800, 21600];
-    const step = steps.find((s) => span / s <= 12) ?? 21600;
-    const ticks = [];
-    for (let t = Math.ceil(a / step) * step; t <= b; t += step) {
-      ticks.push(`<div class="pb-tick${t % 3600 === 0 ? " major" : ""}" style="left:${this.x(t)}%"><span>${hms(t, false)}</span></div>`);
-    }
-    $("#pb-ticks").innerHTML = ticks.join("");
-    $("#pb-cont").innerHTML = this.ranges
-      .filter(([s, e]) => e >= a && s <= b)
-      .map(([s, e]) => `<div style="left:${this.x(s)}%;width:${Math.max(this.x(e) - this.x(s), 0.2)}%"></div>`)
-      .join("");
-    $("#pb-events").innerHTML = this.events
-      .filter((e) => e.endSec >= a && e.startSec <= b)
-      .map((e) => {
-        const left = this.x(e.startSec);
-        const width = Math.max(this.x(e.endSec) - left, 0);
-        const cls = `pb-ev${e.cached ? " cached" : ""}${this.current?.id === e.id ? " current" : ""}`;
-        return `<div class="${cls}" style="left:${left}%;width:${width}%"></div>`;
-      })
-      .join("");
-    this.renderCursor();
-  },
-
-  renderCursor() {
-    const c = $("#pb-cursor");
-    const v = $("#pb-video");
-    let s;
-    if (this.cont) {
-      if (!this.cont.pos) return (c.hidden = true);
-      s = this.cont.pos / 1000 - this.dayStart();
-      // Follow the playhead when it runs off the right edge.
-      const [a, b] = this.view;
-      if (s > b && s < DAY && !this.pan) {
-        const span = b - a;
-        const na = Math.min(Math.max(0, s - span * 0.25), DAY - span);
-        this.view = [na, na + span];
-        return this.render();
-      }
-    } else if (!this.current || !v.src) return (c.hidden = true);
-    else s = this.current.startSec + (v.currentTime || 0);
-    const [a, b] = this.view;
-    c.hidden = s < a || s > b;
-    c.style.left = `${this.x(s)}%`;
+    const parts = [`${n} event${n === 1 ? "" : "s"}`];
+    if (cov) parts.push(cov >= DAY - 120 ? "24/7 all day" : `24/7 ${cov >= 3600 ? `${(cov / 3600).toFixed(1)} h` : `${Math.max(1, Math.round(cov / 60))} min`}`);
+    $("#pb-count").textContent = parts.join(" · ");
+    $("#pb-autonext-wrap").hidden = !!this.ranges.length || !n;
   },
 
   renderList() {
@@ -1461,130 +1475,291 @@ const pb = {
     list.innerHTML = "";
     for (const e of [...this.events].reverse()) {
       const b = document.createElement("button");
-      b.className = `pb-chip${this.current?.id === e.id ? " current" : ""}`;
+      b.className = "pb-chip";
       b.dataset.id = e.id;
-      b.innerHTML = `${e.start.slice(11)}<span class="dur">${Math.max(1, e.endSec - e.startSec)}s</span>`;
-      b.addEventListener("click", () => this.play(e));
+      b.innerHTML = `${clock12(e.startSec)}<span class="dur">${Math.max(1, e.endSec - e.startSec)}s</span>`;
+      b.addEventListener("click", () => this.playEvent(e));
       list.append(b);
     }
+    this.markChip(this.currentEventId, true);
   },
 
-  zoom(factor, centerSec) {
-    const [a, b] = this.view;
-    const c = centerSec ?? (a + b) / 2;
-    let span = Math.min(DAY, Math.max(120, (b - a) * factor));
-    let na = c - ((c - a) / (b - a)) * span;
-    na = Math.min(Math.max(0, na), DAY - span);
-    this.view = [na, na + span];
-    this.render();
-  },
-
-  // The recording under the pointer, or the nearest one within a few pixels.
-  eventAt(clientX) {
-    const s = this.secAt(clientX);
-    const r = $("#pb-timeline").getBoundingClientRect();
-    const tol = (6 / r.width) * (this.view[1] - this.view[0]);
-    let best = null;
-    let bestD = Infinity;
-    for (const e of this.events) {
-      const d = s < e.startSec ? e.startSec - s : s > e.endSec ? s - e.endSec : 0;
-      if (d < bestD) [best, bestD] = [e, d];
+  markChip(id, force = false) {
+    if (id === this.markedChip && !force) return;
+    this.markedChip = id;
+    for (const c of document.querySelectorAll("#pb-list .pb-chip.current")) c.classList.remove("current");
+    const c = id && document.querySelector(`#pb-list [data-id="${id}"]`);
+    if (c) {
+      c.classList.add("current");
+      c.scrollIntoView({ block: "nearest", inline: "nearest" });
     }
-    return bestD <= tol ? best : null;
   },
 
-  // ---- playing --------------------------------------------------------------------------
+  // ---- where we are -----------------------------------------------------------------------
 
-  /** Play the 24/7 recording from `sec` (seconds into this day). */
-  playAt(sec) {
-    if (!frames) return this.msg("24/7 playback needs a browser with WebCodecs (Chrome or Edge).");
-    const t = Math.floor(this.dayStart() + Math.max(0, sec));
-    if (t > Date.now() / 1000 - 5) return this.msg("That moment hasn't been recorded yet.");
+  /** Epoch ms of what's on screen (or where a seek is heading), null when nothing is playing. */
+  posMs() {
+    if (this.target !== null) return this.target;
+    if (this.mode === "cont") return frames.position ?? null;
+    if (this.mode === "clip" && this.clip) return (this.clip.dayStart + this.clip.startSec + ($("#pb-video").currentTime || 0)) * 1000;
+    return null;
+  },
+
+  isPlaying() {
+    if (this.mode === "cont") return !frames.paused && !frames.ended && !frames.failed;
+    if (this.mode === "clip") return !$("#pb-video").paused;
+    return false;
+  },
+
+  loop() {
+    this.raf = requestAnimationFrame(() => this.loop());
+    if ($("#pb").hidden) return;
+    const ms = this.posMs();
+    const sec = ms === null ? null : ms / 1000 - this.dayStart();
+    const inDay = sec !== null && sec >= 0 && sec < DAY;
+    const ev = inDay ? this.events.find((e) => sec >= e.startSec - 0.5 && sec <= e.endSec + 0.5) : null;
+    this.currentEventId = ev?.id ?? null;
+    this.tl.setPlayhead(inDay ? sec : null, this.currentEventId);
+    this.markChip(this.currentEventId);
+
+    const time = ms === null ? "—" : clockOf(ms);
+    const sub =
+      ms === null
+        ? this.ranges.length || this.events.length
+          ? "Click the timeline to play"
+          : ""
+        : [
+            dateLabel(isoDay(new Date(ms))),
+            this.mode === "clip" ? "event clip" : "24/7",
+            this.speed !== 1 ? `${this.speed}×` : "",
+            this.target !== null ? "loading…" : !this.isPlaying() ? (this.mode === "cont" && frames.ended ? "ended" : "paused") : "",
+          ]
+            .filter(Boolean)
+            .join(" · ");
+    const key = time + sub;
+    if (key !== this.lastClock) {
+      this.lastClock = key;
+      $("#pb-time").textContent = time;
+      $("#pb-sub").textContent = sub;
+      this.syncButtons();
+    }
+    // Keep "now" and today's coverage current.
+    const now = Date.now();
+    if (this.isToday() && now - this.lastNowAt > 5000) {
+      this.lastNowAt = now;
+      this.tl.setData({ now: now / 1000 - this.dayStart() });
+      if (now - this.loadedAt > 60_000) this.loadDay({ quiet: true });
+    }
+  },
+
+  syncButtons() {
+    $("#pb-play").classList.toggle("playing", this.isPlaying());
+    $("#pb-mute").classList.toggle("muted-on", !this.sound);
+    for (const b of document.querySelectorAll("#pb-speed button")) b.classList.toggle("on", Number(b.dataset.speed) === this.speed);
+    const span = this.tl?.span();
+    for (const b of document.querySelectorAll("#pb-zoom button")) b.classList.toggle("on", !!span && Math.abs(Number(b.dataset.span) - span) / span < 0.05);
+  },
+
+  busy(on) {
+    clearTimeout(this.busyTimer);
+    $("#stage-busy").hidden = !on;
+    if (on) this.busyTimer = setTimeout(() => ($("#stage-busy").hidden = true), 10_000);
+  },
+
+  // ---- playing ----------------------------------------------------------------------------
+
+  clickAt(sec, ev) {
+    const at = ev ? Math.max(0, ev.startSec - 2) : sec;
+    if (frames && this.covered(ev ? ev.startSec : sec)) return this.seekTo((this.dayStart() + at) * 1000);
+    if (ev) return this.playClip(ev);
+    this.msg(this.isToday() && sec > Date.now() / 1000 - this.dayStart() ? "That hasn't happened yet." : `Nothing recorded at ${clock12(sec)}.`);
+  },
+
+  playEvent(e) {
+    if (frames && this.covered(e.startSec)) this.seekTo((this.dayStart() + Math.max(0, e.startSec - 2)) * 1000);
+    else this.playClip(e);
+  },
+
+  /** Play the 24/7 recording from epoch ms `ms`. `hold`: show that frame and stay paused (scrubbing). */
+  seekTo(ms, { hold = false } = {}) {
+    ms = Math.min(ms, Date.now() - 4000);
+    this.msg("");
+    this.target = ms;
+    this.busy(true);
+    const live = this.mode === "cont" && frames.ws?.readyState === WebSocket.OPEN && !frames.ended && !frames.failed;
+    if (live) {
+      this.awaitFlush = true;
+      frames.seek(ms, hold);
+    } else this.startCont(ms, hold);
+  },
+
+  startCont(ms, hold) {
     this.stopClip();
-    this.current = null;
+    this.mode = "cont";
     $("#pb-video").hidden = true;
     $("#player-canvas").hidden = false;
-    $("#pb-cc").hidden = false;
-    $("#pb-cc-play").textContent = "Pause";
-    $("#pb-cc-mute").textContent = "Unmute";
-    $("#pb-cc-time").textContent = clock(t * 1000);
-    this.cont = { t, pos: null };
-    frames.onPosition = (ms) => {
-      if (!this.cont) return;
-      this.cont.pos = ms;
-      const now = performance.now();
-      if (now - (this.cont.drawnAt ?? 0) < 200) return;
-      this.cont.drawnAt = now;
-      $("#pb-cc-time").textContent = clock(ms);
-      this.renderCursor();
+    this.awaitFlush = false;
+    frames.onFlush = () => (this.awaitFlush = false);
+    frames.onPosition = () => {
+      if (this.awaitFlush || this.target === null) return;
+      this.target = null;
+      this.busy(false);
     };
-    frames.onEnded = () => this.msg("Reached the end of the 24/7 recording.");
-    frames.start(this.sn, { playback: { t } });
-    this.msg("");
-    this.render();
-    this.renderList();
+    frames.onEnded = () => this.msg("Reached the end of the recording.");
+    frames.start(this.sn, { playback: { t: ms / 1000, speed: this.speed, audio: this.sound } });
+    if (this.sound) frames.setMuted(false);
+    if (hold) frames.seek(ms, true);
   },
 
-  /** Jump within the 24/7 recording by `delta` seconds from what's on screen. */
-  jump(delta) {
-    if (!this.cont) return;
-    const at = (this.cont.pos ?? this.cont.t * 1000) / 1000 - this.dayStart();
-    this.playAt(at + delta);
+  scrub(sec) {
+    const ms = (this.dayStart() + sec) * 1000;
+    clearTimeout(this.scrubTimer);
+    if (this.mode === "clip" && this.clip && this.clip.dayStart === this.dayStart() && sec >= this.clip.startSec && sec <= this.clip.endSec) {
+      $("#pb-video").currentTime = sec - this.clip.startSec;
+      return;
+    }
+    if (!frames || !this.covered(sec)) return;
+    // Previews at most every ~120 ms, plus one for where the drag stops.
+    const wait = 120 - (performance.now() - this.lastScrubAt);
+    if (wait > 0) {
+      this.scrubTimer = setTimeout(() => this.scrub(sec), wait);
+      return;
+    }
+    this.lastScrubAt = performance.now();
+    this.seekTo(ms, { hold: true });
   },
 
-  togglePause() {
-    if (!this.cont) return;
-    if (frames.paused) frames.resume();
-    else frames.pause();
-    $("#pb-cc-play").textContent = frames.paused ? "Play" : "Pause";
+  scrubEnd(sec) {
+    clearTimeout(this.scrubTimer);
+    if (sec === null) return;
+    if (this.mode === "clip" && this.clip && this.clip.dayStart === this.dayStart() && sec >= this.clip.startSec && sec <= this.clip.endSec) return;
+    if (frames && this.covered(sec)) return this.seekTo((this.dayStart() + sec) * 1000);
+    const ev = this.events.find((e) => sec >= e.startSec && sec <= e.endSec);
+    if (ev) this.playClip(ev);
   },
 
-  play(e) {
+  playClip(e) {
     this.stopCont();
-    this.current = e;
+    this.mode = "clip";
+    this.clip = { ...e, dayStart: this.dayStart() };
+    this.target = null;
     const v = $("#pb-video");
-    const url = `/api/devices/${this.sn}/events/${e.id}/video`;
-    this.msg(e.cached ? `Playing ${e.start.slice(11)}…` : `Fetching ${e.start.slice(11)} from the HomeBase…`);
-    v.src = url;
+    $("#player-canvas").hidden = true;
+    v.hidden = false;
+    this.busy(true);
+    this.msg(e.cached ? "" : `Fetching the ${clock12(e.startSec)} recording from the HomeBase…`);
+    v.src = `/api/devices/${this.sn}/events/${e.id}/video`;
+    v.muted = !this.sound;
+    v.playbackRate = this.speed;
     v.play().catch((err) => {
-      // Chrome blocks autoplay with sound without a recent click; fall back to muted.
       if (err?.name === "NotAllowedError" && !v.muted) {
+        this.sound = false;
         v.muted = true;
         v.play().catch(() => {});
-        this.msg("Playing muted (the browser blocked sound); use the speaker icon to unmute.");
       }
     });
-    // Keep the clip in view and mark it.
-    const [a, b] = this.view;
-    if (e.startSec < a || e.endSec > b) {
-      const span = b - a;
-      const na = Math.min(Math.max(0, e.startSec - span / 2), DAY - span);
-      this.view = [na, na + span];
-    }
-    this.render();
-    this.renderList();
-    $(`#pb-list [data-id="${e.id}"]`)?.scrollIntoView({ block: "nearest", inline: "center" });
     this.prefetchNext();
   },
 
-  next() {
-    if (!this.current) return null;
-    const i = this.events.findIndex((e) => e.id === this.current.id);
-    return i >= 0 ? this.events[i + 1] ?? null : null;
+  nextEvent() {
+    if (!this.clip) return null;
+    const i = this.events.findIndex((e) => e.id === this.clip.id);
+    return i >= 0 ? (this.events[i + 1] ?? null) : null;
   },
 
-  // Ask the server to fetch the next clip now so auto-play doesn't wait on the HomeBase.
+  // Fetch the next clip now so auto-play doesn't wait on the HomeBase.
   prefetchNext() {
-    const n = this.next();
-    if (!n || n.cached || !$("#pb-autonext").checked) return;
-    const sn = this.sn;
-    fetch(`/api/devices/${sn}/events/${n.id}/video`, { headers: { range: "bytes=0-0" } })
+    const n = this.nextEvent();
+    if (!n || n.cached || !$("#pb-autonext").checked || this.ranges.length) return;
+    fetch(`/api/devices/${this.sn}/events/${n.id}/video`, { headers: { range: "bytes=0-0" } })
       .then((r) => {
         r.body?.cancel();
         if (r.ok) n.cached = true;
-        if (this.sn === sn) this.render();
       })
       .catch(() => {});
+  },
+
+  // ---- transport --------------------------------------------------------------------------
+
+  togglePlay() {
+    if (this.mode === "cont") {
+      if (frames.ended || frames.failed || frames.ws?.readyState !== WebSocket.OPEN) {
+        const ms = this.posMs();
+        if (ms !== null) this.seekTo(ms);
+      } else if (frames.paused) frames.resume();
+      else frames.pause();
+    } else if (this.mode === "clip") {
+      const v = $("#pb-video");
+      v.paused ? v.play().catch(() => {}) : v.pause();
+    } else {
+      // Nothing playing yet: start a minute before now (today) or at the day's first footage.
+      const nowSec = Date.now() / 1000 - this.dayStart();
+      if (this.ranges.length) {
+        const last = this.ranges.at(-1);
+        const sec = this.isToday() ? Math.max(last[0], Math.min(last[1], nowSec) - 60) : this.ranges[0][0];
+        this.seekTo((this.dayStart() + sec) * 1000);
+      } else if (this.events.length) this.playClip(this.isToday() ? this.events.at(-1) : this.events[0]);
+    }
+    this.lastClock = "";
+  },
+
+  skip(delta) {
+    const ms = this.posMs();
+    if (ms === null) return;
+    if (this.mode === "clip") {
+      const v = $("#pb-video");
+      const t = v.currentTime + delta;
+      if (t >= 0 && t <= (v.duration || 0)) return void (v.currentTime = t);
+    }
+    const sec = (ms + delta * 1000) / 1000 - this.dayStart();
+    if (frames && this.covered(sec)) this.seekTo(ms + delta * 1000);
+  },
+
+  setSpeed(v) {
+    if (!PB_SPEEDS.includes(v)) return;
+    this.speed = v;
+    try {
+      localStorage.setItem("eufy-fix.pb-speed", String(v));
+    } catch {}
+    if (this.mode === "cont") frames.setSpeed(v);
+    if (this.mode === "clip") $("#pb-video").playbackRate = v;
+    this.lastClock = "";
+    this.syncButtons();
+  },
+
+  toggleSound() {
+    this.sound = !this.sound;
+    if (this.mode === "cont") frames.setAudio(this.sound);
+    if (this.mode === "clip") $("#pb-video").muted = !this.sound;
+    if (this.sound && this.speed !== 1) this.msg("Sound plays at 1× only.");
+    this.syncButtons();
+  },
+
+  // ---- stopping ---------------------------------------------------------------------------
+
+  stopCont() {
+    if (this.mode !== "cont") return;
+    frames.onPosition = frames.onEnded = frames.onFlush = null;
+    frames.stop();
+    $("#player-canvas").hidden = true;
+    this.mode = null;
+  },
+
+  stopClip() {
+    const v = $("#pb-video");
+    v.pause();
+    v.removeAttribute("src");
+    v.load();
+    if (this.mode === "clip") this.mode = null;
+    this.clip = null;
+  },
+
+  stop() {
+    this.stopCont();
+    this.stopClip();
+    this.target = null;
+    this.busy(false);
+    this.lastClock = "";
   },
 };
 
@@ -1593,12 +1768,14 @@ function setTab(tab) {
   for (const b of document.querySelectorAll("#player-tabs button")) b.classList.toggle("on", b.dataset.tab === tab);
   const live = tab === "live";
   $("#pb").hidden = live;
-  $("#pb-video").hidden = live;
+  $("#pb-video").hidden = live || pb.mode === "cont";
   $("#player-mode").hidden = !live;
   $("#player-unmute").hidden = !live;
+  $("#player-status").hidden = !live;
   $("#ptz").hidden = !live || !ptz.has;
   if (live) {
-    pb.stopVideo();
+    pb.stop();
+    $("#pb-video").hidden = true;
     if (currentSn && $("#player-video").hidden && $("#player-canvas").hidden) startCurrent();
   } else {
     // Stop the live stream while watching recordings (it competes for the camera's Wi-Fi).
@@ -1614,107 +1791,74 @@ function setTab(tab) {
 
 for (const b of document.querySelectorAll("#player-tabs button")) b.addEventListener("click", () => setTab(b.dataset.tab));
 
-$("#pb-date").addEventListener("change", (e) => {
-  if (!e.target.value) return;
-  pb.day = e.target.value;
-  pb.current = null;
-  pb.stopVideo();
-  pb.loadDay();
-});
-for (const [id, delta] of [["#pb-prev-day", -1], ["#pb-next-day", 1]]) {
-  $(id).addEventListener("click", () => {
-    const d = new Date(`${pb.day}T12:00:00`);
-    d.setDate(d.getDate() + delta);
-    if (isoDay(d) > isoDay(new Date())) return;
-    pb.day = isoDay(d);
-    $("#pb-date").value = pb.day;
-    pb.current = null;
-    pb.stopVideo();
-    pb.loadDay();
+pb.init();
+$("#pb-play").addEventListener("click", () => pb.togglePlay());
+$("#pb-back").addEventListener("click", (e) => pb.skip(e.shiftKey ? -60 : -10));
+$("#pb-fwd").addEventListener("click", (e) => pb.skip(e.shiftKey ? 60 : 10));
+$("#pb-mute").addEventListener("click", () => pb.toggleSound());
+for (const b of document.querySelectorAll("#pb-speed button")) b.addEventListener("click", () => pb.setSpeed(Number(b.dataset.speed)));
+for (const b of document.querySelectorAll("#pb-zoom button")) {
+  b.addEventListener("click", () => {
+    pb.tl.zoomTo(Number(b.dataset.span));
+    setTimeout(() => pb.syncButtons(), 0);
   });
 }
-$("#pb-zoom-in").addEventListener("click", () => pb.zoom(0.5, pb.current ? (pb.current.startSec + pb.current.endSec) / 2 : undefined));
-$("#pb-zoom-out").addEventListener("click", () => pb.zoom(2));
+$("#pb-tl").addEventListener("wheel", () => setTimeout(() => pb.syncButtons(), 0), { passive: true });
+// Buttons shouldn't keep focus (Space would press them again instead of play/pause).
+for (const b of document.querySelectorAll("#pb button")) b.addEventListener("pointerup", () => b.blur());
 
-const tl = $("#pb-timeline");
-tl.addEventListener("wheel", (e) => {
-  e.preventDefault();
-  pb.zoom(e.deltaY > 0 ? 1.25 : 0.8, pb.secAt(e.clientX));
-}, { passive: false });
-tl.addEventListener("pointerdown", (e) => {
-  pb.pan = { x: e.clientX, view: [...pb.view], moved: false };
-  tl.setPointerCapture(e.pointerId);
-});
-tl.addEventListener("pointermove", (e) => {
-  const hover = $("#pb-hover");
-  if (pb.pan) {
-    const dx = e.clientX - pb.pan.x;
-    if (Math.abs(dx) > 3) pb.pan.moved = true;
-    if (pb.pan.moved) {
-      tl.classList.add("panning");
-      const [a, b] = pb.pan.view;
-      const shift = (-dx / tl.getBoundingClientRect().width) * (b - a);
-      const na = Math.min(Math.max(0, a + shift), DAY - (b - a));
-      pb.view = [na, na + (b - a)];
-      pb.render();
-    }
+const shiftDay = (delta) => {
+  const d = new Date(`${pb.day}T12:00:00`);
+  d.setDate(d.getDate() + delta);
+  pb.setDay(isoDay(d));
+};
+$("#pb-prev-day").addEventListener("click", () => shiftDay(-1));
+$("#pb-next-day").addEventListener("click", () => shiftDay(1));
+$("#pb-today").addEventListener("click", () => pb.setDay(isoDay(new Date())));
+$("#pb-date-btn").addEventListener("click", () => {
+  try {
+    $("#pb-date").showPicker();
+  } catch {
+    $("#pb-date").focus();
   }
-  const s = pb.secAt(e.clientX);
-  const ev = pb.eventAt(e.clientX);
-  hover.hidden = false;
-  hover.style.left = `${e.clientX - tl.getBoundingClientRect().left}px`;
-  const at = hms(Math.min(Math.max(s, 0), DAY - 1));
-  hover.textContent = ev ? `${ev.start.slice(11)} · ${Math.max(1, ev.endSec - ev.startSec)}s` : pb.covered(s) ? `▶ ${at}` : at;
 });
-tl.addEventListener("pointerleave", () => ($("#pb-hover").hidden = true));
-tl.addEventListener("pointerup", (e) => {
-  const moved = pb.pan?.moved;
-  pb.pan = null;
-  tl.classList.remove("panning");
-  if (moved) return;
-  const ev = pb.eventAt(e.clientX);
-  const s = pb.secAt(e.clientX);
-  // With 24/7 footage the timeline is continuous: play from the click (an event from just before it starts).
-  if (frames && pb.covered(ev ? ev.startSec : s)) pb.playAt(ev ? ev.startSec - 2 : s);
-  else if (ev) pb.play(ev);
-});
+$("#pb-date").addEventListener("change", (e) => e.target.value && pb.setDay(e.target.value));
 
-$("#pb-cc-play").addEventListener("click", () => pb.togglePause());
-$("#pb-cc-back").addEventListener("click", () => pb.jump(-30));
-$("#pb-cc-fwd").addEventListener("click", () => pb.jump(30));
-$("#pb-cc-mute").addEventListener("click", () => {
-  if (!pb.cont) return;
-  const on = !frames.audioCtx;
-  frames.setMuted(!on);
-  $("#pb-cc-mute").textContent = on ? "Mute" : "Unmute";
-});
 document.addEventListener("keydown", (e) => {
-  if ($("#player").hidden || playerTab !== "playback" || !pb.cont || e.repeat) return;
-  if (e.target.closest?.("input, select, textarea, button")) return;
-  if (e.key === " ") pb.togglePause();
-  else if (e.key === "ArrowLeft") pb.jump(-30);
-  else if (e.key === "ArrowRight") pb.jump(30);
+  if ($("#player").hidden || playerTab !== "playback" || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.target.closest?.("input, select, textarea")) return;
+  const i = PB_SPEEDS.indexOf(pb.speed);
+  if (e.key === " ") pb.togglePlay();
+  else if (e.key === "ArrowLeft") pb.skip(e.shiftKey ? -60 : -10);
+  else if (e.key === "ArrowRight") pb.skip(e.shiftKey ? 60 : 10);
+  else if (e.key === "[") pb.setSpeed(PB_SPEEDS[Math.max(0, i - 1)]);
+  else if (e.key === "]") pb.setSpeed(PB_SPEEDS[Math.min(PB_SPEEDS.length - 1, i + 1)]);
+  else if (e.key.toLowerCase() === "m") pb.toggleSound();
   else return;
   e.preventDefault();
 });
 
 const pbVideo = $("#pb-video");
-pbVideo.addEventListener("timeupdate", () => pb.renderCursor());
 pbVideo.addEventListener("playing", () => {
-  if (pb.current) {
-    pb.msg(`${pb.current.start.slice(11)} – ${pb.current.end.slice(11)}`);
-    if (!pb.current.cached) {
-      pb.current.cached = true;
-      pb.render();
-    }
+  pb.busy(false);
+  if (pb.clip && !pb.clip.cached) {
+    pb.clip.cached = true;
+    const e = pb.events.find((x) => x.id === pb.clip.id);
+    if (e) e.cached = true;
   }
+  if (pb.mode === "clip") pb.msg("");
 });
+pbVideo.addEventListener("waiting", () => pb.mode === "clip" && pb.busy(true));
+pbVideo.addEventListener("seeked", () => pb.busy(false));
 pbVideo.addEventListener("ended", () => {
-  const n = pb.next();
-  if (n && $("#pb-autonext").checked) pb.play(n);
+  const n = pb.nextEvent();
+  if (n && $("#pb-autonext").checked) pb.playClip(n);
 });
 pbVideo.addEventListener("error", () => {
-  if (pb.current && pbVideo.getAttribute("src")) pb.msg(`Couldn't play ${pb.current.start.slice(11)} (the HomeBase may have deleted it).`);
+  if (pb.clip && pbVideo.getAttribute("src")) {
+    pb.busy(false);
+    pb.msg(`Couldn't play the ${clock12(pb.clip.startSec)} recording (the HomeBase may have deleted it).`);
+  }
 });
 
 // ------------------------------------------------------------------------------------------

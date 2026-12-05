@@ -39,8 +39,13 @@ Playback section covers the wire details and pacing. Facts worth keeping:
   the ~2× feed by stopping and restarting at a keyframe (seamless).
 - Recordings change resolution (960×1080 substream in daytime on Dec 4, 2688×3040 at night).
 - Dec 3 has partial coverage (2.3 h), so ranges really have holes; the release clock skips gaps > 3 s.
-- Untested: speed (`play_speed` > 1, or 1026 `{type, frame}`), and how the stream behaves at "now".
-- `tools/pb247.cjs` is the soak/seam test.
+- `play_speed` is the feed rate: 1 is about 2× real time with audio; 2–4 send every frame at ~300× with no
+  audio; 8+ send keyframes only. The server picks the feed: fast by default, audio when unmuted at 1×,
+  keyframes for 16×.
+- Speed (1–16×), in-socket seek, scrub previews (`hold`) and a 45 s back-buffer are built. The timeline is a
+  canvas (`public/timeline.js`) and uses 12-hour times.
+- Untested: how the stream behaves right at "now" on today's footage (it should end and say so).
+- `tools/pb247.cjs` is the soak/seam test; `tools/pb247-controls.cjs` exercises every control.
 
 The TEMP explore endpoint has been removed.
 
@@ -74,7 +79,7 @@ written like `6e3`. **Don't match `[0-9]+` alone** (that bug cost an hour: 6000 
 
 ## Next ideas (not started)
 
-- 24/7 speed control (try `play_speed` 2/4 on start) and drag-to-scrub on the timeline.
+- Thumbnails on the timeline while scrubbing (the fast feed could grab keyframes along the day).
 - Event thumbnails: rows name `…/snapshort.jpg` on the drive, but the SDK reads station images only on a
   T9000. Try `APP_CMD_RECORD_VIEW`/GET_IMAGE-style commands from the T8030 plugin.
 - Turn off the S4's live substream lock more robustly; the RTSP state (1145/1146) reverted once.

@@ -92,37 +92,43 @@
         <div id="stage" class="stage">
           <video id="player-video" muted playsinline></video>
           <canvas id="player-canvas" hidden></canvas>
-          <video id="pb-video" controls playsinline hidden></video>
+          <video id="pb-video" playsinline hidden></video>
+          <div id="stage-busy" class="stage-busy" hidden><span></span></div>
           <div id="aim" class="aim" hidden title="Drag onto something in the wide view to aim the PTZ there (or click the wide view)"><span></span></div>
         </div>
         <div id="pb" class="pb" hidden>
-          <div class="pb-bar">
-            <button id="pb-prev-day" class="ghost" title="Previous day">‹</button>
-            <input id="pb-date" type="date" />
-            <button id="pb-next-day" class="ghost" title="Next day">›</button>
-            <span id="pb-count" class="muted"></span>
+          <div class="pb-transport">
+            <button id="pb-play" class="ib ib-lg" title="Play / pause (Space)" aria-label="Play or pause"><svg class="i-play" viewBox="0 0 24 24"><path d="M8 5.5v13a1 1 0 0 0 1.5.86l10.4-6.5a1 1 0 0 0 0-1.72L9.5 4.64A1 1 0 0 0 8 5.5z"/></svg><svg class="i-pause" viewBox="0 0 24 24"><rect x="6.5" y="5" width="4" height="14" rx="1.2"/><rect x="13.5" y="5" width="4" height="14" rx="1.2"/></svg></button>
+            <button id="pb-back" class="ib" title="Back 10 s (←) · Shift: 1 min" aria-label="Back 10 seconds"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12a8 8 0 1 0 2.6-5.9"/><path d="M4 4v4.5h4.5"/><text x="12" y="15.6" text-anchor="middle" font-size="7.5" font-weight="700" fill="currentColor" stroke="none" font-family="system-ui">10</text></svg></button>
+            <button id="pb-fwd" class="ib" title="Forward 10 s (→) · Shift: 1 min" aria-label="Forward 10 seconds"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.6-5.9"/><path d="M20 4v4.5h-4.5"/><text x="12" y="15.6" text-anchor="middle" font-size="7.5" font-weight="700" fill="currentColor" stroke="none" font-family="system-ui">10</text></svg></button>
+            <div class="pb-clock">
+              <span id="pb-time">–:––:–– ––</span>
+              <span id="pb-sub"></span>
+            </div>
             <span class="spacer"></span>
-            <label class="switch" title="When a clip ends, play the next recording"><input type="checkbox" id="pb-autonext" checked /> <span>Auto-play next</span></label>
-            <button id="pb-zoom-out" class="ghost" title="Zoom the timeline out (or scroll on it)">−</button>
-            <button id="pb-zoom-in" class="ghost" title="Zoom the timeline in (or scroll on it)">+</button>
+            <div id="pb-speed" class="pills" role="group" aria-label="Playback speed" title="Speed ([ and ])">
+              <button data-speed="1" class="on">1×</button><button data-speed="2">2×</button><button data-speed="4">4×</button><button data-speed="8">8×</button><button data-speed="16">16×</button>
+            </div>
+            <button id="pb-mute" class="ib muted-on" title="Sound (M)" aria-label="Sound"><svg class="i-on" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z" fill="currentColor"/><path d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11"/></svg><svg class="i-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z" fill="currentColor"/><path d="M16 9.5l5 5M21 9.5l-5 5"/></svg></button>
           </div>
-          <div id="pb-cc" class="pb-bar pb-cc" hidden>
-            <button id="pb-cc-play" class="ghost" title="Pause / play (space)">Pause</button>
-            <button id="pb-cc-back" class="ghost" title="Back 30 seconds (←)">−30s</button>
-            <button id="pb-cc-fwd" class="ghost" title="Forward 30 seconds (→)">+30s</button>
-            <button id="pb-cc-mute" class="ghost">Unmute</button>
-            <strong id="pb-cc-time" class="pb-cc-time"></strong>
-            <span class="muted">24/7 recording</span>
-          </div>
-          <div id="pb-timeline" class="pb-timeline" title="Click to play from that moment · scroll to zoom · drag to pan">
-            <div id="pb-cont" class="pb-cont"></div>
-            <div id="pb-ticks" class="pb-ticks"></div>
-            <div id="pb-events" class="pb-events"></div>
-            <div id="pb-cursor" class="pb-cursor" hidden></div>
-            <div id="pb-hover" class="pb-hover" hidden></div>
+          <canvas id="pb-tl" class="pb-tl" title=""></canvas>
+          <div class="pb-foot">
+            <div class="pb-daynav">
+              <button id="pb-prev-day" class="ib ib-sm" title="Previous day" aria-label="Previous day"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 6l-6 6 6 6"/></svg></button>
+              <button id="pb-date-btn" class="pb-date" title="Pick a day"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="4" y="5.5" width="16" height="14.5" rx="2.5"/><path d="M4 10h16M8.5 3.5v4M15.5 3.5v4"/></svg><span id="pb-date-label"></span></button>
+              <input id="pb-date" type="date" tabindex="-1" aria-hidden="true" />
+              <button id="pb-next-day" class="ib ib-sm" title="Next day" aria-label="Next day"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 6l6 6-6 6"/></svg></button>
+              <button id="pb-today" class="pb-today">Today</button>
+            </div>
+            <span id="pb-count" class="pb-count"></span>
+            <span class="spacer"></span>
+            <label id="pb-autonext-wrap" class="switch" title="When a clip ends, play the next recording" hidden><input type="checkbox" id="pb-autonext" checked /> <span>Auto-play next</span></label>
+            <div id="pb-zoom" class="pills" role="group" aria-label="Timeline zoom" title="Zoom (or scroll / pinch on the timeline)">
+              <button data-span="86400">24h</button><button data-span="21600">6h</button><button data-span="3600">1h</button><button data-span="600">10m</button>
+            </div>
           </div>
           <div id="pb-list" class="pb-list"></div>
-          <div id="pb-msg" class="muted ptz-msg"></div>
+          <div id="pb-msg" class="pb-msg"></div>
         </div>
         <div id="ptz" class="ptz" hidden>
           <div class="ptz-pad" aria-label="Pan and tilt">

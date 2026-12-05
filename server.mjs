@@ -84,6 +84,7 @@ async function startLogin({ email, password, country }, { resume = false } = {})
   if (eufy) await eufy.disconnect().catch(() => {});
   deviceRefs.clear();
   deviceFetchedAt.clear();
+  recordCache.clear();
   authEmail = email;
   eufy = new EufyMega({
     email,
@@ -333,8 +334,15 @@ async function ptzCalibrate(sn) {
   return { calibrated: reply?.error_info === -503, errorInfo: reply?.error_info ?? null, ms: Date.now() - t0 };
 }
 
+// Device records change rarely (name, channel, station); keep them a minute so a playback start or
+// a seek doesn't wait on a cloud round trip.
+const recordCache = new Map(); // sn → {rec, at}
 async function deviceRecord(sn) {
-  const rec = (await requireClient().getDevices()).find((d) => d.sn === sn);
+  const hit = recordCache.get(sn);
+  if (hit && Date.now() - hit.at < 60_000) return hit.rec;
+  const list = await requireClient().getDevices();
+  for (const d of list) recordCache.set(d.sn, { rec: d, at: Date.now() });
+  const rec = list.find((d) => d.sn === sn);
   if (!rec) throw httpError(404, `no device ${sn}`);
   return rec;
 }
@@ -825,7 +833,7 @@ server.on("upgrade", (req, socket, head) => {
         if (!(t > 1e9 && t < Date.now() / 1000 + 60)) throw new Error("t must be a past unix-second time");
         const rec = await deviceRecord(sn);
         const channel = await deviceChannel(sn);
-        await streamContinuous({ client: requireClient(), rec, channel, beginSec: t, ws, message: frameMessage, send, log: console });
+        await streamContinuous({ client: requireClient(), rec, channel, beginSec: t, ws, message: frameMessage, send, log: console, speed: Number(url.searchParams.get("speed")) || 1, audio: url.searchParams.get("audio") === "1" });
       };
       run().catch((e) => {
         logger.warn(`[24/7 ${sn}]`, errMsg(e));

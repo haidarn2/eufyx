@@ -12,6 +12,7 @@ Run with the project's Node 24 while the server is running (`npm start`), e.g.
 | `movelat.cjs <zoom> <n>` | PTZ click latency: HTTP round trip and time until motion appears in the stream |
 | `aimcal.cjs` | bullseye accuracy: aims at an 8-point grid and finds each target in the PTZ image (NCC). Use it to re-measure `correctAim` in server.mjs after remounting the S4 |
 | `pb247.cjs` | 24/7 playback: yesterday's footage ranges, then streams from 12:00 (or `PB_T`) for `PB_SECS` s; reports first-frame time, fps, recorded span vs. elapsed and the largest frame step (seams) |
+| `pb247-controls.cjs` | 24/7 controls: start, seeks (buffered / history / restart), 4× 8× 16×, audio feed, pause, scrub hold: first-frame times and measured rates |
 | `rtsp-check.cjs` | whether the HomeBase serves the camera's RTSP stream (never prints the URL) |
 
 `aimcal.cjs` and `movelat.cjs` move the PTZ; `aimcal.cjs` returns it home at the end.
