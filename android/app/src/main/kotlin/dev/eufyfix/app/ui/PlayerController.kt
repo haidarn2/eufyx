@@ -34,6 +34,9 @@ class PlayerController(private val model: AppModel, val sn: String, private val 
     /** How the HomeBase is reached right now: "local" | "remote" | "relay" | null (see EufyBackend.route). */
     var route by mutableStateOf<String?>(null)
         private set
+    /** Reconnecting after a network switch where it shows (the new network's kind: "wifi" | "cellular" | ...). */
+    var switching by mutableStateOf<String?>(null)
+        private set
 
     var nightVision by mutableStateOf((device?.props?.get("nightVision") as? Number)?.toInt())
         private set
@@ -82,15 +85,28 @@ class PlayerController(private val model: AppModel, val sn: String, private val 
                 if (n == seen) return@collect
                 seen = n
                 if (backgrounded) return@collect
+                val kind = model.networkKind
                 if (tab == "live") {
                     // Make before break: the current stream plays on (its session is pinned to the old network)
-                    // until the new one, over the new network, has a picture.
+                    // until the new one, over the new network, has a picture. Only if that takes a while (the old
+                    // network is already gone, e.g. leaving Wi-Fi) does the switch show.
                     player.handover { sink -> model.backend.live(sn, sink, audio = true) }
+                    kotlinx.coroutines.delay(1500)
+                    if (player.state.value.handingOver) {
+                        switching = kind
+                        kotlinx.coroutines.withTimeoutOrNull(30_000) { player.state.first { !it.handingOver } }
+                        switching = null
+                    }
                 } else {
-                    // The HomeBase serves one 24/7 stream at a time (a new one replaces the old), so just carry on
-                    // from the same spot over the new network; the last picture stays meanwhile.
+                    // The HomeBase serves one 24/7 stream at a time (a new one replaces the old), so carry on from the
+                    // same spot over the new network, showing the switch (not a "seek") until the picture is back.
+                    switching = kind
                     onBackground()
                     onForeground()
+                    kotlinx.coroutines.withTimeoutOrNull(30_000) {
+                        player.state.first { (it.phase == StreamPlayer.Phase.PLAYING && it.seekingTo == null) || it.phase == StreamPlayer.Phase.ERROR || it.phase == StreamPlayer.Phase.IDLE }
+                    }
+                    switching = null
                 }
             }
         }

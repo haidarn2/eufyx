@@ -126,7 +126,10 @@ fun PlayerScreen(
                             .windowInsetsPadding(WindowInsets.displayCutout).padding(top = 6.dp).height(52.dp).padding(horizontal = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        RoundIcon(Ic.back, "Back", plain = true, onClick = onClose)
+                        Box(
+                            Modifier.size(40.dp).clip(CircleShape).background(Color(0x59000000)).border(1.dp, Color(0x33FFFFFF), CircleShape).clickable(onClick = onClose),
+                            contentAlignment = Alignment.Center,
+                        ) { Icon(Ic.back, "Back", tint = Color.White, modifier = Modifier.size(20.dp)) }
                         Row(Modifier.weight(1f).padding(start = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                             Text(ctl.device?.name ?: sn, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                             RouteBadge(ctl.route, Modifier.padding(start = 8.dp))
@@ -283,7 +286,7 @@ private fun ThinTimeline(ctl: PlayerController, st: StreamPlayer.State, onTouch:
 private fun MoreMenu(ctl: PlayerController, st: StreamPlayer.State, onAny: () -> Unit, eventsInMenu: Boolean = false, onOpen: (Boolean) -> Unit = {}) {
     var open by remember { mutableStateOf(false) }
     Box {
-        Box(Modifier.size(40.dp).clip(CircleShape).clickable { open = true; onOpen(true); onAny() }, contentAlignment = Alignment.Center) {
+        Box(Modifier.size(40.dp).clip(CircleShape).background(Color(0x59000000)).border(1.dp, Color(0x33FFFFFF), CircleShape).clickable { open = true; onOpen(true); onAny() }, contentAlignment = Alignment.Center) {
             Column(verticalArrangement = Arrangement.spacedBy(3.dp)) { repeat(3) { Box(Modifier.size(4.dp).clip(CircleShape).background(C.text)) } }
         }
         androidx.compose.material3.DropdownMenu(open, onDismissRequest = { open = false; onOpen(false) }, containerColor = C.panel) {
@@ -342,6 +345,15 @@ private fun MenuRow(label: String, content: @Composable () -> Unit) {
 
 @Composable
 private fun androidx.compose.foundation.layout.BoxScope.StatusOverlay(st: StreamPlayer.State, ctl: PlayerController, modifier: Modifier) {
+    androidx.compose.animation.AnimatedVisibility(
+        ctl.switching != null, Modifier.matchParentSize(),
+        enter = androidx.compose.animation.fadeIn(), exit = androidx.compose.animation.fadeOut(),
+    ) {
+        var kind by remember { mutableStateOf("other") }
+        ctl.switching?.let { kind = it } // keep showing it while fading out
+        SwitchingOverlay(kind)
+    }
+    if (ctl.switching != null) return // (instead of "Seeking to…" for the restart)
     val seeking = st.seekingTo
     if (seeking != null && st.phase != StreamPlayer.Phase.ERROR) {
         // The old picture stays, dimmed, under a clear "going there" so a seek never looks like a freeze.
@@ -361,6 +373,41 @@ private fun androidx.compose.foundation.layout.BoxScope.StatusOverlay(st: Stream
         StreamPlayer.Phase.ERROR -> Text(st.error ?: "Stream error", color = Color.White, fontSize = 13.sp, modifier = modifier.background(Color(0xAA000000), RoundedCornerShape(8.dp)).padding(10.dp))
         StreamPlayer.Phase.ENDED -> if (ctl.tab == "live") Text("Stream ended", color = Color.White, fontSize = 13.sp, modifier = modifier.background(Color(0xAA000000), RoundedCornerShape(8.dp)).padding(10.dp))
         else -> Unit
+    }
+}
+
+/** Reconnecting after the phone switched networks: the frozen picture dims under the new network's icon, pulsing. */
+@Composable
+private fun SwitchingOverlay(kind: String) {
+    val t = androidx.compose.animation.core.rememberInfiniteTransition(label = "switch")
+    val pulse by t.animateFloat(
+        0f, 1f, androidx.compose.animation.core.infiniteRepeatable(androidx.compose.animation.core.tween(1400, easing = androidx.compose.animation.core.LinearEasing)),
+        label = "pulse",
+    )
+    val (icon, label) = when (kind) {
+        "wifi" -> Ic.wifi to "Switching to Wi-Fi"
+        "cellular" -> Ic.cell to "Switching to mobile data"
+        "ethernet" -> Ic.globe to "Switching to Ethernet"
+        else -> Ic.globe to "Switching networks"
+    }
+    Box(Modifier.fillMaxSize().background(Color(0xA6000000)), contentAlignment = Alignment.Center) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Box(Modifier.size(96.dp), contentAlignment = Alignment.Center) {
+                // Two rings expanding out of the icon, half a cycle apart.
+                for (phase in listOf(0f, 0.5f)) {
+                    val p = (pulse + phase) % 1f
+                    Box(
+                        Modifier.size(44.dp).graphicsLayer { scaleX = 1f + p * 1.2f; scaleY = scaleX; alpha = (1f - p) * 0.6f }
+                            .border(2.dp, Color(0xFF8FB8FF), CircleShape),
+                    )
+                }
+                Box(Modifier.size(44.dp).background(Color(0x334F8CFF), CircleShape), contentAlignment = Alignment.Center) {
+                    Icon(icon, null, tint = Color.White, modifier = Modifier.size(24.dp))
+                }
+            }
+            Text(label + "…", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 8.dp))
+            Text("Reconnecting to the HomeBase", color = Color(0xB3FFFFFF), fontSize = 12.sp, modifier = Modifier.padding(top = 2.dp))
+        }
     }
 }
 

@@ -255,11 +255,14 @@ internal class P2PSession(
     private var sawLookupAddr = false
     private class Relay {
         var step = "list" // list, hello, port, request
+        var stepAt = System.nanoTime()
         val relays = ArrayList<InetSocketAddress>()
         var via: InetSocketAddress? = null
         var mark = 0L
     }
     private var relay: Relay? = null
+    /** Relays that didn't get us through (a handshake stuck at RLY_REQ): skipped when starting over. */
+    private val badRelays = HashSet<InetSocketAddress>()
     private val didBuf by lazy { P2PWire.p2pDidToBuffer(p2pDid) }
     /** How this session reached the station: "LAN", "direct" (punched) or "relay". */
     @Volatile var path: String? = null
@@ -313,6 +316,15 @@ internal class P2PSession(
             relay = Relay()
             log("[p2p $label] no direct path yet: trying a eufy relay")
         }
+        // A relay handshake that's stuck (seen at the last step: no RLY_TO/RLY_RDY ever came): start over, with
+        // another relay.
+        relay?.let { r ->
+            if (r.step != "list" && now - r.stepAt > RELAY_STEP_TIMEOUT_NS) {
+                r.via?.let { badRelays += InetSocketAddress(it.address, 0) }
+                log("[p2p $label] relay stuck at ${r.step}: starting over")
+                relay = Relay()
+            }
+        }
         sendRelay()
     }
 
@@ -345,7 +357,7 @@ internal class P2PSession(
                 if (r.step != "list" && r.step != "hello") return
                 for ((h, pt) in P2PWire.parseRelayList(b, len)) {
                     val a = InetSocketAddress(h, pt)
-                    if (r.relays.none { it == a }) r.relays += a
+                    if (r.relays.none { it == a } && badRelays.none { it.address == a.address }) r.relays += a
                 }
                 if (r.relays.isNotEmpty()) r.step = "hello"
             }
@@ -363,6 +375,7 @@ internal class P2PSession(
             }
             else -> return
         }
+        r.stepAt = System.nanoTime()
         log("[p2p $label] relay: ${r.step}")
         sendRelay()
     }
@@ -849,6 +862,8 @@ internal class P2PSession(
          * that works connects within a second or two; on an IPv6-only carrier with 464XLAT it never does).
          */
         const val RELAY_AFTER_NS = 2_500_000_000L
+        /** A relay handshake step that gets no answer this long is stuck: start over with another relay. */
+        const val RELAY_STEP_TIMEOUT_NS = 4_000_000_000L
         const val LOCAL_NETWORK_BLOCKED = "this phone blocked the app from the local network (allow Nearby devices / local network access for eufy-fix)"
         /** Log every datagram received before the handshake completes (diagnosing firewalls/NAT). */
         private val DEBUG_P2P = try { System.getenv("EUFY_DEBUG_P2P") != null } catch (_: Exception) { false }

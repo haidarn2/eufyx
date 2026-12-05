@@ -42,6 +42,8 @@ class StreamPlayer {
         val error: String? = null,
         /** A seek (or a stream start at a time) is on its way: the stream timestamp it's going to. */
         val seekingTo: Long? = null,
+        /** A [handover] is under way (the replacement hasn't shown a picture yet). */
+        val handingOver: Boolean = false,
     )
 
     private val _state = MutableStateFlow(State())
@@ -144,6 +146,7 @@ class StreamPlayer {
         val gen = generation.get()
         val feed = Feed()
         synchronized(swapLock) { pendingFeed = feed }
+        _state.update { it.copy(handingOver = true) }
         runCatching {
             control.execute {
                 if (generation.get() != gen || pendingFeed !== feed) return@execute
@@ -153,6 +156,7 @@ class StreamPlayer {
                 } catch (e: Exception) {
                     android.util.Log.w("eufy-app", "handover: the replacement stream didn't open: ${e.message}")
                     synchronized(swapLock) { if (pendingFeed === feed) pendingFeed = null }
+                    _state.update { it.copy(handingOver = false) }
                     if (activeFeed?.ended == true) _state.update { it.copy(phase = Phase.ERROR, error = e.message ?: e.toString()) }
                     null
                 }
@@ -167,6 +171,7 @@ class StreamPlayer {
             pendingFeed = null
             activeFeed = feed
         }
+        _state.update { it.copy(handingOver = false) }
         synchronized(pacer) { pacer.reset(speed) } // new timeline: the first frame shows at once
         audio.flush()
         runCatching {
@@ -217,6 +222,7 @@ class StreamPlayer {
         generation.incrementAndGet()
         pendingSeek.set(null)
         synchronized(swapLock) { activeFeed = null; pendingFeed = null }
+        _state.update { it.copy(handingOver = false) }
         runCatching {
             control.execute {
                 handle?.let { runCatching { it.close() } }
@@ -267,6 +273,7 @@ class StreamPlayer {
                 ended(error)
             } else if (pendingFeed === this) {
                 synchronized(swapLock) { if (pendingFeed === this) pendingFeed = null }
+                _state.update { it.copy(handingOver = false) }
                 android.util.Log.w("eufy-app", "handover: the replacement stream ended before its first picture: ${error?.message}")
                 if (activeFeed?.ended == true) ended(error)
             }
