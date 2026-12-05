@@ -99,7 +99,8 @@ fun PlayerScreen(model: AppModel, sn: String, startTab: String, event: RecordedE
     var controls by remember { mutableStateOf(true) }
     var touched by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var pinching by remember { mutableStateOf(false) }
-    LaunchedEffect(touched, ctl.paused, controls) { if (controls && !ctl.paused) { delay(3500); controls = false } }
+    var menuOpen by remember { mutableStateOf(false) } // the header (and its menu) stays while the menu is open
+    LaunchedEffect(touched, ctl.paused, controls, menuOpen) { if (controls && !ctl.paused && !menuOpen) { delay(3500); controls = false } }
     val toggle = { controls = !controls; touched = System.currentTimeMillis() }
     val poke = { controls = true; touched = System.currentTimeMillis() }
 
@@ -127,7 +128,7 @@ fun PlayerScreen(model: AppModel, sn: String, startTab: String, event: RecordedE
                         Text(ctl.device?.name ?: sn, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(start = 4.dp))
                         Segmented(listOf("live" to "Live", "playback" to "Playback"), ctl.tab) { if (it == "live") ctl.showLive() else ctl.showPlayback(); poke() }
                         Spacer(Modifier.width(2.dp))
-                        MoreMenu(ctl, st, onAny = poke, eventsInMenu = playback && !eventsSide)
+                        MoreMenu(ctl, st, onAny = poke, eventsInMenu = playback && !eventsSide, onOpen = { menuOpen = it })
                     }
                 }
                 ctl.message?.let {
@@ -226,13 +227,13 @@ private fun ThinTimeline(ctl: PlayerController, st: StreamPlayer.State, onTouch:
 
 /** The menu: lens, speed, timeline zoom, sound, and the day's totals. */
 @Composable
-private fun MoreMenu(ctl: PlayerController, st: StreamPlayer.State, onAny: () -> Unit, eventsInMenu: Boolean = false) {
+private fun MoreMenu(ctl: PlayerController, st: StreamPlayer.State, onAny: () -> Unit, eventsInMenu: Boolean = false, onOpen: (Boolean) -> Unit = {}) {
     var open by remember { mutableStateOf(false) }
     Box {
-        Box(Modifier.size(40.dp).clip(CircleShape).clickable { open = true; onAny() }, contentAlignment = Alignment.Center) {
+        Box(Modifier.size(40.dp).clip(CircleShape).clickable { open = true; onOpen(true); onAny() }, contentAlignment = Alignment.Center) {
             Column(verticalArrangement = Arrangement.spacedBy(3.dp)) { repeat(3) { Box(Modifier.size(4.dp).clip(CircleShape).background(C.text)) } }
         }
-        androidx.compose.material3.DropdownMenu(open, onDismissRequest = { open = false }, containerColor = C.panel) {
+        androidx.compose.material3.DropdownMenu(open, onDismissRequest = { open = false; onOpen(false) }, containerColor = C.panel) {
             Column(Modifier.padding(horizontal = 14.dp, vertical = 6.dp).width(270.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 val dual = st.width > 0 && st.height > st.width * 0.9f
                 if (dual) MenuRow("Lens") { Segmented(listOf("both" to "Both", "wide" to "Wide", "ptz" to "PTZ"), ctl.lens, small = true) { ctl.chooseLens(it); onAny() } }
@@ -257,10 +258,11 @@ private fun MoreMenu(ctl: PlayerController, st: StreamPlayer.State, onAny: () ->
                 }
                 if (eventsInMenu && ctl.events.isNotEmpty()) MenuRow("Events") {
                     val current = ctl.playheadSec(st.positionMs)
-                    androidx.compose.foundation.lazy.LazyColumn(Modifier.heightIn(max = 300.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        items(ctl.events.asReversed(), key = { it.id }) { e ->
+                    // A plain scrolling column: the menu measures intrinsics, which lazy lists can't answer (crash).
+                    Column(Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        for (e in ctl.events.asReversed()) {
                             val on = current != null && current >= e.startSec - 2 && current <= e.endSec
-                            EventChip(e, on, Modifier.fillMaxWidth()) { ctl.playEvent(e); open = false }
+                            EventChip(e, on, Modifier.fillMaxWidth()) { ctl.playEvent(e); open = false; onOpen(false) }
                         }
                     }
                 }
