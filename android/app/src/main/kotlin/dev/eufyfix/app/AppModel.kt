@@ -7,6 +7,8 @@ import android.graphics.BitmapFactory
 import android.graphics.BitmapRegionDecoder
 import android.graphics.Rect
 import android.os.Build
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.AndroidViewModel
@@ -133,6 +135,9 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         }
         viewModelScope.launch(Dispatchers.IO) { trimEventPictures() }
     }
+
+    /** The Events page's camera filter (null = all cameras). */
+    var eventsCamera by androidx.compose.runtime.mutableStateOf<String?>(null)
 
     /** Whether the events page is on screen (only then is today's list kept fresh). */
     @Volatile var eventsWatched = false

@@ -72,7 +72,10 @@ const val BACKGROUND_GRACE_MS = 3_000L
 private val NV_OPTIONS = listOf(1 to "Infrared", 2 to "Spotlight", 0 to "Off") // the eufy app's names and order
 
 @Composable
-fun PlayerScreen(model: AppModel, sn: String, startTab: String, event: RecordedEvent?, onClose: () -> Unit) {
+fun PlayerScreen(
+    model: AppModel, sn: String, startTab: String, event: RecordedEvent?, onClose: () -> Unit,
+    onEvents: (sn: String, day: java.time.LocalDate) -> Unit = { _, _ -> },
+) {
     val scope = rememberCoroutineScope()
     val ctl = remember(sn) { PlayerController(model, sn, scope) }
     val st by ctl.player.state.collectAsStateWithLifecycle()
@@ -110,12 +113,8 @@ fun PlayerScreen(model: AppModel, sn: String, startTab: String, event: RecordedE
 
     androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
         val playback = ctl.tab == "playback"
-        // Events beside the picture when the screen has a real gap there; otherwise they're in the menu.
-        val dual = st.width > 0 && st.height > st.width * 0.9f
-        val aspect = if (st.width > 0 && st.height > 0) st.width / (if (dual && ctl.lens != "both") st.height / 2f else st.height.toFloat()) else 16f / 9f
-        val side = maxWidth - minOf(maxWidth, maxHeight * aspect)
-        val eventsSide = playback && ctl.events.isNotEmpty() && side >= 170.dp
         val chrome = !pinching
+        val narrow = maxWidth < 560.dp
 
         Row(Modifier.fillMaxSize()) {
             Box(Modifier.weight(1f).fillMaxHeight()) {
@@ -132,9 +131,15 @@ fun PlayerScreen(model: AppModel, sn: String, startTab: String, event: RecordedE
                             Text(ctl.device?.name ?: sn, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                             RouteBadge(ctl.route, Modifier.padding(start = 8.dp))
                         }
-                        Segmented(listOf("live" to "Live", "playback" to "Playback"), ctl.tab) { if (it == "live") ctl.showLive() else ctl.showPlayback(); poke() }
+                        PlayerTabs(ctl.tab, narrow) {
+                            when (it) {
+                                "live" -> ctl.showLive()
+                                "playback" -> ctl.showPlayback()
+                                else -> onEvents(sn, ctl.day) // the Events page, this camera, this day
+                            }
+                        }
                         Spacer(Modifier.width(2.dp))
-                        MoreMenu(ctl, st, onAny = poke, eventsInMenu = playback && !eventsSide)
+                        MoreMenu(ctl, st, onAny = poke)
                     }
                 }
                 ctl.message?.let {
@@ -185,7 +190,31 @@ fun PlayerScreen(model: AppModel, sn: String, startTab: String, event: RecordedE
                     ) { PtzPad(ctl) }
                 }
             }
-            if (eventsSide) EventList(ctl, st, Modifier.width(side).fillMaxHeight().background(C.bg).windowInsetsPadding(WindowInsets.displayCutout))
+        }
+    }
+}
+
+/** Live / Playback / Events at the top of the player: icons, see-through. Narrow: only the chosen one is labelled. */
+@Composable
+private fun PlayerTabs(selected: String, narrow: Boolean, onSelect: (String) -> Unit) {
+    val tabs = listOf(Triple("live", "Live", Ic.live), Triple("playback", "Playback", Ic.history), Triple("events", "Events", Ic.bell))
+    Row(
+        Modifier.clip(RoundedCornerShape(12.dp)).background(Color(0x59000000)).border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(12.dp)).padding(3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        for ((value, label, icon) in tabs) {
+            val on = value == selected
+            Row(
+                Modifier.clip(RoundedCornerShape(9.dp)).background(if (on) C.accent.copy(alpha = 0.8f) else Color.Transparent)
+                    .clickable { onSelect(value) }.padding(horizontal = 10.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(icon, label, tint = if (on) Color.White else Color(0xD9FFFFFF), modifier = Modifier.size(16.dp))
+                if (on || !narrow) {
+                    Spacer(Modifier.width(6.dp))
+                    Text(label, color = if (on) Color.White else Color(0xD9FFFFFF), fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                }
+            }
         }
     }
 }

@@ -83,7 +83,7 @@ fun EventsScreen(model: AppModel, onPlay: (RecordedEvent) -> Unit) {
         model.loadEvents()
         onDispose { model.eventsWatched = false }
     }
-    var camera by rememberSaveable { mutableStateOf<String?>(null) }
+    var camera by model::eventsCamera
     var type by rememberSaveable { mutableStateOf<String?>(null) }
     var picking by remember { mutableStateOf(false) }
     val all = st.events
@@ -250,7 +250,7 @@ private fun FilterChip(label: String, selected: Boolean, icon: String? = null, d
 }
 
 @Composable
-private fun EventRow(model: AppModel, e: RecordedEvent, camera: String, onClick: () -> Unit) {
+internal fun EventRow(model: AppModel, e: RecordedEvent, camera: String, onClick: () -> Unit) {
     // The picture: from memory at once if it's there (no flash when scrolling back), else loaded while visible.
     var pic by remember(e.sn, e.id) { mutableStateOf<ImageBitmap?>(model.cachedEventPicture(e)) }
     var tried by remember(e.sn, e.id) { mutableStateOf(pic != null) }

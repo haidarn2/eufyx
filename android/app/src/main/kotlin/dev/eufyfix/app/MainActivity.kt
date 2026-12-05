@@ -78,7 +78,15 @@ class MainActivity : ComponentActivity() {
                         )
                     }
                     Screen.Settings -> SettingsScreen(model) { screen = Screen.Home }
-                    is Screen.Player -> PlayerScreen(model, s.sn, s.tab, s.event) { screen = Screen.Home }
+                    is Screen.Player -> PlayerScreen(
+                        model, s.sn, s.tab, s.event, onClose = { screen = Screen.Home },
+                        onEvents = { sn, day ->
+                            model.eventsCamera = sn
+                            model.loadEvents(day)
+                            tab = "events"
+                            screen = Screen.Home
+                        },
+                    )
                 }
             }
         }
