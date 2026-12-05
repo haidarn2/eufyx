@@ -126,13 +126,20 @@ fun PlayerScreen(
                             .windowInsetsPadding(WindowInsets.displayCutout).padding(top = 6.dp).height(52.dp).padding(horizontal = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Box(
-                            Modifier.size(40.dp).clip(CircleShape).background(Color(0x59000000)).border(1.dp, Color(0x33FFFFFF), CircleShape).clickable(onClick = onClose),
-                            contentAlignment = Alignment.Center,
-                        ) { Icon(Ic.back, "Back", tint = Color.White, modifier = Modifier.size(20.dp)) }
-                        Row(Modifier.weight(1f).padding(start = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text(ctl.device?.name ?: sn, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-                            RouteBadge(ctl.route, Modifier.padding(start = 8.dp))
+                        // Back, the camera's name and how it's reached: one see-through pill.
+                        Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                            Row(
+                                Modifier.weight(1f, fill = false).height(40.dp).clip(RoundedCornerShape(20.dp)).background(Color(0x59000000))
+                                    .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(20.dp)).padding(end = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Box(Modifier.size(40.dp).clip(CircleShape).clickable(onClick = onClose), contentAlignment = Alignment.Center) {
+                                    Icon(Ic.back, "Back", tint = Color.White, modifier = Modifier.size(20.dp))
+                                }
+                                Text(ctl.device?.name ?: sn, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                                RouteBadge(ctl.route, Modifier.padding(start = 8.dp))
+                            }
+                            Spacer(Modifier.width(8.dp))
                         }
                         PlayerTabs(ctl.tab, narrow) {
                             when (it) {
@@ -228,14 +235,17 @@ private fun RouteBadge(route: String?, modifier: Modifier = Modifier, iconOnly: 
     if (route == null) return
     val local = route == "local"
     val label = when (route) { "local" -> "Local"; "relay" -> "Relay"; else -> "Remote" }
+    // Local (straight to the HomeBase on this network): neon green. Over the internet: neon blue.
+    val tint = if (local) Color(0xFF39FF88) else Color(0xFF3DC8FF)
     Row(
-        modifier.background(Color(0x66000000), RoundedCornerShape(10.dp)).padding(horizontal = if (iconOnly) 5.dp else 7.dp, vertical = 3.dp),
+        modifier.background(tint.copy(alpha = 0.16f), RoundedCornerShape(12.dp)).border(1.dp, tint.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
+            .padding(horizontal = if (iconOnly) 6.dp else 9.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(if (local) Ic.home else Ic.globe, label, tint = if (local) Color(0xFFB9C0CD) else Color(0xFF8FB8FF), modifier = Modifier.size(13.dp))
+        Icon(if (local) Ic.home else Ic.globe, label, tint = tint, modifier = Modifier.size(18.dp))
         if (!iconOnly) {
-            Spacer(Modifier.width(4.dp))
-            Text(label, color = Color(0xDDFFFFFF), fontSize = 11.sp)
+            Spacer(Modifier.width(5.dp))
+            Text(label, color = tint, fontSize = 13.sp, fontWeight = FontWeight.Bold)
         }
     }
 }

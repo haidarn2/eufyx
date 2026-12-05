@@ -261,6 +261,18 @@ class PlayerController(private val model: AppModel, val sn: String, private val 
                 if (e != null) playEvent(e) else message = "That event isn't on the HomeBase any more."
             }
             a == "latest" -> events.lastOrNull()?.let { playEvent(it) } ?: ranges.lastOrNull()?.let { seekTo(it.second - 60) }
+            // Today: start ~10 minutes ago (or 10 minutes before the end of the footage before then, if there's a gap).
+            ranges.isNotEmpty() && isToday() -> {
+                val t = ((System.currentTimeMillis() / 1000) - dayStartSec()).toInt() - 600
+                val r = ranges.lastOrNull { it.first <= t }
+                seekTo(
+                    when {
+                        r == null -> ranges.first().first
+                        t < r.second -> t
+                        else -> maxOf(r.first, r.second - 600)
+                    },
+                )
+            }
             ranges.isNotEmpty() -> seekTo(ranges.first().first)
             events.isNotEmpty() -> playClip(events.first())
             else -> findLatestDay()
