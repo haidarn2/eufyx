@@ -60,6 +60,27 @@ Emulator: `emulator -avd eufyfix` (Pixel 7, Android 16, hardware-accelerated via
   the main thread at card size, RGB_565, and a dual-lens picture's top half only (`BitmapRegionDecoder`).
 - Streams stop when the app goes to the background and resume when it comes back.
 
+## Status (2026-12-05)
+
+- **Native core, checked from the PC against the real HomeBase** (`./gradlew :core:run --args=…`, see
+  `core/PROTOCOL.md`):
+  - device list, identical to the Node server;
+  - P2P session in ~0.3–0.8 s;
+  - S4 live: first frame ~1 s cold (0.25–0.45 s with the warm spare session), ~15 fps H.265 + AAC;
+  - T8160 live, 4K;
+  - events and the latest picture, identical to the Node server;
+  - 24/7 ranges and paced playback (seek, hold, 1–16×, 2688×3040 4K keyframes);
+  - event recordings;
+  - 19 unit tests.
+- **Implemented, not yet run on the hardware:** PTZ moves, night vision writes and the password sign-in
+  (only the resumed session was tested). `snapshot()` returns null in Direct mode.
+- **App in Direct mode on the emulator:** the cloud part works. P2P is blocked because the HomeBase answers
+  from a different port than the one we sent to, and Windows Firewall has no inbound rule for the emulator
+  (qemu). A phone on the same Wi-Fi isn't affected. Otherwise allow the emulator's
+  `qemu-system-x86_64.exe` through the firewall to test Direct mode in the emulator.
+- **Not ported:** cloud lookup and relay (off-LAN viewing), standalone (non-HomeBase) cameras, talkback,
+  push events.
+
 ## Testing on the emulator
 
 - `../scratch` style helpers aren't committed; UI automation used `adb shell uiautomator dump` + `input tap`.
