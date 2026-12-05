@@ -85,12 +85,23 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     private val _networkEpoch = MutableStateFlow(0)
     val networkEpoch: StateFlow<Int> = _networkEpoch.asStateFlow()
     private val connectivity = app.getSystemService(android.net.ConnectivityManager::class.java)
+    /** The kind of network the phone is on: "wifi" | "cellular" | "ethernet" | "other". */
+    @Volatile var networkKind: String = "other"
+        private set
     private var networkJob: Job? = null
     private val networkCallback = object : android.net.ConnectivityManager.NetworkCallback() {
         private var current: android.net.Network? = null
         override fun onAvailable(network: android.net.Network) {
             val prev = current
             current = network
+            val caps = runCatching { connectivity?.getNetworkCapabilities(network) }.getOrNull()
+            networkKind = when {
+                caps == null -> "other"
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+                else -> "other"
+            }
             if (prev != null && prev != network) viewModelScope.launch { onNetworkChanged() }
         }
     }

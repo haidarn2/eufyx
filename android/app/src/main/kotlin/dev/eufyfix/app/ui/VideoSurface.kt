@@ -50,7 +50,7 @@ import kotlin.math.sign
  *
  * Pinch to zoom (up to 8x) around the fingers, drag to pan; drag past an edge (or at 1x) pulls the picture with
  * growing resistance and it bounces back on release; pinching below 1x shrinks it a little and bounces back.
- * Double-tap toggles 2.5x. [onTwoFinger] reports a two-finger gesture (the screen hides its chrome meanwhile).
+ * A one-finger drag that starts in a back-gesture strip at the screen's edge is left to the system. [onTwoFinger] reports a two-finger gesture (the screen hides its chrome meanwhile).
  */
 @Composable
 fun VideoSurface(
@@ -71,6 +71,8 @@ fun VideoSurface(
     val scope = rememberCoroutineScope()
     remember(lens, videoW, videoH) { zoom = 1f; tx = 0f; ty = 0f; 0 }
     val twoFinger by rememberUpdatedState(onTwoFinger)
+    val (edges, edgeMod) = rememberEdgeGuard()
+    val tap by rememberUpdatedState(onTap)
     val slop = LocalViewConfiguration.current.touchSlop
 
     BoxWithConstraints(modifier.background(Color.Black)) {
@@ -134,25 +136,15 @@ fun VideoSurface(
         Box(
             Modifier
                 .fillMaxSize()
-                .pointerInput(boxW, boxH, maxW, maxH, split) {
-                    detectTapGestures(
-                        onTap = { onTap() },
-                        onDoubleTap = { p ->
-                            if (split) return@detectTapGestures
-                            if (zoom > 1.01f) { zoom = 1f; tx = 0f; ty = 0f }
-                            else {
-                                val nz = 2.5f
-                                val wantX = p.x - (p.x - clampX(tx)) * nz / zoom
-                                val wantY = p.y - (p.y - clampY(ty)) * nz / zoom
-                                zoom = nz
-                                tx = clampX(wantX); ty = clampY(wantY)
-                            }
-                        },
-                    )
-                }
+                .then(edgeMod)
+                // A tap toggles the controls (no double-tap zoom: it delayed every tap and zoomed by accident).
+                .pointerInput(Unit) { detectTapGestures(onTap = { tap() }) }
                 .pointerInput(boxW, boxH, maxW, maxH, split) {
                     awaitEachGesture {
-                        awaitFirstDown(requireUnconsumed = false)
+                        val first = awaitFirstDown(requireUnconsumed = false)
+                        // One finger starting in a back-gesture strip: that's the system's; don't pan with it.
+                        // (A second finger makes it a pinch, which the back gesture never is.)
+                        val fromEdge = edges.inEdge(first.position.x)
                         var overX = 0f; var overY = 0f // how far past the edges the fingers have gone (raw)
                         var rawZ = zoom
                         var moved = 0f
@@ -167,7 +159,7 @@ fun VideoSurface(
                             val z = ev.calculateZoom()
                             val pan = ev.calculatePan()
                             moved += abs(pan.x) + abs(pan.y)
-                            if (!dragging && (multi || moved > slop)) dragging = true
+                            if (!dragging && (multi || (moved > slop && !fromEdge))) dragging = true
                             // The lift event has no pressed pointers: its centroid is NaN, which would poison tx/ty
                             // (that was the picture going black, then grey, the moment a zoom gesture ended).
                             if (dragging && !split && pressed > 0) {

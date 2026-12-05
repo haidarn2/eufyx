@@ -105,7 +105,10 @@ class StreamPlayer : MediaSink {
         synchronized(pacer) { pacer.reset(this.speed) }
         gotFirst = false
         startedNs = System.nanoTime()
-        _state.value = State(phase = Phase.CONNECTING, seekingTo = seekingTo)
+        // The last frame stays on screen until the new stream's first: keep its size, or it's redrawn in a
+        // default 16:9 shape (stretched) meanwhile.
+        val prev = _state.value
+        _state.value = State(phase = Phase.CONNECTING, seekingTo = seekingTo, width = prev.width, height = prev.height)
         seekAskedNs = System.nanoTime()
         runCatching {
             control.execute {
@@ -113,7 +116,7 @@ class StreamPlayer : MediaSink {
                 handle = try {
                     open(this)
                 } catch (e: Exception) {
-                    _state.value = State(phase = Phase.ERROR, error = e.message ?: e.toString())
+                    _state.update { State(phase = Phase.ERROR, error = e.message ?: e.toString(), width = it.width, height = it.height) }
                     null
                 }
             }

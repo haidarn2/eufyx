@@ -1,5 +1,6 @@
 package dev.eufyfix.app.ui
 
+import kotlinx.coroutines.flow.first
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -32,6 +33,9 @@ class PlayerController(private val model: AppModel, val sn: String, private val 
     var message by mutableStateOf<String?>(null)
     /** How the HomeBase is reached right now: "local" | "remote" | "relay" | null (see EufyBackend.route). */
     var route by mutableStateOf<String?>(null)
+        private set
+    /** While reconnecting after a network switch: the new network's kind ("wifi" | "cellular" | ...). */
+    var switching by mutableStateOf<String?>(null)
         private set
     var nightVision by mutableStateOf((device?.props?.get("nightVision") as? Number)?.toInt())
         private set
@@ -80,11 +84,14 @@ class PlayerController(private val model: AppModel, val sn: String, private val 
                 if (n == seen) return@collect
                 seen = n
                 if (backgrounded) return@collect
-                message = "Network changed: reconnecting…"
+                switching = model.networkKind
                 onBackground()
                 onForeground()
-                kotlinx.coroutines.delay(2500)
-                if (message == "Network changed: reconnecting…") message = null
+                // Until the new stream shows its first frame (or gives up).
+                kotlinx.coroutines.withTimeoutOrNull(30_000) {
+                    player.state.first { it.phase == StreamPlayer.Phase.PLAYING || it.phase == StreamPlayer.Phase.ERROR }
+                }
+                switching = null
             }
         }
         if (startTab == "playback") showPlayback(event) else showLive()

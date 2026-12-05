@@ -1,5 +1,7 @@
 package dev.eufyfix.app.ui
 
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.ui.graphics.graphicsLayer
 import android.app.Activity
 import android.content.pm.ActivityInfo
 import androidx.activity.compose.BackHandler
@@ -322,6 +324,15 @@ private fun MenuRow(label: String, content: @Composable () -> Unit) {
 
 @Composable
 private fun androidx.compose.foundation.layout.BoxScope.StatusOverlay(st: StreamPlayer.State, ctl: PlayerController, modifier: Modifier) {
+    androidx.compose.animation.AnimatedVisibility(
+        ctl.switching != null, Modifier.matchParentSize(),
+        enter = androidx.compose.animation.fadeIn(), exit = androidx.compose.animation.fadeOut(),
+    ) {
+        var kind by remember { mutableStateOf("other") }
+        ctl.switching?.let { kind = it } // keep showing it while fading out
+        SwitchingOverlay(kind)
+    }
+    if (ctl.switching != null) return
     val seeking = st.seekingTo
     if (seeking != null && st.phase != StreamPlayer.Phase.ERROR) {
         // The old picture stays, dimmed, under a clear "going there" so a seek never looks like a freeze.
@@ -341,6 +352,41 @@ private fun androidx.compose.foundation.layout.BoxScope.StatusOverlay(st: Stream
         StreamPlayer.Phase.ERROR -> Text(st.error ?: "Stream error", color = Color.White, fontSize = 13.sp, modifier = modifier.background(Color(0xAA000000), RoundedCornerShape(8.dp)).padding(10.dp))
         StreamPlayer.Phase.ENDED -> if (ctl.tab == "live") Text("Stream ended", color = Color.White, fontSize = 13.sp, modifier = modifier.background(Color(0xAA000000), RoundedCornerShape(8.dp)).padding(10.dp))
         else -> Unit
+    }
+}
+
+/** Reconnecting after the phone switched networks: the frozen picture dims under the new network's icon, pulsing. */
+@Composable
+private fun SwitchingOverlay(kind: String) {
+    val t = androidx.compose.animation.core.rememberInfiniteTransition(label = "switch")
+    val pulse by t.animateFloat(
+        0f, 1f, androidx.compose.animation.core.infiniteRepeatable(androidx.compose.animation.core.tween(1400, easing = androidx.compose.animation.core.LinearEasing)),
+        label = "pulse",
+    )
+    val (icon, label) = when (kind) {
+        "wifi" -> Ic.wifi to "Switching to Wi-Fi"
+        "cellular" -> Ic.cell to "Switching to mobile data"
+        "ethernet" -> Ic.globe to "Switching to Ethernet"
+        else -> Ic.globe to "Switching networks"
+    }
+    Box(Modifier.fillMaxSize().background(Color(0xA6000000)), contentAlignment = Alignment.Center) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Box(Modifier.size(96.dp), contentAlignment = Alignment.Center) {
+                // Two rings expanding out of the icon, half a cycle apart.
+                for (phase in listOf(0f, 0.5f)) {
+                    val p = (pulse + phase) % 1f
+                    Box(
+                        Modifier.size(44.dp).graphicsLayer { scaleX = 1f + p * 1.2f; scaleY = scaleX; alpha = (1f - p) * 0.6f }
+                            .border(2.dp, Color(0xFF8FB8FF), CircleShape),
+                    )
+                }
+                Box(Modifier.size(44.dp).background(Color(0x334F8CFF), CircleShape), contentAlignment = Alignment.Center) {
+                    Icon(icon, null, tint = Color.White, modifier = Modifier.size(24.dp))
+                }
+            }
+            Text(label + "…", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 8.dp))
+            Text("Reconnecting to the HomeBase", color = Color(0xB3FFFFFF), fontSize = 12.sp, modifier = Modifier.padding(top = 2.dp))
+        }
     }
 }
 
