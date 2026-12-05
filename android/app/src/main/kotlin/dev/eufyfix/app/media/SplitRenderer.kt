@@ -52,6 +52,19 @@ class SplitRenderer(output: Surface) {
         handler.post { if (!released) draw(redrawOnly = true) }
     }
 
+    /**
+     * Where on the output the picture goes (px, top-left origin); the rest is black. Null = the whole output.
+     * Lets the surface fill the screen while the picture is fitted, pulled or bounced inside it.
+     */
+    @Volatile private var target: FloatArray? = null
+
+    fun setTarget(x: Float, y: Float, w: Float, h: Float) {
+        val t = target
+        if (t != null && t[0] == x && t[1] == y && t[2] == w && t[3] == h) return
+        target = floatArrayOf(x, y, w, h)
+        handler.post { if (!released) draw(redrawOnly = true) }
+    }
+
     /** Where the decoder should render. Valid once the constructor returns. */
     lateinit var input: Surface
         private set
@@ -136,12 +149,18 @@ class SplitRenderer(output: Surface) {
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, tex)
         GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(program, "uTex"), 1, false, matrix, 0)
         val c = crop
-        if (c != null) quad(0, width, c[2], c[3], c[0], c[1])
+        val t = target
+        // The picture's rectangle in GL viewport terms (bottom-left origin).
+        val px = t?.get(0)?.toInt() ?: 0
+        val pw = t?.get(2)?.toInt() ?: width
+        val ph = t?.get(3)?.toInt() ?: height
+        val py = if (t != null) (height - t[1] - t[3]).toInt() else 0
+        if (c != null) quad(px, py, pw, ph, c[2], c[3], c[0], c[1])
         else {
-            val half = width / 2
+            val half = pw / 2
             // In texture space t=1 is the top of the picture: the top lens is t 0.5..1, the bottom lens 0..0.5.
-            quad(0, half, 0.5f, 1f)
-            quad(half, width - half, 0f, 0.5f)
+            quad(px, py, half, ph, 0.5f, 1f)
+            quad(px + half, py, pw - half, ph, 0f, 0.5f)
         }
         if (!redrawOnly) EGLExt.eglPresentationTimeANDROID(display, surface, st.timestamp)
         EGL14.eglSwapBuffers(display, surface)
@@ -150,8 +169,8 @@ class SplitRenderer(output: Surface) {
     private val pos: FloatBuffer = floats(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)
     private val uv: FloatBuffer = ByteBuffer.allocateDirect(8 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
 
-    private fun quad(x: Int, w: Int, t0: Float, t1: Float, s0: Float = 0f, s1: Float = 1f) {
-        GLES20.glViewport(x, 0, w, height)
+    private fun quad(x: Int, y: Int, w: Int, h: Int, t0: Float, t1: Float, s0: Float = 0f, s1: Float = 1f) {
+        GLES20.glViewport(x, y, w, h)
         uv.clear()
         uv.put(floatArrayOf(s0, t0, s1, t0, s0, t1, s1, t1)).position(0)
         val aPos = GLES20.glGetAttribLocation(program, "aPos")
