@@ -23,6 +23,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -79,7 +81,7 @@ import androidx.compose.animation.core.VectorConverter
 private val WIRED_MODELS = setOf("T8172", "T8600")
 
 @Composable
-fun HomeScreen(model: AppModel, onOpen: (sn: String, tab: String, event: RecordedEvent?) -> Unit, onSettings: () -> Unit) {
+fun HomeScreen(model: AppModel, onOpen: (sn: String, tab: String, event: RecordedEvent?) -> Unit) {
     val state by model.home.collectAsStateWithLifecycle()
     // Camera order: press and hold a card, then drag it. Saved on this phone; cameras added later go last.
     val gridState = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
@@ -187,8 +189,8 @@ fun HomeScreen(model: AppModel, onOpen: (sn: String, tab: String, event: Recorde
             if (settling == key) settling = null
         }
     }
-    Column(Modifier.fillMaxSize().background(C.bg).windowInsetsPadding(WindowInsets.safeDrawing)) {
-        TopBar(onRefresh = model::refresh, onSettings = onSettings)
+    Column(Modifier.fillMaxSize().background(C.bg).windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))) {
+        TopBar(onRefresh = model::refresh)
         LazyVerticalGrid(
             state = gridState,
             modifier = Modifier.fillMaxSize().pointerInput(Unit) {
@@ -226,7 +228,7 @@ fun HomeScreen(model: AppModel, onOpen: (sn: String, tab: String, event: Recorde
                 }
             },
             columns = GridCells.Adaptive(minSize = 300.dp),
-            contentPadding = PaddingValues(16.dp),
+            contentPadding = PaddingValues(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 16.dp + LocalBottomClearance.current),
             horizontalArrangement = Arrangement.spacedBy(14.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
@@ -301,7 +303,7 @@ private fun summary(cams: List<Device>): String {
 }
 
 @Composable
-private fun TopBar(onRefresh: () -> Unit, onSettings: () -> Unit) {
+private fun TopBar(onRefresh: () -> Unit) {
     Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
         Box(
             Modifier.size(30.dp).clip(RoundedCornerShape(9.dp)).background(Brush.linearGradient(listOf(Color(0xFF5B9BFF), Color(0xFF3A6FE0)))),
@@ -311,7 +313,6 @@ private fun TopBar(onRefresh: () -> Unit, onSettings: () -> Unit) {
         Text("eufy-fix", fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = C.text)
         Spacer(Modifier.weight(1f))
         IconButton(onClick = onRefresh) { Icon(Ic.refresh, "Refresh", tint = C.text, modifier = Modifier.size(20.dp)) }
-        IconButton(onClick = onSettings) { Icon(Ic.settings, "Settings", tint = C.text, modifier = Modifier.size(20.dp)) }
     }
 }
 

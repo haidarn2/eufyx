@@ -74,7 +74,6 @@ class MainActivity : ComponentActivity() {
                         dev.eufyfix.app.ui.MainTabs(
                             model, tab, onTab = { tab = it },
                             onOpen = { sn, t, ev -> screen = Screen.Player(sn, t, ev) },
-                            onSettings = { screen = Screen.Settings },
                         )
                     }
                     Screen.Settings -> SettingsScreen(model) { screen = Screen.Home }
