@@ -107,9 +107,10 @@ class VideoDecoder(
         handler.post {
             val c = codec ?: return@post
             try {
+                // Same codec, so its callbacks stay valid: `generation` only changes when the codec is replaced
+                // (bumping it here silenced every later callback and froze the picture after a seek).
                 c.flush()
                 freeInputs.clear()
-                generation++
                 c.start() // async mode: start again after flush to get input buffers back
             } catch (e: Exception) {
                 releaseCodec()
@@ -184,8 +185,16 @@ class VideoDecoder(
                 needKey = false
             }
             val idx = freeInputs.pollFirst()!!
+            val buf = try {
+                c.getInputBuffer(idx)
+            } catch (e: IllegalStateException) {
+                null // an index from before a flush: gone, the codec hands out fresh ones
+            }
+            if (buf == null) {
+                synchronized(lock) { pending.addFirst(f) }
+                continue
+            }
             try {
-                val buf = c.getInputBuffer(idx) ?: continue
                 buf.clear()
                 if (f.data.size > buf.capacity()) {
                     // Bigger than the codec's input buffers: skip to the next keyframe instead of corrupting.

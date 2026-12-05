@@ -261,6 +261,7 @@ internal object ContinuousPlayback {
                             if (!u.keyframe || ts < g.from) accept = false
                             else if (g.seek && ts > g.from + 15_000 && System.currentTimeMillis() - g.at < 600) accept = false
                             else {
+                                if (g.seek) log("$tag seek landed: ${System.currentTimeMillis() - g.at} ms, first keyframe ${ts - g.from} ms after the request")
                                 gate = null
                                 if (firstMs == null) firstMs = System.currentTimeMillis() - t0
                                 if (feedFor() != feed) tick.execute { synchronized(lock) { refeed() } }
@@ -360,12 +361,14 @@ internal object ContinuousPlayback {
                 var k = -1
                 for (i in all.indices.reversed()) if (all[i].key && all[i].ts <= t) { k = i; break }
                 if (k >= 0 && all[k].ts >= t - 6_000 && lastQueuedTs >= t && gate == null) {
+                    log("$tag seek ${java.time.Instant.ofEpochMilli(t)}: from buffer (keyframe ${t - all[k].ts} ms before)")
                     history = ArrayList(all.subList(0, k))
                     historyBytes = history.sumOf { it.data.size.toLong() }
                     queue = ArrayList(all.subList(k, all.size))
                     lastReleased = null
                     throttle()
                 } else {
+                    log("$tag seek ${java.time.Instant.ofEpochMilli(t)}: refeed from the HomeBase")
                     queue = ArrayList(); history = ArrayList(); historyBytes = 0
                     lastReleased = null; lastQueuedTs = Long.MIN_VALUE; lastVideoTs = null
                     startFeed((Math.floorDiv(t, 1000L) - PRE_ROLL_S) * 1000, seek = true)

@@ -251,6 +251,7 @@ class PlayerController(private val model: AppModel, val sn: String, private val 
         val ms = (dayStartSec() + sec.coerceAtLeast(0)) * 1000L
         message = null
         paused = hold
+        android.util.Log.d("eufy-app", "seekTo ${clock12(sec, seconds = true)} in-stream=${mode == "cont" && player.state.value.phase.let { it == StreamPlayer.Phase.PLAYING || it == StreamPlayer.Phase.CONNECTING }}")
         if (mode == "cont" && player.state.value.phase.let { it == StreamPlayer.Phase.PLAYING || it == StreamPlayer.Phase.CONNECTING }) {
             player.seek(ms, hold)
             return
@@ -279,6 +280,7 @@ class PlayerController(private val model: AppModel, val sn: String, private val 
      * after it (the previous one when nothing follows).
      */
     fun seekNear(sec: Int) {
+        android.util.Log.d("eufy-app", "seekNear ${clock12(sec, seconds = true)} mode=$mode phase=${player.state.value.phase} covered=${covered(sec)}")
         if (isToday() && sec >= System.currentTimeMillis() / 1000 - dayStartSec()) { message = "That hasn't happened yet."; return }
         if (covered(sec)) return seekTo(sec)
         events.firstOrNull { sec >= it.startSec - 2 && sec <= it.endSec }?.let { return playClip(it) }
