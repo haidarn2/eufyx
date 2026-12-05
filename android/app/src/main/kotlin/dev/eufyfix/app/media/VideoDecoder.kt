@@ -1,0 +1,287 @@
+package dev.eufyfix.app.media
+
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaCodecList
+import android.media.MediaFormat
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.util.Log
+import android.view.Surface
+import dev.eufyfix.core.api.VideoCodec
+import java.nio.ByteBuffer
+import java.util.ArrayDeque
+
+/**
+ * Hardware H.264/H.265 decoding straight onto a [Surface] (no copies of decoded pictures, no GL pass).
+ *
+ * Frames come in from the network thread ([submit]), are queued, and fed to the codec on its own callback
+ * thread as input buffers free up. Each decoded picture is released to the surface at the time the
+ * [Pacer] gives it, which SurfaceFlinger then presents on the matching vsync. That's the jitter buffer:
+ * the decoder runs as fast as it can, and only presentation waits.
+ *
+ * A new codec, resolution or a decoder error rebuilds the codec at the next keyframe.
+ */
+class VideoDecoder(
+    private val listener: Listener,
+) {
+    interface Listener {
+        /** The decoded picture size (after crop) changed. Called on the decoder thread. */
+        fun onVideoSize(width: Int, height: Int) {}
+
+        /** A picture was handed to the display for `timestampMs` (the stream's timestamp). Decoder thread. */
+        fun onRendered(timestampMs: Long) {}
+
+        fun onError(message: String) {}
+    }
+
+    private class Frame(val data: ByteArray, val ptsUs: Long, val key: Boolean, val presentNs: Long)
+
+    private val thread = HandlerThread("video-decoder", android.os.Process.THREAD_PRIORITY_DISPLAY).apply { start() }
+    private val handler = Handler(thread.looper)
+    private val lock = Any()
+    private val pending = ArrayDeque<Frame>() // guarded by lock
+    private val freeInputs = ArrayDeque<Int>() // decoder thread only
+
+    // Presentation times by pts, for the output side (no B-frames in these streams, so order is kept).
+    private val ring = 128
+    private val ringPts = LongArray(ring)
+    private val ringNs = LongArray(ring)
+    private var ringHead = 0
+
+    @Volatile private var surface: Surface? = null
+    private var codec: MediaCodec? = null
+    private var codecName = ""
+    private var mime: String? = null
+    private var width = 0
+    private var height = 0
+    private var needKey = true
+    private var generation = 0 // bumps on every rebuild; stale callbacks are ignored
+
+    @Volatile var framesIn = 0L; private set
+    @Volatile var framesOut = 0L; private set
+    @Volatile var dropped = 0L; private set
+    val decoderName: String get() = codecName
+
+    fun setSurface(s: Surface?) {
+        handler.post {
+            if (s === surface) return@post
+            surface = s
+            if (s == null) {
+                releaseCodec()
+                needKey = true
+            } else if (codec != null) {
+                try {
+                    codec?.setOutputSurface(s)
+                } catch (e: Exception) {
+                    releaseCodec()
+                    needKey = true
+                }
+            }
+        }
+    }
+
+    /** Queue one access unit. `presentNs` is when it should be shown (System.nanoTime()). Any thread. */
+    fun submit(codecType: VideoCodec, keyframe: Boolean, timestampMs: Long, w: Int, h: Int, data: ByteArray, presentNs: Long) {
+        framesIn++
+        handler.post { maybeReconfigure(codecType, keyframe, w, h, data) }
+        synchronized(lock) {
+            // Never let the queue grow without bound (decoder stalled, surface gone): keep from the last keyframe.
+            if (pending.size > 90) {
+                if (keyframe) {
+                    dropped += pending.size
+                    pending.clear()
+                } else return
+            }
+            pending.addLast(Frame(data, timestampMs * 1000, keyframe, presentNs))
+        }
+        handler.post(::feed)
+    }
+
+    /** Drop everything queued and in the codec (a seek). The next frame must be a keyframe. */
+    fun flush() {
+        synchronized(lock) { pending.clear() }
+        handler.post {
+            val c = codec ?: return@post
+            try {
+                c.flush()
+                freeInputs.clear()
+                generation++
+                c.start() // async mode: start again after flush to get input buffers back
+            } catch (e: Exception) {
+                releaseCodec()
+            }
+            needKey = true
+        }
+    }
+
+    fun release() {
+        handler.post {
+            releaseCodec()
+            thread.quitSafely()
+        }
+    }
+
+    // ---- decoder thread ------------------------------------------------------------------------
+
+    private fun maybeReconfigure(type: VideoCodec, keyframe: Boolean, w: Int, h: Int, data: ByteArray) {
+        if (!keyframe) return
+        val s = surface ?: return
+        val changed = codec == null || type.mime != mime || (w > 0 && h > 0 && (w != width || h != height))
+        if (!changed) return
+        releaseCodec()
+        mime = type.mime
+        width = if (w > 0) w else 1920
+        height = if (h > 0) h else 1080
+        val format = MediaFormat.createVideoFormat(type.mime, width, height).apply {
+            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(2 * 1024 * 1024, data.size * 2))
+            setInteger(MediaFormat.KEY_PRIORITY, 0) // realtime
+            if (Build.VERSION.SDK_INT >= 30) setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            for ((i, csd) in ParameterSets.csd(type, data).withIndex()) setByteBuffer("csd-$i", ByteBuffer.wrap(csd))
+        }
+        val name = pickDecoder(type.mime, width, height)
+        try {
+            val c = if (name != null) MediaCodec.createByCodecName(name) else MediaCodec.createDecoderByType(type.mime)
+            val gen = ++generation
+            c.setCallback(Callbacks(gen), handler)
+            c.configure(format, s, null, 0)
+            c.start()
+            codec = c
+            codecName = c.name
+            needKey = true
+            Log.i(TAG, "decoder ${c.name} ${type.mime} ${width}x$height")
+        } catch (e: Exception) {
+            Log.e(TAG, "decoder setup failed", e)
+            listener.onError("This phone can't decode ${type.name} ${width}x$height: ${e.message}")
+            releaseCodec()
+        }
+    }
+
+    private fun feed() {
+        val c = codec ?: return
+        while (freeInputs.isNotEmpty()) {
+            val f = synchronized(lock) { pending.pollFirst() } ?: return
+            if (needKey) {
+                if (!f.key) {
+                    dropped++
+                    continue
+                }
+                needKey = false
+            }
+            val idx = freeInputs.pollFirst()!!
+            try {
+                val buf = c.getInputBuffer(idx) ?: continue
+                buf.clear()
+                if (f.data.size > buf.capacity()) {
+                    // Bigger than the codec's input buffers: skip to the next keyframe instead of corrupting.
+                    c.queueInputBuffer(idx, 0, 0, f.ptsUs, 0)
+                    needKey = true
+                    dropped++
+                    continue
+                }
+                buf.put(f.data)
+                remember(f.ptsUs, f.presentNs)
+                c.queueInputBuffer(idx, 0, f.data.size, f.ptsUs, if (f.key) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
+            } catch (e: Exception) {
+                Log.w(TAG, "queueInput failed", e)
+                rebuildLater()
+                return
+            }
+        }
+    }
+
+    private fun remember(pts: Long, ns: Long) {
+        ringPts[ringHead] = pts
+        ringNs[ringHead] = ns
+        ringHead = (ringHead + 1) % ring
+    }
+
+    private fun presentTime(pts: Long): Long {
+        var i = ringHead
+        repeat(ring) {
+            i = (i - 1 + ring) % ring
+            if (ringPts[i] == pts) return ringNs[i]
+        }
+        return System.nanoTime()
+    }
+
+    private fun rebuildLater() {
+        releaseCodec()
+        needKey = true
+    }
+
+    private fun releaseCodec() {
+        generation++
+        freeInputs.clear()
+        codec?.let {
+            try { it.stop() } catch (_: Exception) {}
+            try { it.release() } catch (_: Exception) {}
+        }
+        codec = null
+        mime = null
+    }
+
+    private inner class Callbacks(private val gen: Int) : MediaCodec.Callback() {
+        override fun onInputBufferAvailable(codec: MediaCodec, index: Int) {
+            if (gen != generation) return
+            freeInputs.addLast(index)
+            feed()
+        }
+
+        override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
+            if (gen != generation) return
+            try {
+                if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
+                    codec.releaseOutputBuffer(index, false)
+                    return
+                }
+                val now = System.nanoTime()
+                val at = presentTime(info.presentationTimeUs)
+                if (at < now - 250_000_000L && synchronized(lock) { pending.isNotEmpty() }) {
+                    // Far behind with more coming: skip this picture rather than show it late.
+                    codec.releaseOutputBuffer(index, false)
+                    dropped++
+                    return
+                }
+                codec.releaseOutputBuffer(index, maxOf(at, now))
+                framesOut++
+                listener.onRendered(info.presentationTimeUs / 1000)
+            } catch (e: IllegalStateException) {
+                // released or flushed meanwhile
+            }
+        }
+
+        override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) {
+            if (gen != generation) return
+            Log.w(TAG, "codec error (recoverable=${e.isRecoverable}, transient=${e.isTransient})", e)
+            rebuildLater()
+        }
+
+        override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {
+            if (gen != generation) return
+            var w = format.getInteger(MediaFormat.KEY_WIDTH)
+            var h = format.getInteger(MediaFormat.KEY_HEIGHT)
+            if (format.containsKey("crop-right") && format.containsKey("crop-left")) {
+                w = format.getInteger("crop-right") - format.getInteger("crop-left") + 1
+                h = format.getInteger("crop-bottom") - format.getInteger("crop-top") + 1
+            }
+            listener.onVideoSize(w, h)
+        }
+    }
+
+    companion object {
+        private const val TAG = "VideoDecoder"
+        private val codecList by lazy { MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos }
+
+        /** A hardware decoder that supports this size, else any decoder that does, else null (system default). */
+        fun pickDecoder(mime: String, w: Int, h: Int): String? {
+            val candidates = codecList.filter { !it.isEncoder && it.supportedTypes.any { t -> t.equals(mime, true) } }
+            fun fits(info: MediaCodecInfo) = try {
+                info.getCapabilitiesForType(mime).videoCapabilities?.isSizeSupported(w, h) == true
+            } catch (_: Exception) { false }
+            fun hw(info: MediaCodecInfo) = if (Build.VERSION.SDK_INT >= 29) info.isHardwareAccelerated else !info.name.startsWith("OMX.google") && !info.name.startsWith("c2.android")
+            return candidates.firstOrNull { hw(it) && fits(it) }?.name ?: candidates.firstOrNull { fits(it) }?.name
+        }
+    }
+}

@@ -1,0 +1,184 @@
+package dev.eufyfix.app.media
+
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
+import android.media.MediaCodec
+import android.media.MediaFormat
+import android.os.Handler
+import android.os.HandlerThread
+import android.util.Log
+import dev.eufyfix.core.api.AudioCodec
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+/**
+ * Camera audio: AAC-LC (ADTS) through MediaCodec, G.711 A-law decoded here, out through a low-latency
+ * AudioTrack. It keeps only about [targetDelayMs] of sound queued (the video's jitter delay, so sound and
+ * picture stay together); anything beyond that is dropped instead of letting latency pile up.
+ */
+class AudioPlayer {
+    private val thread = HandlerThread("audio", android.os.Process.THREAD_PRIORITY_URGENT_AUDIO).apply { start() }
+    private val handler = Handler(thread.looper)
+    private var track: AudioTrack? = null
+    private var trackRate = 0
+    private var trackChannels = 0
+    private var written = 0L // frames written to the track
+    private var codec: MediaCodec? = null
+    private var codecKey = ""
+
+    @Volatile var muted = false
+        set(v) {
+            field = v
+            handler.post { track?.setVolume(if (v) 0f else 1f) }
+        }
+
+    @Volatile var targetDelayMs = 150.0
+
+    fun submit(codecType: AudioCodec, data: ByteArray) {
+        if (muted) return
+        handler.post {
+            try {
+                when (codecType) {
+                    AudioCodec.AAC_LC -> decodeAdts(data)
+                    AudioCodec.G711A -> writePcm(alaw(data), 8000, 1)
+                    AudioCodec.AAC_ELD -> Unit // needs an AudioSpecificConfig the stream doesn't carry yet
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "audio frame failed", e)
+                releaseCodec()
+            }
+        }
+    }
+
+    /** Forget queued sound (a seek or a pause). */
+    fun flush() {
+        handler.post {
+            track?.let {
+                it.pause()
+                it.flush()
+                it.play()
+            }
+            written = 0
+            codec?.let { try { it.flush() } catch (_: Exception) { releaseCodec() } }
+        }
+    }
+
+    fun release() {
+        handler.post {
+            releaseCodec()
+            track?.release()
+            track = null
+            thread.quitSafely()
+        }
+    }
+
+    // ---- AAC -----------------------------------------------------------------------------------
+
+    private fun decodeAdts(adts: ByteArray) {
+        if (adts.size < 7 || adts[0] != 0xFF.toByte() || (adts[1].toInt() and 0xF0) != 0xF0) return
+        val profile = ((adts[2].toInt() shr 6) and 3) + 1 // audio object type
+        val freqIdx = (adts[2].toInt() shr 2) and 0xF
+        val channels = ((adts[2].toInt() and 1) shl 2) or ((adts[3].toInt() shr 6) and 3)
+        val rate = SAMPLE_RATES.getOrNull(freqIdx) ?: return
+        val key = "$profile/$freqIdx/$channels"
+        if (codec == null || key != codecKey) {
+            releaseCodec()
+            val fmt = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, rate, maxOf(1, channels)).apply {
+                setInteger(MediaFormat.KEY_IS_ADTS, 1)
+                val asc = byteArrayOf(((profile shl 3) or (freqIdx shr 1)).toByte(), (((freqIdx and 1) shl 7) or (maxOf(1, channels) shl 3)).toByte())
+                setByteBuffer("csd-0", ByteBuffer.wrap(asc))
+            }
+            codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_AUDIO_AAC).also {
+                it.configure(fmt, null, null, 0)
+                it.start()
+            }
+            codecKey = key
+        }
+        val c = codec!!
+        val inIdx = c.dequeueInputBuffer(5_000)
+        if (inIdx >= 0) {
+            val b = c.getInputBuffer(inIdx)!!
+            b.clear()
+            b.put(adts)
+            c.queueInputBuffer(inIdx, 0, adts.size, 0, 0)
+        }
+        val info = MediaCodec.BufferInfo()
+        while (true) {
+            val outIdx = c.dequeueOutputBuffer(info, 0)
+            if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED || outIdx == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED) continue
+            if (outIdx < 0) break
+            val out = c.getOutputBuffer(outIdx)!!
+            out.position(info.offset).limit(info.offset + info.size)
+            val pcm = ShortArray(info.size / 2)
+            out.order(ByteOrder.nativeOrder()).asShortBuffer().get(pcm)
+            val fmt = c.outputFormat
+            writePcm(pcm, fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE), fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT))
+            c.releaseOutputBuffer(outIdx, false)
+        }
+    }
+
+    private fun releaseCodec() {
+        codec?.let {
+            try { it.stop() } catch (_: Exception) {}
+            try { it.release() } catch (_: Exception) {}
+        }
+        codec = null
+        codecKey = ""
+    }
+
+    // ---- output --------------------------------------------------------------------------------
+
+    private fun writePcm(pcm: ShortArray, rate: Int, channels: Int) {
+        if (pcm.isEmpty()) return
+        val t = ensureTrack(rate, channels)
+        val queuedFrames = written - t.playbackHeadPosition.toLong().and(0xFFFFFFFFL)
+        val queuedMs = queuedFrames * 1000.0 / rate
+        if (queuedMs > targetDelayMs + 250) return // too far behind: drop rather than add latency
+        val n = t.write(pcm, 0, pcm.size, AudioTrack.WRITE_NON_BLOCKING)
+        if (n > 0) written += n / channels
+    }
+
+    private fun ensureTrack(rate: Int, channels: Int): AudioTrack {
+        track?.let { if (trackRate == rate && trackChannels == channels) return it }
+        track?.release()
+        val mask = if (channels >= 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
+        val min = AudioTrack.getMinBufferSize(rate, mask, AudioFormat.ENCODING_PCM_16BIT)
+        val t = AudioTrack.Builder()
+            .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MOVIE).build())
+            .setAudioFormat(AudioFormat.Builder().setSampleRate(rate).setChannelMask(mask).setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
+            .setBufferSizeInBytes(maxOf(min, rate * channels * 2)) // up to ~1 s; we keep far less queued
+            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .build()
+        t.setVolume(if (muted) 0f else 1f)
+        // Start a little behind so sound lines up with the delayed picture.
+        val lead = ShortArray(((targetDelayMs / 1000.0) * rate).toInt() * channels)
+        t.write(lead, 0, lead.size, AudioTrack.WRITE_NON_BLOCKING)
+        written = (lead.size / channels).toLong()
+        t.play()
+        track = t
+        trackRate = rate
+        trackChannels = channels
+        return t
+    }
+
+    companion object {
+        private const val TAG = "AudioPlayer"
+        private val SAMPLE_RATES = intArrayOf(96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350)
+
+        private val ALAW = ShortArray(256) { i ->
+            var a = i xor 0x55
+            var t = (a and 0x0f) shl 4
+            val seg = (a and 0x70) shr 4
+            t = when (seg) {
+                0 -> t + 8
+                1 -> t + 0x108
+                else -> (t + 0x108) shl (seg - 1)
+            }
+            (if (a and 0x80 != 0) t else -t).toShort()
+        }
+
+        fun alaw(data: ByteArray) = ShortArray(data.size) { ALAW[data[it].toInt() and 0xff] }
+    }
+}

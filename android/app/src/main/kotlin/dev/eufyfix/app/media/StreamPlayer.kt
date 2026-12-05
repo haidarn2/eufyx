@@ -1,0 +1,153 @@
+package dev.eufyfix.app.media
+
+import android.view.Surface
+import dev.eufyfix.core.api.AudioCodec
+import dev.eufyfix.core.api.MediaSink
+import dev.eufyfix.core.api.StreamHandle
+import dev.eufyfix.core.api.VideoCodec
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+
+/**
+ * One on-screen stream: receives a backend stream as a [MediaSink], paces it ([Pacer]) and drives the
+ * [VideoDecoder] and [AudioPlayer]. Live and 24/7 playback work the same way (both arrive in real time).
+ * The UI observes [state]; it's updated a few times a second at most, never per frame.
+ */
+class StreamPlayer : MediaSink {
+    enum class Phase { IDLE, CONNECTING, PLAYING, ENDED, ERROR }
+
+    data class State(
+        val phase: Phase = Phase.IDLE,
+        val width: Int = 0,
+        val height: Int = 0,
+        /** The stream timestamp of the picture on screen (recorded epoch ms in playback). */
+        val positionMs: Long = 0,
+        val firstFrameMs: Long = 0,
+        val jitterMs: Int = 0,
+        val fps: Double = 0.0,
+        val dropped: Long = 0,
+        val decoder: String = "",
+        val error: String? = null,
+    )
+
+    private val _state = MutableStateFlow(State())
+    val state: StateFlow<State> = _state.asStateFlow()
+
+    private val pacer = Pacer()
+    private val audio = AudioPlayer()
+    private var handle: StreamHandle? = null
+    private var startedNs = 0L
+    private var gotFirst = false
+    @Volatile private var speed = 1.0
+    private var lastUi = 0L
+    private var lastOut = 0L
+    private var lastOutNs = 0L
+
+    private val video = VideoDecoder(object : VideoDecoder.Listener {
+        override fun onVideoSize(width: Int, height: Int) = _state.update { it.copy(width = width, height = height) }
+        override fun onRendered(timestampMs: Long) {
+            val now = System.nanoTime()
+            if (!gotFirst) {
+                gotFirst = true
+                _state.update { it.copy(phase = Phase.PLAYING, firstFrameMs = (now - startedNs) / 1_000_000, decoder = decoderName) }
+            }
+            if (now - lastUi > 250_000_000L) {
+                val outs = framesOut
+                val fps = if (lastOutNs > 0) (outs - lastOut) * 1e9 / (now - lastOutNs) else 0.0
+                lastOut = outs
+                lastOutNs = now
+                lastUi = now
+                _state.update { it.copy(positionMs = timestampMs, jitterMs = pacer.jitterMs.toInt(), fps = fps, dropped = dropped) }
+            }
+        }
+        override fun onError(message: String) = _state.update { it.copy(phase = Phase.ERROR, error = message) }
+    })
+    private val decoderName: String get() = video.decoderName
+    private val framesOut: Long get() = video.framesOut
+    private val dropped: Long get() = video.dropped
+
+    var muted: Boolean
+        get() = audio.muted
+        set(v) { audio.muted = v }
+
+    fun setSurface(surface: Surface?) = video.setSurface(surface)
+
+    /** Start showing a stream: `open` is given this player as the sink and returns the backend's handle. */
+    fun play(speed: Int = 1, open: (MediaSink) -> StreamHandle) {
+        stopStream()
+        this.speed = speed.toDouble()
+        pacer.reset(this.speed)
+        gotFirst = false
+        startedNs = System.nanoTime()
+        _state.value = State(phase = Phase.CONNECTING)
+        handle = try {
+            open(this)
+        } catch (e: Exception) {
+            _state.value = State(phase = Phase.ERROR, error = e.message ?: e.toString())
+            null
+        }
+    }
+
+    fun seek(timestampMs: Long, hold: Boolean = false) {
+        handle?.seek(timestampMs, hold)
+    }
+
+    fun setSpeed(value: Int) {
+        speed = value.toDouble()
+        handle?.setSpeed(value)
+        synchronized(pacer) { pacer.reset(speed) }
+    }
+
+    fun setAudio(on: Boolean) {
+        muted = !on
+        handle?.setAudio(on)
+    }
+
+    fun pause() = handle?.pause()
+    fun resume() {
+        synchronized(pacer) { pacer.reset(speed) }
+        handle?.resume()
+    }
+
+    fun stopStream() {
+        handle?.let { runCatching { it.close() } }
+        handle = null
+        video.flush()
+        audio.flush()
+    }
+
+    fun release() {
+        stopStream()
+        video.release()
+        audio.release()
+    }
+
+    // ---- MediaSink (network thread) ------------------------------------------------------------
+
+    override fun onVideo(codec: VideoCodec, keyframe: Boolean, timestampMs: Long, width: Int, height: Int, data: ByteArray) {
+        val presentNs = synchronized(pacer) { pacer.onArrival(timestampMs, System.nanoTime()) }
+        audio.targetDelayMs = pacer.jitterMs
+        video.submit(codec, keyframe, timestampMs, width, height, data, presentNs)
+    }
+
+    override fun onAudio(timestampMs: Long, data: ByteArray, codec: AudioCodec) {
+        audio.submit(codec, data)
+    }
+
+    override fun onFlush() {
+        synchronized(pacer) { pacer.reset(speed) }
+        video.flush()
+        audio.flush()
+        gotFirst = false
+        startedNs = System.nanoTime()
+    }
+
+    override fun onEnd(error: Throwable?) {
+        _state.update {
+            if (error != null) it.copy(phase = Phase.ERROR, error = error.message ?: error.toString())
+            else it.copy(phase = Phase.ENDED)
+        }
+    }
+}

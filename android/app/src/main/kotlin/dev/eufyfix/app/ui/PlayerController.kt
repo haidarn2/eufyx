@@ -1,0 +1,278 @@
+package dev.eufyfix.app.ui
+
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import dev.eufyfix.app.AppModel
+import dev.eufyfix.app.media.RealtimeSink
+import dev.eufyfix.app.media.StreamPlayer
+import dev.eufyfix.core.api.PtzOp
+import dev.eufyfix.core.api.RecordedEvent
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
+import java.time.LocalDate
+import java.time.ZoneId
+
+/**
+ * The player's logic, Live and Playback: which stream runs, the day being browsed, autoplay, seeking.
+ * Compose state, so the screen recomposes from it.
+ */
+class PlayerController(private val model: AppModel, val sn: String, private val scope: CoroutineScope) {
+    val player = StreamPlayer().apply { muted = model.settings.muted }
+    val device get() = model.device(sn)
+
+    var tab by mutableStateOf("live")
+        private set
+    var lens by mutableStateOf(model.settings.lensView(sn))
+        private set
+    var muted by mutableStateOf(model.settings.muted)
+        private set
+    var message by mutableStateOf<String?>(null)
+    var nightVision by mutableStateOf((device?.props?.get("nightVision") as? Number)?.toInt())
+        private set
+
+    // ---- playback state ----
+    var day: LocalDate by mutableStateOf(LocalDate.now())
+        private set
+    var ranges by mutableStateOf<List<Pair<Int, Int>>>(emptyList())
+        private set
+    var events by mutableStateOf<List<RecordedEvent>>(emptyList())
+        private set
+    var loading by mutableStateOf(false)
+        private set
+    var mode by mutableStateOf<String?>(null) // null | "cont" | "clip"
+        private set
+    var clip by mutableStateOf<RecordedEvent?>(null)
+        private set
+    var paused by mutableStateOf(false)
+        private set
+    var speed by mutableStateOf(model.settings.playbackSpeed)
+        private set
+    var view by mutableStateOf(Pair(0f, DAY.toFloat()))
+
+    private var autoplay: Any? = null // true | "latest" | event id
+    private var loadJob: Job? = null
+    private var realtime: RealtimeSink? = null
+
+    private val zone = ZoneId.systemDefault()
+    fun dayStartSec(d: LocalDate = day) = d.atStartOfDay(zone).toEpochSecond()
+    fun isToday() = day == LocalDate.now()
+    fun covered(sec: Int) = ranges.any { sec >= it.first && sec < it.second }
+
+    fun open(startTab: String, event: RecordedEvent?) {
+        if (startTab == "playback") showPlayback(event) else showLive()
+    }
+
+    fun close() {
+        stopPlayback()
+        player.release()
+    }
+
+    // ---- live -----------------------------------------------------------------------------
+
+    fun showLive() {
+        stopPlayback()
+        tab = "live"
+        message = null
+        player.play { sink -> model.backend.live(sn, sink, audio = true) }
+    }
+
+    fun toggleMute() {
+        muted = !muted
+        model.settings.muted = muted
+        player.setAudio(!muted)
+    }
+
+    fun chooseLens(v: String) {
+        lens = v
+        model.settings.setLensView(sn, v)
+    }
+
+    fun ptz(op: PtzOp) = scope.launch {
+        try { model.backend.ptz(sn, op) } catch (e: Exception) { message = "PTZ: ${e.message}" }
+    }
+
+    fun setNightVision(v: Int) {
+        val prev = nightVision
+        nightVision = v
+        scope.launch {
+            try {
+                model.backend.setProperty(sn, "nightVision", v)
+            } catch (e: Exception) {
+                nightVision = prev
+                message = "Couldn't change night vision: ${e.message}"
+            }
+        }
+    }
+
+    // ---- playback -------------------------------------------------------------------------
+
+    fun showPlayback(event: RecordedEvent? = null) {
+        player.stopStream()
+        tab = "playback"
+        message = null
+        day = event?.let { LocalDate.parse(it.start.substring(0, 10)) } ?: LocalDate.now()
+        autoplay = event?.id ?: true
+        view = if (event != null) Pair((event.startSec - 1800f).coerceIn(0f, DAY - 3600f), 3600f) else Pair(0f, DAY.toFloat())
+        loadDay()
+    }
+
+    fun setDay(d: LocalDate, auto: Any? = null) {
+        if (d > LocalDate.now()) return
+        stopPlayback()
+        day = d
+        autoplay = auto
+        view = Pair(0f, DAY.toFloat())
+        loadDay()
+    }
+
+    private fun loadDay() {
+        loadJob?.cancel()
+        val d = day
+        loading = true
+        ranges = emptyList()
+        events = emptyList()
+        loadJob = scope.launch {
+            val from = dayStartSec(d)
+            val to = minOf(from + DAY, System.currentTimeMillis() / 1000)
+            val evD = async { runCatching { model.backend.events(sn, d.toString()) } }
+            val rgD = async { runCatching { if (to > from) model.backend.continuousRanges(sn, from, to) else emptyList() } }
+            val rg = rgD.await()
+            ranges = rg.getOrDefault(emptyList()).map { r -> Pair((r.startSec - from).toInt().coerceAtLeast(0), (r.endSec - from).toInt().coerceAtMost(DAY)) }.filter { it.second > it.first }
+            val ev = evD.await()
+            events = ev.getOrDefault(emptyList())
+            loading = false
+            if (ev.isFailure && rg.isFailure) message = "Couldn't load this day: ${ev.exceptionOrNull()?.message}"
+            else if (events.isEmpty() && ranges.isEmpty() && autoplay == null) message = "Nothing recorded on this day."
+            maybeAutoplay()
+        }
+    }
+
+    private fun maybeAutoplay() {
+        val a = autoplay ?: return
+        autoplay = null
+        when {
+            a is String && a != "latest" -> {
+                val e = events.firstOrNull { it.id == a }
+                if (e != null) playEvent(e) else message = "That event isn't on the HomeBase any more."
+            }
+            a == "latest" -> events.lastOrNull()?.let { playEvent(it) } ?: ranges.lastOrNull()?.let { seekTo(it.second - 60) }
+            ranges.isNotEmpty() -> seekTo(ranges.first().first)
+            events.isNotEmpty() -> playClip(events.first())
+            else -> findLatestDay()
+        }
+    }
+
+    private fun findLatestDay() = scope.launch {
+        for (i in 1..14) {
+            val d = LocalDate.now().minusDays(i.toLong())
+            val ev = runCatching { model.backend.events(sn, d.toString()) }.getOrNull() ?: continue
+            if (tab != "playback") return@launch
+            if (ev.isNotEmpty()) {
+                setDay(d, auto = "latest")
+                message = "Nothing recorded today. Showing ${dayLabel(d)}, the most recent day with recordings."
+                return@launch
+            }
+        }
+        message = "Nothing recorded in the last two weeks."
+    }
+
+    /** Seconds since midnight of the picture on screen, for the playhead and clock. */
+    fun playheadSec(positionMs: Long): Int? = when (mode) {
+        "cont" -> if (positionMs > 0) ((positionMs / 1000) - dayStartSec()).toInt() else null
+        "clip" -> clip?.let { it.startSec + (positionMs / 1000).toInt() }
+        else -> null
+    }
+
+    fun tap(sec: Int) {
+        if (!isToday() || sec < System.currentTimeMillis() / 1000 - dayStartSec()) {
+            if (covered(sec)) return seekTo(sec)
+            events.firstOrNull { sec >= it.startSec - 2 && sec <= it.endSec }?.let { return playClip(it) }
+            message = "Nothing recorded at ${clock12(sec)}."
+        } else message = "That hasn't happened yet."
+    }
+
+    fun playEvent(e: RecordedEvent) {
+        if (covered(e.startSec)) seekTo(e.startSec - 2) else playClip(e)
+    }
+
+    /** 24/7 from `sec` of the day: in the running stream if there is one, else a new one. */
+    fun seekTo(sec: Int, hold: Boolean = false) {
+        val ms = (dayStartSec() + sec.coerceAtLeast(0)) * 1000L
+        message = null
+        paused = hold
+        if (mode == "cont" && player.state.value.phase.let { it == StreamPlayer.Phase.PLAYING || it == StreamPlayer.Phase.CONNECTING }) {
+            player.seek(ms, hold)
+            return
+        }
+        stopRealtime()
+        mode = "cont"
+        clip = null
+        player.play(speed) { sink -> model.backend.playback(sn, ms / 1000, sink, speed = speed, audio = !muted).also { if (hold) it.seek(ms, true) } }
+    }
+
+    fun playClip(e: RecordedEvent) {
+        stopRealtime()
+        mode = "clip"
+        clip = e
+        paused = false
+        message = null
+        player.play(1) { sink ->
+            val rt = RealtimeSink(sink)
+            realtime = rt
+            model.backend.eventPlayback(sn, e.id, rt)
+        }
+    }
+
+    fun scrub(sec: Int) {
+        if (covered(sec)) seekTo(sec, hold = true)
+    }
+
+    fun scrubEnd(sec: Int) {
+        if (covered(sec)) seekTo(sec) else tap(sec)
+    }
+
+    fun togglePlay() {
+        if (mode == null) return maybeAutoplayFromStart()
+        paused = !paused
+        if (paused) { player.pause(); realtime?.paused = true } else { player.resume(); realtime?.paused = false }
+    }
+
+    private fun maybeAutoplayFromStart() {
+        autoplay = true
+        maybeAutoplay()
+    }
+
+    fun skip(seconds: Int) {
+        val pos = playheadSec(player.state.value.positionMs) ?: return
+        val target = (pos + seconds).coerceIn(0, DAY - 1)
+        if (mode == "cont") seekTo(target) else clip?.let { c -> if (covered(target)) seekTo(target) else if (target < c.startSec || target > c.endSec) tap(target) }
+    }
+
+    fun changeSpeed(v: Int) {
+        speed = v
+        model.settings.playbackSpeed = v
+        if (mode == "cont") player.setSpeed(v)
+    }
+
+    fun nextEvent(forward: Boolean) {
+        val pos = playheadSec(player.state.value.positionMs) ?: 0
+        val e = if (forward) events.firstOrNull { it.startSec > pos + 3 } else events.lastOrNull { it.startSec < pos - 3 }
+        e?.let { playEvent(it) }
+    }
+
+    private fun stopRealtime() {
+        realtime?.close()
+        realtime = null
+    }
+
+    private fun stopPlayback() {
+        stopRealtime()
+        player.stopStream()
+        mode = null
+        clip = null
+        paused = false
+    }
+}
