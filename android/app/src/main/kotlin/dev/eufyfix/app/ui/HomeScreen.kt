@@ -74,7 +74,7 @@ import androidx.compose.ui.zIndex
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.gestures.scrollBy
-import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.animation.core.VectorConverter
 
 private val WIRED_MODELS = setOf("T8172", "T8600")
 
@@ -88,67 +88,104 @@ fun HomeScreen(model: AppModel, onOpen: (sn: String, tab: String, event: Recorde
         state.cameras.sortedWith(compareBy<Device>({ order.indexOf(it.sn).let { i -> if (i < 0) Int.MAX_VALUE else i } }, { it.name.lowercase() }))
     }
     val currentCams by androidx.compose.runtime.rememberUpdatedState(cams)
+    // Reordering. Everything is in the list's own coordinates (the ones its layout info uses): `want` is where the
+    // held card's top-left should be drawn; the card is translated there from its slot at draw time, using that
+    // frame's layout, so it never lags a frame behind a swap or a scroll (that lag was the flicker).
     var dragging by remember { mutableStateOf<String?>(null) }
-    var dragOffset by remember { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
-    // Finger position (grid coordinates) and where on the card it took hold.
-    var finger by remember { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
-    var grab by remember { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
+    var want by remember { mutableStateOf(Offset.Zero) }
+    var finger by remember { mutableStateOf(Offset.Zero) } // grid pointer coordinates
+    var grab by remember { mutableStateOf(Offset.Zero) } // finger minus card top-left, at pickup
+    var gridH by remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
+    // After letting go, the card glides into its slot.
+    var settling by remember { mutableStateOf<String?>(null) }
+    val settle = remember { androidx.compose.animation.core.Animatable(Offset.Zero, Offset.VectorConverter) }
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
     val haptics = androidx.compose.ui.platform.LocalHapticFeedback.current
     val density = androidx.compose.ui.platform.LocalDensity.current
+    val pad = with(density) { 16.dp.toPx() } // the grid's content padding: pointer = layout offset + pad
+    fun slot(key: String) = gridState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == key }
     fun move(from: String, to: String) {
         val list = currentCams.map { it.sn }.toMutableList()
         val i = list.indexOf(from)
         val j = list.indexOf(to)
         if (i < 0 || j < 0) return
+        // A lazy list keeps its first visible item's *key* in place. When that card is the one moving, the list
+        // scrolls after it, the finger lands on the next card, it moves again... all the way to the bottom.
+        // Pin the scroll position by index instead.
+        val idx = gridState.firstVisibleItemIndex
+        val off = gridState.firstVisibleItemScrollOffset
         list.add(j, list.removeAt(i))
         order.clear()
         order.addAll(list)
+        gridState.requestScrollToItem(idx, off)
     }
-    /** Keep the picked-up card under the finger, and move it into whatever card slot the finger is over. */
+    /** Keep the held card under the finger; once its centre is over another card's slot, take that slot. */
     fun follow() {
         val key = dragging ?: return
+        want = finger - grab
         val info = gridState.layoutInfo.visibleItemsInfo
         val keys = currentCams.map { it.sn }
+        val size = (info.firstOrNull { it.key == key } ?: info.firstOrNull { it.key in keys })?.size ?: return
+        val cx = want.x + size.width / 2f
+        val cy = want.y + size.height / 2f
         val over = info.firstOrNull {
             it.key != key && it.key in keys &&
-                finger.x >= it.offset.x && finger.x <= it.offset.x + it.size.width && finger.y >= it.offset.y && finger.y <= it.offset.y + it.size.height
+                cx >= it.offset.x && cx <= it.offset.x + it.size.width && cy >= it.offset.y && cy <= it.offset.y + it.size.height
         }
         if (over != null) move(key, over.key as String)
-        val me = info.firstOrNull { it.key == key }
-        if (me != null) dragOffset = androidx.compose.ui.geometry.Offset(finger.x - grab.x - me.offset.x, finger.y - grab.y - me.offset.y)
     }
-    // While a card is held: every frame, scroll if the finger is near the top/bottom (faster the closer), and
-    // follow. Runs even when the finger is still, and survives the list scrolling (the gesture belongs to the grid).
+    // While a card is held, every frame: follow, and if the finger rests near the top/bottom edge, scroll after a
+    // short pause, slowly at first and faster the deeper and the longer it stays there.
     androidx.compose.runtime.LaunchedEffect(dragging) {
         if (dragging == null) return@LaunchedEffect
-        val edge = with(density) { 96.dp.toPx() }
-        val maxSpeed = with(density) { 18.dp.toPx() }
+        val edge = with(density) { 88.dp.toPx() }
+        val slow = with(density) { 140.dp.toPx() } // px/s on entering the edge zone
+        val fast = with(density) { 900.dp.toPx() } // px/s at the very edge after a while
+        var entered = 0L
+        var last = 0L
         while (dragging != null) {
-            androidx.compose.runtime.withFrameNanos { }
-            val start = gridState.layoutInfo.viewportStartOffset.toFloat()
-            val end = gridState.layoutInfo.viewportEndOffset.toFloat()
-            val speed = when {
-                finger.y < start + edge -> -maxSpeed * (1f - (finger.y - start).coerceAtLeast(0f) / edge)
-                finger.y > end - edge -> maxSpeed * (1f - (end - finger.y).coerceAtLeast(0f) / edge)
+            val now = androidx.compose.runtime.withFrameMillis { it }
+            val dt = if (last == 0L) 0f else (now - last).coerceAtMost(50L) / 1000f
+            last = now
+            val depth = when {
+                finger.y < edge -> -(1f - finger.y.coerceAtLeast(0f) / edge)
+                finger.y > gridH - edge -> 1f - (gridH - finger.y).coerceAtLeast(0f) / edge
                 else -> 0f
             }
             // Only while there are camera cards off screen that way: the card can't go past the first/last camera,
             // so scrolling on into the feed below (or the header above) would just leave it behind.
             val keys = currentCams.map { it.sn }
-            val info = gridState.layoutInfo.visibleItemsInfo
-            val first = info.firstOrNull { it.key == keys.firstOrNull() }
-            val last = info.firstOrNull { it.key == keys.lastOrNull() }
-            val canUp = first == null || first.offset.y < start
-            val canDown = last == null || last.offset.y + last.size.height > end
-            if ((speed < 0f && canUp) || (speed > 0f && canDown)) gridState.scrollBy(speed)
+            val start = gridState.layoutInfo.viewportStartOffset.toFloat()
+            val end = gridState.layoutInfo.viewportEndOffset.toFloat()
+            val first = keys.firstOrNull()?.let { slot(it) }
+            val lastCam = keys.lastOrNull()?.let { slot(it) }
+            val can = (depth < 0f && (first == null || first.offset.y < start)) ||
+                (depth > 0f && (lastCam == null || lastCam.offset.y + lastCam.size.height > end))
+            if (can) {
+                if (entered == 0L) entered = now
+                val held = now - entered - 450L // the pause
+                if (held > 0) {
+                    val ramp = (held / 1500f).coerceAtMost(1f)
+                    val d = kotlin.math.abs(depth)
+                    val speed = slow + (fast - slow) * ramp * d
+                    gridState.scrollBy(kotlin.math.sign(depth) * speed * (0.4f + 0.6f * d) * dt)
+                }
+            } else entered = 0L
             follow()
         }
     }
     fun drop() {
-        if (dragging == null) return
+        val key = dragging ?: return
+        val me = slot(key)
+        val from = if (me != null) Offset(want.x - me.offset.x, want.y - me.offset.y) else Offset.Zero
         dragging = null
-        dragOffset = androidx.compose.ui.geometry.Offset.Zero
+        settling = key
         model.settings.cameraOrder = currentCams.map { it.sn }
+        scope.launch {
+            settle.snapTo(from)
+            settle.animateTo(Offset.Zero, androidx.compose.animation.core.spring(dampingRatio = 0.8f, stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow))
+            if (settling == key) settling = null
+        }
     }
     Column(Modifier.fillMaxSize().background(C.bg).windowInsetsPadding(WindowInsets.safeDrawing)) {
         TopBar(onRefresh = model::refresh, onSettings = onSettings)
@@ -157,17 +194,23 @@ fun HomeScreen(model: AppModel, onOpen: (sn: String, tab: String, event: Recorde
             modifier = Modifier.fillMaxSize().pointerInput(Unit) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
+                    gridH = size.height.toFloat()
                     // A long press on a camera card picks it up (a scroll that starts first cancels this).
                     val lp = awaitLongPressOrCancellation(down.id) ?: return@awaitEachGesture
+                    if (dragging != null) return@awaitEachGesture
                     val keys = currentCams.map { it.sn }
+                    val px = lp.position.x - pad
+                    val py = lp.position.y - pad
                     val hit = gridState.layoutInfo.visibleItemsInfo.firstOrNull {
-                        it.key in keys && lp.position.x >= it.offset.x && lp.position.x <= it.offset.x + it.size.width &&
-                            lp.position.y >= it.offset.y && lp.position.y <= it.offset.y + it.size.height
+                        it.key in keys && px >= it.offset.x && px <= it.offset.x + it.size.width &&
+                            py >= it.offset.y && py <= it.offset.y + it.size.height
                     } ?: return@awaitEachGesture
                     haptics.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
                     finger = lp.position
-                    grab = androidx.compose.ui.geometry.Offset(lp.position.x - hit.offset.x, lp.position.y - hit.offset.y)
-                    dragOffset = androidx.compose.ui.geometry.Offset.Zero
+                    // finger - grab = the card's top-left in layout coordinates
+                    grab = Offset(lp.position.x - hit.offset.x, lp.position.y - hit.offset.y)
+                    want = Offset(hit.offset.x.toFloat(), hit.offset.y.toFloat())
+                    settling = null
                     dragging = hit.key as String
                     lp.consume()
                     // From here the drag is ours: take the events before the list's own scrolling sees them.
@@ -203,17 +246,30 @@ fun HomeScreen(model: AppModel, onOpen: (sn: String, tab: String, event: Recorde
             }
             items(cams, key = { it.sn }) { d ->
                 val isDragged = dragging == d.sn
+                val isSettling = settling == d.sn
                 Box(
                     Modifier
-                        .then(if (isDragged) Modifier else Modifier.animateItem())
-                        .zIndex(if (isDragged) 1f else 0f)
+                        .then(if (isDragged || isSettling) Modifier else Modifier.animateItem())
+                        .zIndex(if (isDragged || isSettling) 1f else 0f)
                         .graphicsLayer {
                             if (isDragged) {
-                                translationX = dragOffset.x
-                                translationY = dragOffset.y
+                                // From this frame's slot to under the finger (read here, at draw time).
+                                val me = slot(d.sn)
+                                if (me != null) {
+                                    translationX = want.x - me.offset.x
+                                    translationY = want.y - me.offset.y
+                                }
                                 scaleX = 1.03f
                                 scaleY = 1.03f
                                 shadowElevation = 28f
+                            } else if (isSettling) {
+                                val t = settle.value
+                                translationX = t.x
+                                translationY = t.y
+                                val k = (kotlin.math.abs(t.x) + kotlin.math.abs(t.y)).coerceAtMost(40f) / 40f
+                                scaleX = 1f + 0.03f * k
+                                scaleY = scaleX
+                                shadowElevation = 28f * k
                             }
                         },
                 ) {
