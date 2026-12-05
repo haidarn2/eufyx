@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -130,34 +131,51 @@ fun PlayerScreen(model: AppModel, sn: String, startTab: String, event: RecordedE
         return
     }
 
-    Column(Modifier.fillMaxSize().background(C.bg).windowInsetsPadding(WindowInsets.safeDrawing)) {
-        // header
-        Row(Modifier.fillMaxWidth().height(52.dp).padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            RoundIcon(Ic.back, "Back", plain = true, onClick = onClose)
-            Text(ctl.device?.name ?: sn, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = C.text, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(start = 4.dp))
-            Segmented(listOf("live" to "Live", "playback" to "Playback"), ctl.tab) { if (it == "live") ctl.showLive() else ctl.showPlayback() }
-            Spacer(Modifier.width(4.dp))
-            RoundIcon(if (ctl.muted) Ic.mute else Ic.sound, if (ctl.muted) "Unmute" else "Mute", plain = true) { ctl.toggleMute() }
-            RoundIcon(Ic.expand, "Fullscreen", plain = true) { fullscreen = true }
-        }
-        // video
-        Box(Modifier.fillMaxWidth().weight(1f, fill = false), contentAlignment = Alignment.Center) {
-            VideoSurface(ctl.player, st.width, st.height, ctl.lens, Modifier.fillMaxWidth())
-            StatusOverlay(st, ctl, Modifier.align(Alignment.Center))
-        }
-        // controls
-        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
-            val dual = st.width > 0 && st.height > st.width * 0.9f
-            if (dual) {
-                Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("Lens", color = C.muted, fontSize = 12.sp, modifier = Modifier.padding(end = 8.dp))
-                    Segmented(listOf("both" to "Both", "wide" to "Wide", "ptz" to "PTZ"), ctl.lens, small = true) { ctl.chooseLens(it) }
-                }
+    androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize().background(C.bg).windowInsetsPadding(WindowInsets.safeDrawing)) {
+        // Wide windows (unfolded, landscape): video beside the controls instead of above them.
+        val twoPane = maxWidth >= 700.dp || (maxWidth > maxHeight && maxWidth >= 560.dp)
+        val paneW = (maxWidth * 0.38f).coerceIn(320.dp, 420.dp)
+        Column(Modifier.fillMaxSize()) {
+            // header
+            Row(Modifier.fillMaxWidth().height(52.dp).padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                RoundIcon(Ic.back, "Back", plain = true, onClick = onClose)
+                Text(ctl.device?.name ?: sn, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = C.text, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(start = 4.dp))
+                Segmented(listOf("live" to "Live", "playback" to "Playback"), ctl.tab) { if (it == "live") ctl.showLive() else ctl.showPlayback() }
+                Spacer(Modifier.width(4.dp))
+                RoundIcon(if (ctl.muted) Ic.mute else Ic.sound, if (ctl.muted) "Unmute" else "Mute", plain = true) { ctl.toggleMute() }
+                RoundIcon(Ic.expand, "Fullscreen", plain = true) { fullscreen = true }
             }
-            ctl.message?.let { Text(it, color = C.muted, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)) }
-            if (ctl.tab == "live") LivePanel(ctl, st) else PlaybackPanel(ctl, st)
+            if (twoPane) {
+                Row(Modifier.fillMaxWidth().weight(1f)) {
+                    Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.Center) {
+                        VideoSurface(ctl.player, st.width, st.height, ctl.lens, Modifier.fillMaxSize())
+                        StatusOverlay(st, ctl, Modifier.align(Alignment.Center))
+                    }
+                    Column(Modifier.width(paneW).fillMaxHeight().verticalScroll(rememberScrollState())) { Controls(ctl, st) }
+                }
+            } else {
+                // video
+                Box(Modifier.fillMaxWidth().weight(1f, fill = false), contentAlignment = Alignment.Center) {
+                    VideoSurface(ctl.player, st.width, st.height, ctl.lens, Modifier.fillMaxWidth())
+                    StatusOverlay(st, ctl, Modifier.align(Alignment.Center))
+                }
+                Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) { Controls(ctl, st) }
+            }
         }
     }
+}
+
+@Composable
+private fun Controls(ctl: PlayerController, st: StreamPlayer.State) {
+    val dual = st.width > 0 && st.height > st.width * 0.9f
+    if (dual) {
+        Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("Lens", color = C.muted, fontSize = 12.sp, modifier = Modifier.padding(end = 8.dp))
+            Segmented(listOf("both" to "Both", "wide" to "Wide", "ptz" to "PTZ"), ctl.lens, small = true) { ctl.chooseLens(it) }
+        }
+    }
+    ctl.message?.let { Text(it, color = C.muted, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)) }
+    if (ctl.tab == "live") LivePanel(ctl, st) else PlaybackPanel(ctl, st)
 }
 
 @Composable
@@ -253,7 +271,8 @@ private fun PlaybackPanel(ctl: PlayerController, st: StreamPlayer.State) {
             RoundIcon(Ic.left, "Back 10 s", plain = true) { ctl.skip(-10) }
             RoundIcon(Ic.right, "Forward 10 s", plain = true) { ctl.skip(10) }
             Column(Modifier.padding(start = 6.dp).weight(1f)) {
-                Text(playClock(ctl, st), color = C.text, fontWeight = FontWeight.SemiBold, fontSize = 17.sp, maxLines = 1, softWrap = false)
+                Text(playClock(ctl, st), color = C.text, fontWeight = FontWeight.SemiBold, fontSize = 17.sp, maxLines = 1, softWrap = false,
+                    autoSize = androidx.compose.foundation.text.TextAutoSize.StepBased(minFontSize = 11.sp, maxFontSize = 17.sp))
                 Text("${dayLabel(ctl.day)} · ${if (ctl.mode == "clip") "event" else if (ctl.mode == "cont") "24/7" else ""}", color = C.muted, fontSize = 11.5.sp, maxLines = 1)
             }
             RoundIcon(Ic.left, "Previous event", plain = true) { ctl.nextEvent(false) }
@@ -269,13 +288,17 @@ private fun PlaybackPanel(ctl: PlayerController, st: StreamPlayer.State) {
             onSeek = { ctl.seekNear(it) },
         )
         // speed + zoom presets
-        Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+        androidx.compose.foundation.layout.FlowRow(
+            Modifier.fillMaxWidth().padding(top = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
             if (ctl.mode != "clip") Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 for (s in listOf(1, 2, 4, 8, 16)) Chip("$s×", ctl.speed == s, small = true) { ctl.changeSpeed(s) }
             }
-            Spacer(Modifier.weight(1f))
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                for ((span, label) in listOf(86400f to "24h", 21600f to "6h", 3600f to "1h", 600f to "10m")) {
+                for ((span, label) in listOf(86400f to "24h", 21600f to "6h", 3600f to "1h", 600f to "10m", 60f to "1m")) {
                     Chip(label, kotlin.math.abs(ctl.span - span) < 1f, small = true) { ctl.span = span }
                 }
             }

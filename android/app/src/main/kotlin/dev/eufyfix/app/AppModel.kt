@@ -64,12 +64,29 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     /** Cameras whose picture failed to load (network), retried when the app comes back. */
     private val pictureFailed = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
+    private val cache = HomeCache(app)
+
     init {
+        showCached()
         startBackend()
         viewModelScope.launch {
             while (isActive) {
                 delay(120_000)
                 if (foreground) loadActivity()
+            }
+        }
+    }
+
+    /** Draw the home screen as last seen (devices + pictures from disk) while the live data loads. */
+    private fun showCached() {
+        val devices = cache.devices() ?: return
+        val sorted = devices.sortedBy { it.name.lowercase() }
+        _home.update { it.copy(cameras = sorted.filter { d -> d.kind == DeviceKind.CAMERA }, others = sorted.filter { d -> d.kind != DeviceKind.CAMERA }) }
+        viewModelScope.launch {
+            for (d in sorted.filter { it.kind == DeviceKind.CAMERA }) launch(Dispatchers.Default) {
+                val (jpeg, at) = cache.picture(d.sn) ?: return@launch
+                val bmp = decodeCard(jpeg) ?: return@launch
+                _home.update { if (it.pictures.containsKey(d.sn)) it else it.copy(pictures = it.pictures + (d.sn to CardPicture(bmp.asImageBitmap(), at))) }
             }
         }
     }
@@ -142,6 +159,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         runCatching { backend.close() }
         backend = Backends.create(getApplication(), settings)
         pictureFailed.clear()
+        cache.clear()
         _auth.value = AuthState.SignedOut
         _home.value = HomeState()
     }
@@ -163,6 +181,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
                 return@launch
             }
             val sorted = devices.sortedBy { it.name.lowercase() }
+            withContext(Dispatchers.IO) { cache.saveDevices(sorted) }
             _home.update {
                 it.copy(
                     loading = false,
@@ -197,6 +216,10 @@ class AppModel(app: Application) : AndroidViewModel(app) {
             if (!live) _home.update { it.copy(noPicture = it.noPicture + sn) }
             return
         }
+        // Same picture as the one on the card (from the disk cache or a previous load): nothing to do.
+        val shown = _home.value.pictures[sn]
+        if (!live && shown != null && !shown.live && pic.takenAt != null && shown.takenAt == pic.takenAt) return
+        if (!live) withContext(Dispatchers.IO) { cache.savePicture(sn, pic.jpeg, pic.takenAt) }
         val bmp = withContext(Dispatchers.Default) { decodeCard(pic.jpeg) } ?: return
         _home.update { it.copy(pictures = it.pictures + (sn to CardPicture(bmp.asImageBitmap(), pic.takenAt, live)), noPicture = it.noPicture - sn) }
     }

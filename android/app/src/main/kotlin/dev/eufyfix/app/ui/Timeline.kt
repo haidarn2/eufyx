@@ -47,12 +47,12 @@ import kotlin.math.max
 import kotlin.math.min
 
 const val DAY = 86400
-const val MIN_SPAN = 300f
+const val MIN_SPAN = 60f
 private const val STILL_MS = 280L
 
 /**
  * One day of a camera's recordings, touch-first: the white playhead stays fixed in the centre and the day
- * moves under it. Drag (with fling) to move through time, pinch to zoom (5 min .. 24 h) around the playhead,
+ * moves under it. Drag (with fling) to move through time, pinch to zoom (1 min .. 24 h) around the playhead,
  * tap a moment to jump to it. Nothing is seeked while a finger is down: one seek goes out when the timeline
  * comes to rest, so the HomeBase isn't asked to restart its feed on every drag movement. While playing, the
  * timeline follows the picture. Times are seconds since the day's midnight.
@@ -237,19 +237,39 @@ private fun DrawScope.drawTimeline(
         val color = C.eventColor(e.types.firstOrNull() ?: "motion")
         drawRoundRect(color, Offset(x0, bandTop + bandH * 0.22f), Size(x1 - x0, bandH * 0.56f), CornerRadius(2.dp.toPx()))
     }
-    // ticks + labels (12-hour)
-    val tick = listOf(60, 300, 600, 900, 1800, 3600, 7200, 10800, 21600).firstOrNull { it / s * w >= 70.dp.toPx() } ?: 21600
-    var t = max(0, (a / tick).toInt() * tick)
+    // Ticks: labelled majors at least ~76 dp apart, unlabelled minors down to ~9 dp apart, so the scale stays
+    // readable at every zoom (seconds when zoomed right in, hours when out). 12-hour labels.
+    val steps = listOf(1, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600)
+    val major = steps.firstOrNull { it / s * w >= 76.dp.toPx() } ?: 21600
+    val minor = steps.firstOrNull { it / s * w >= 9.dp.toPx() && major % it == 0 }?.takeIf { it < major }
+    val lo = max(0f, a)
+    val hi = min(DAY.toFloat(), a + s)
+    if (minor != null) {
+        var m = (lo / minor).toInt() * minor
+        while (m <= hi) {
+            if (m % major != 0) {
+                val mx = x(m.toFloat())
+                val half = m % (minor * 5) == 0 && minor * 5 < major
+                drawLine(Color(if (half) 0x40FFFFFF else 0x24FFFFFF), Offset(mx, bandTop - (if (half) 3 else 2).dp.toPx()), Offset(mx, bandTop + bandH * (if (half) 0.28f else 0.16f)), 1.dp.toPx())
+            }
+            m += minor
+        }
+    }
+    var t = (lo / major).toInt() * major
     val style = TextStyle(color = C.muted, fontSize = 10.5.sp)
-    while (t <= min(DAY.toFloat(), a + s)) {
+    while (t <= hi) {
         val tx = x(t.toFloat())
         if (tx >= 0) {
-            drawLine(Color(0x33FFFFFF), Offset(tx, bandTop - 4.dp.toPx()), Offset(tx, bandTop), 1.dp.toPx())
-            val label = clock12(t % DAY).replace(":00 ", " ").let { if (tick < 3600) clock12(t % DAY) else it }
+            drawLine(Color(0x55FFFFFF), Offset(tx, bandTop - 5.dp.toPx()), Offset(tx, bandTop + bandH * 0.4f), 1.dp.toPx())
+            val label = when {
+                major < 60 -> clock12(t % DAY, seconds = true)
+                major < 3600 -> clock12(t % DAY)
+                else -> clock12(t % DAY).replace(":00 ", " ")
+            }
             val layout = text.measure(label, style)
             drawText(layout, topLeft = Offset(tx - layout.size.width / 2f, 4.dp.toPx()))
         }
-        t += tick
+        t += major
     }
     // the fixed playhead
     val px = w / 2

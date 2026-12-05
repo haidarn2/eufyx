@@ -42,6 +42,10 @@ internal object ContinuousPlayback {
     private const val HISTORY_MS = 45_000L
     private const val HISTORY_BYTES = 80L * 1024 * 1024
     private const val PRE_ROLL_S = 2
+    /** Footage kept from places a seek left, so going back there is instant (count, total bytes, per place). */
+    private const val CACHE_SEGMENTS = 6
+    private const val CACHE_BYTES = 48L * 1024 * 1024
+    private const val SEGMENT_BYTES = 16L * 1024 * 1024
 
     /** stationSn → the playback running there (the station serves one at a time). */
     private val active = ConcurrentHashMap<String, Player>()
@@ -145,6 +149,8 @@ internal object ContinuousPlayback {
         private var queue = ArrayList<Item>()
         private var history = ArrayList<Item>()
         private var historyBytes = 0L
+        private class Segment(val items: List<Item>, val bytes: Long)
+        private val segments = ArrayList<Segment>() // most recent last
         private var anchorWall = 0L
         private var anchorTs = 0L
         private var anchored = false
@@ -157,6 +163,9 @@ internal object ContinuousPlayback {
         private var feed = 0
         private var heldResume: Long? = null
         private var gate: Gate? = null
+        // Seek tracing (EUFY_TRACE=1): what arrives between a play command and the keyframe the gate accepts.
+        private val trace = System.getenv("EUFY_TRACE") != null
+        private var traceAny = false; private var traceVideo = false; private var traceRejected = 0
         private var lastFrameAt = 0L
         private var awaitingSince = t0
         private var statVideo = 0; private var statAudio = 0; private var statDropped = 0; private var statFeeds = 0
@@ -194,6 +203,7 @@ internal object ContinuousPlayback {
             feed = feedFor()
             statFeeds++
             gate = Gate(fromTs, System.currentTimeMillis(), seek)
+            traceAny = false; traceVideo = false; traceRejected = 0
             awaitingSince = System.currentTimeMillis(); lastFrameAt = awaitingSince
             assembler.discard()
             assembler = AccessUnitAssembler(AccessUnitAssembler.HB3_CHUNK) { statDropped++ }
@@ -241,6 +251,15 @@ internal object ContinuousPlayback {
         }
 
         private fun onData(f: P2PFrame) {
+            if (trace && gate != null && f.channel == PLAYBACK_CHANNEL) {
+                val g = gate!!
+                val dt = System.currentTimeMillis() - g.at
+                if (!traceAny) { traceAny = true; log("$tag trace: first datagram +$dt ms (cmd ${f.commandId}, ${f.raw.size} B)") }
+                if (f.commandId == Cmd.VIDEO_FRAME && f.raw.size >= 22) {
+                    val ts = f.raw.uleN(14, 6)
+                    if (!traceVideo) { traceVideo = true; log("$tag trace: first video piece +$dt ms, ts ${ts - g.from} ms vs request") }
+                }
+            }
             if (f.channel != PLAYBACK_CHANNEL || stopped) return
             if (f.commandId != Cmd.VIDEO_FRAME && f.commandId != Cmd.AUDIO_FRAME) return
             synchronized(lock) {
@@ -258,7 +277,7 @@ internal object ContinuousPlayback {
                         var accept = true
                         if (g != null) {
                             // Frames of the feed this one replaced can still be in flight.
-                            if (!u.keyframe || ts < g.from) accept = false
+                            if (!u.keyframe || ts < g.from) { accept = false; if (trace && traceRejected++ < 3) log("$tag trace: rejected +${System.currentTimeMillis() - g.at} ms key=${u.keyframe} ts ${ts - g.from} ms vs request, ${u.data.size} B") }
                             else if (g.seek && ts > g.from + 15_000 && System.currentTimeMillis() - g.at < 600) accept = false
                             else {
                                 if (g.seek) log("$tag seek landed: ${System.currentTimeMillis() - g.at} ms, first keyframe ${ts - g.from} ms after the request")
@@ -360,7 +379,25 @@ internal object ContinuousPlayback {
                 val all = ArrayList<Item>(history.size + queue.size).apply { addAll(history); addAll(queue) }
                 var k = -1
                 for (i in all.indices.reversed()) if (all[i].key && all[i].ts <= t) { k = i; break }
-                if (k >= 0 && all[k].ts >= t - 6_000 && lastQueuedTs >= t && gate == null) {
+                val hit = if (k >= 0 && all[k].ts >= t - 6_000 && lastQueuedTs >= t && gate == null) null else cachedAt(t)
+                if (hit != null) {
+                    val (seg, sk) = hit
+                    log("$tag seek ${java.time.Instant.ofEpochMilli(t)}: from cache (keyframe ${t - seg.items[sk].ts} ms before, ${seg.items.last().ts - t} ms cached ahead)")
+                    segments.remove(seg)
+                    keep(all)
+                    halt()
+                    gate = null
+                    history = ArrayList(seg.items.subList(0, sk))
+                    historyBytes = history.sumOf { it.data.size.toLong() }
+                    queue = ArrayList(seg.items.subList(sk, seg.items.size))
+                    lastReleased = null
+                    // Continue from the HomeBase at the cached footage's last keyframe (seamless): throttle() starts
+                    // that feed as soon as what's queued runs below the low-water mark, which is right away.
+                    val resume = cutAtLastKey()
+                    lastVideoTs = queue.lastOrNull { it.video }?.ts
+                    if (resume != null) heldResume = resume
+                    throttle()
+                } else if (k >= 0 && all[k].ts >= t - 6_000 && lastQueuedTs >= t && gate == null) {
                     log("$tag seek ${java.time.Instant.ofEpochMilli(t)}: from buffer (keyframe ${t - all[k].ts} ms before)")
                     history = ArrayList(all.subList(0, k))
                     historyBytes = history.sumOf { it.data.size.toLong() }
@@ -369,12 +406,44 @@ internal object ContinuousPlayback {
                     throttle()
                 } else {
                     log("$tag seek ${java.time.Instant.ofEpochMilli(t)}: refeed from the HomeBase")
+                    keep(all)
                     queue = ArrayList(); history = ArrayList(); historyBytes = 0
                     lastReleased = null; lastQueuedTs = Long.MIN_VALUE; lastVideoTs = null
                     startFeed((Math.floorDiv(t, 1000L) - PRE_ROLL_S) * 1000, seek = true)
                 }
             }
             if (flush) try { sink.onFlush() } catch (_: Exception) {}
+        }
+
+        /** Under lock: remember footage a seek is leaving (from its first keyframe, at most [SEGMENT_BYTES]). */
+        private fun keep(all: List<Item>) {
+            var from = all.indexOfFirst { it.video && it.key }
+            if (from < 0) return
+            var bytes = 0L
+            for (i in from until all.size) bytes += all[i].data.size
+            // Too big: keep the latest part, starting at a keyframe.
+            while (bytes > SEGMENT_BYTES) {
+                val next = (from + 1 until all.size).firstOrNull { all[it].video && all[it].key } ?: return
+                for (i in from until next) bytes -= all[i].data.size
+                from = next
+            }
+            val items = all.subList(from, all.size).toList()
+            if (items.last().ts - items.first().ts < 3_000) return
+            segments.removeAll { s -> s.items.first().ts <= items.last().ts && s.items.last().ts >= items.first().ts } // overlaps
+            segments += Segment(items, bytes)
+            while (segments.size > CACHE_SEGMENTS || segments.sumOf { it.bytes } > CACHE_BYTES) segments.removeAt(0)
+        }
+
+        /** Under lock: a kept segment with a keyframe at most 6 s before `t` and footage at least 3 s past it. */
+        private fun cachedAt(t: Long): Pair<Segment, Int>? {
+            for (seg in segments.asReversed()) {
+                if (seg.items.last().ts < t + 3_000 || seg.items.first().ts > t) continue
+                var k = -1
+                for (i in seg.items.indices.reversed()) if (seg.items[i].key && seg.items[i].ts <= t) { k = i; break }
+                // Needs a later keyframe too: playback continues from the HomeBase at the last one.
+                if (k >= 0 && seg.items[k].ts >= t - 6_000 && (k + 1 until seg.items.size).any { seg.items[it].key }) return seg to k
+            }
+            return null
         }
 
         fun setSpeed(v: Int) = synchronized(lock) {

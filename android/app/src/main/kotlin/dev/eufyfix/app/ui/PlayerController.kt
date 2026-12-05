@@ -79,7 +79,13 @@ class PlayerController(private val model: AppModel, val sn: String, private val 
     fun onBackground() {
         if (backgrounded) return
         backgrounded = true
-        resumeAt = if (tab == "playback") playheadSec(player.state.value.positionMs) else null
+        // Where to pick up again: the picture on screen, else where a seek or start was headed, else the last
+        // known spot. (Waking past the lock screen runs start/stop/start quickly; a stream still connecting from
+        // the first start has no position yet, and must not erase the one we had.)
+        resumeAt = if (tab == "playback") {
+            val st = player.state.value
+            playheadSec(st.positionMs) ?: st.seekingTo?.let { ((it / 1000) - dayStartSec()).toInt() } ?: resumeAt
+        } else null
         stopPlayback()
     }
 
@@ -160,6 +166,7 @@ class PlayerController(private val model: AppModel, val sn: String, private val 
 
     fun showPlayback(event: RecordedEvent? = null) {
         player.stopStream()
+        resumeAt = null
         tab = "playback"
         message = null
         day = event?.let { LocalDate.parse(it.start.substring(0, 10)) } ?: LocalDate.now()
@@ -171,6 +178,7 @@ class PlayerController(private val model: AppModel, val sn: String, private val 
     fun setDay(d: LocalDate, auto: Any? = null) {
         if (d > LocalDate.now()) return
         stopPlayback()
+        resumeAt = null
         day = d
         autoplay = auto
         loadDay()
@@ -302,6 +310,8 @@ class PlayerController(private val model: AppModel, val sn: String, private val 
     }
 
     private fun maybeAutoplayFromStart() {
+        // Stopped with a known place (back from the background): continue there, not from the day's start.
+        resumeAt?.let { sec -> if (covered(sec)) return seekTo(sec) }
         autoplay = true
         maybeAutoplay()
     }

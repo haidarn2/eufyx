@@ -84,6 +84,29 @@ class VideoDecoder(
         }
     }
 
+    /**
+     * The view showing `s` is going away. Only detaches if `s` is still the current surface (a new view may
+     * already have taken over), then runs `then` on the decoder thread, once nothing renders into `s`.
+     */
+    fun releaseSurface(s: Surface, then: () -> Unit = {}) {
+        handler.post {
+            if (surface === s) {
+                surface = null
+                // Park the codec on a throwaway surface instead of tearing it down: a view swap (layout change,
+                // rotation) brings a new surface within moments, and setOutputSurface then carries on without
+                // waiting for the next keyframe. Only a long absence releases it.
+                val c = codec
+                val parkedOk = c != null && try { c.setOutputSurface(parking); true } catch (e: Exception) { false }
+                if (!parkedOk) { releaseCodec(); needKey = true }
+                else handler.postDelayed({ if (surface == null && codec === c) { releaseCodec(); needKey = true } }, 1_500)
+            }
+            then()
+        }
+    }
+
+    /** Where a parked codec renders (frames are dropped, never shown). */
+    private val parking: Surface by lazy { Surface(android.graphics.SurfaceTexture(false)) }
+
     /** Queue one access unit. `presentNs` is when it should be shown (System.nanoTime()). Any thread. */
     fun submit(codecType: VideoCodec, keyframe: Boolean, timestampMs: Long, w: Int, h: Int, data: ByteArray, presentNs: Long) {
         framesIn++
@@ -261,6 +284,7 @@ class VideoDecoder(
                     codec.releaseOutputBuffer(index, false)
                     return
                 }
+                if (surface == null) { codec.releaseOutputBuffer(index, false); return } // parked
                 val now = System.nanoTime()
                 val at = presentTime(info.presentationTimeUs)
                 if (at < now - 250_000_000L && synchronized(lock) { pending.isNotEmpty() }) {

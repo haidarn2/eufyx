@@ -1,0 +1,187 @@
+package dev.eufyfix.app.media
+
+import android.graphics.SurfaceTexture
+import android.opengl.EGL14
+import android.opengl.EGLConfig
+import android.opengl.EGLContext
+import android.opengl.EGLDisplay
+import android.opengl.EGLExt
+import android.opengl.EGLSurface
+import android.opengl.GLES11Ext
+import android.opengl.GLES20
+import android.os.Handler
+import android.os.HandlerThread
+import android.util.Log
+import android.view.Surface
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
+
+/**
+ * Shows a dual-lens camera's stacked frame (wide lens on top, PTZ lens below) as two pictures side by side.
+ *
+ * The decoder draws into [input] (a SurfaceTexture); each frame is drawn once onto the output surface with two
+ * viewports: the top half on the left, the bottom half on the right. One GPU pass, no copies on the CPU. Each
+ * frame keeps the presentation time the decoder gave it (eglPresentationTimeANDROID), so the jitter buffer's
+ * timing is the same as the direct SurfaceView path. Only used while the split layout is on screen.
+ */
+class SplitRenderer(output: Surface) {
+    private val thread = HandlerThread("split-gl", android.os.Process.THREAD_PRIORITY_DISPLAY).apply { start() }
+    private val handler = Handler(thread.looper)
+    private var display: EGLDisplay = EGL14.EGL_NO_DISPLAY
+    private var context: EGLContext = EGL14.EGL_NO_CONTEXT
+    private var surface: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var program = 0
+    private var tex = 0
+    private var texture: SurfaceTexture? = null
+    @Volatile private var width = 1
+    @Volatile private var height = 1
+    private val matrix = FloatArray(16)
+    private var released = false
+
+    /** Where the decoder should render. Valid once the constructor returns. */
+    lateinit var input: Surface
+        private set
+
+    init {
+        val ready = java.util.concurrent.CountDownLatch(1)
+        handler.post {
+            try { setUp(output) } catch (e: Exception) { Log.e(TAG, "GL setup failed", e) }
+            ready.countDown()
+        }
+        ready.await()
+    }
+
+    fun setSize(w: Int, h: Int) {
+        width = maxOf(1, w)
+        height = maxOf(1, h)
+        handler.post { if (!released) draw(redrawOnly = true) }
+    }
+
+    fun release() {
+        handler.post {
+            released = true
+            texture?.release()
+            if (::input.isInitialized) input.release()
+            if (program != 0) GLES20.glDeleteProgram(program)
+            if (display != EGL14.EGL_NO_DISPLAY) {
+                EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+                EGL14.eglDestroySurface(display, surface)
+                EGL14.eglDestroyContext(display, context)
+                EGL14.eglTerminate(display)
+            }
+            thread.quitSafely()
+        }
+    }
+
+    private fun setUp(output: Surface) {
+        display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+        val v = IntArray(2)
+        EGL14.eglInitialize(display, v, 0, v, 1)
+        val attrs = intArrayOf(
+            EGL14.EGL_RED_SIZE, 8, EGL14.EGL_GREEN_SIZE, 8, EGL14.EGL_BLUE_SIZE, 8,
+            EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT, EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT, EGL14.EGL_NONE,
+        )
+        val configs = arrayOfNulls<EGLConfig>(1)
+        val n = IntArray(1)
+        EGL14.eglChooseConfig(display, attrs, 0, configs, 0, 1, n, 0)
+        context = EGL14.eglCreateContext(display, configs[0], EGL14.EGL_NO_CONTEXT, intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE), 0)
+        surface = EGL14.eglCreateWindowSurface(display, configs[0], output, intArrayOf(EGL14.EGL_NONE), 0)
+        EGL14.eglMakeCurrent(display, surface, surface, context)
+        EGL14.eglSwapInterval(display, 0) // presentation times decide when frames show, not swap blocking
+
+        program = link(VERTEX, FRAGMENT)
+        val t = IntArray(1)
+        GLES20.glGenTextures(1, t, 0)
+        tex = t[0]
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, tex)
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        val st = SurfaceTexture(tex)
+        st.setOnFrameAvailableListener({ if (!released) draw(redrawOnly = false) }, handler)
+        texture = st
+        input = Surface(st)
+    }
+
+    private var haveFrame = false
+
+    private fun draw(redrawOnly: Boolean) {
+        val st = texture ?: return
+        if (!redrawOnly) {
+            st.updateTexImage()
+            haveFrame = true
+        }
+        if (!haveFrame) return
+        st.getTransformMatrix(matrix)
+        GLES20.glViewport(0, 0, width, height)
+        GLES20.glClearColor(0f, 0f, 0f, 1f)
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+        GLES20.glUseProgram(program)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, tex)
+        GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(program, "uTex"), 1, false, matrix, 0)
+        val half = width / 2
+        // In texture space t=1 is the top of the picture: the top lens is t 0.5..1, the bottom lens 0..0.5.
+        quad(0, half, 0.5f, 1f)
+        quad(half, width - half, 0f, 0.5f)
+        if (!redrawOnly) EGLExt.eglPresentationTimeANDROID(display, surface, st.timestamp)
+        EGL14.eglSwapBuffers(display, surface)
+    }
+
+    private val pos: FloatBuffer = floats(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)
+    private val uv: FloatBuffer = ByteBuffer.allocateDirect(8 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+
+    private fun quad(x: Int, w: Int, t0: Float, t1: Float) {
+        GLES20.glViewport(x, 0, w, height)
+        uv.clear()
+        uv.put(floatArrayOf(0f, t0, 1f, t0, 0f, t1, 1f, t1)).position(0)
+        val aPos = GLES20.glGetAttribLocation(program, "aPos")
+        val aUv = GLES20.glGetAttribLocation(program, "aUv")
+        GLES20.glEnableVertexAttribArray(aPos)
+        GLES20.glVertexAttribPointer(aPos, 2, GLES20.GL_FLOAT, false, 0, pos)
+        GLES20.glEnableVertexAttribArray(aUv)
+        GLES20.glVertexAttribPointer(aUv, 2, GLES20.GL_FLOAT, false, 0, uv)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+    }
+
+    private companion object {
+        const val TAG = "SplitRenderer"
+        const val VERTEX = """
+            attribute vec4 aPos;
+            attribute vec4 aUv;
+            uniform mat4 uTex;
+            varying vec2 vUv;
+            void main() { gl_Position = aPos; vUv = (uTex * aUv).xy; }
+        """
+        const val FRAGMENT = """
+            #extension GL_OES_EGL_image_external : require
+            precision mediump float;
+            varying vec2 vUv;
+            uniform samplerExternalOES sTex;
+            void main() { gl_FragColor = texture2D(sTex, vUv); }
+        """
+
+        fun floats(vararg f: Float): FloatBuffer =
+            ByteBuffer.allocateDirect(f.size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer().apply { put(f).position(0) }
+
+        fun compile(type: Int, src: String): Int {
+            val s = GLES20.glCreateShader(type)
+            GLES20.glShaderSource(s, src)
+            GLES20.glCompileShader(s)
+            val ok = IntArray(1)
+            GLES20.glGetShaderiv(s, GLES20.GL_COMPILE_STATUS, ok, 0)
+            if (ok[0] == 0) throw IllegalStateException("shader: " + GLES20.glGetShaderInfoLog(s))
+            return s
+        }
+
+        fun link(vs: String, fs: String): Int {
+            val p = GLES20.glCreateProgram()
+            GLES20.glAttachShader(p, compile(GLES20.GL_VERTEX_SHADER, vs))
+            GLES20.glAttachShader(p, compile(GLES20.GL_FRAGMENT_SHADER, fs))
+            GLES20.glLinkProgram(p)
+            return p
+        }
+    }
+}

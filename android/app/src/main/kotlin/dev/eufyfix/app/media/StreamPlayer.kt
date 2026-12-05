@@ -67,6 +67,7 @@ class StreamPlayer : MediaSink {
             // The seek has landed once a picture near its target is on screen (not one from before it).
             val target = _state.value.seekingTo
             if (target != null && kotlin.math.abs(timestampMs - target) < 20_000) {
+                android.util.Log.d("eufy-app", "seek shown ${(now - seekAskedNs) / 1_000_000} ms after it was asked (keyframe in ${(lastKeyInNs - seekAskedNs) / 1_000_000} ms)")
                 _state.update { it.copy(seekingTo = null, positionMs = timestampMs) }
                 lastUi = now
             }
@@ -90,6 +91,7 @@ class StreamPlayer : MediaSink {
         set(v) { audio.muted = v }
 
     fun setSurface(surface: Surface?) = video.setSurface(surface)
+    fun releaseSurface(surface: Surface, then: () -> Unit = {}) = video.releaseSurface(surface, then)
 
     /** Start showing a stream: `open` is given this player as the sink and returns the backend's handle. */
     private fun onControl(op: (StreamHandle) -> Unit) = runCatching {
@@ -104,6 +106,7 @@ class StreamPlayer : MediaSink {
         gotFirst = false
         startedNs = System.nanoTime()
         _state.value = State(phase = Phase.CONNECTING, seekingTo = seekingTo)
+        seekAskedNs = System.nanoTime()
         runCatching {
             control.execute {
                 if (generation.get() != gen) return@execute
@@ -117,7 +120,11 @@ class StreamPlayer : MediaSink {
         }
     }
 
+    @Volatile private var seekAskedNs = 0L
+    @Volatile private var lastKeyInNs = 0L
+
     fun seek(timestampMs: Long, hold: Boolean = false) {
+        seekAskedNs = System.nanoTime()
         _state.update { it.copy(seekingTo = timestampMs) }
         pendingSeek.set(timestampMs to hold)
         runCatching {
@@ -169,6 +176,7 @@ class StreamPlayer : MediaSink {
 
     override fun onVideo(codec: VideoCodec, keyframe: Boolean, timestampMs: Long, width: Int, height: Int, data: ByteArray) {
         val nowNs = System.nanoTime()
+        if (keyframe && _state.value.seekingTo != null) lastKeyInNs = nowNs
         val presentNs = synchronized(pacer) { pacer.onArrival(timestampMs, nowNs) }
         audio.targetDelayMs = pacer.jitterMs
         video.submit(codec, keyframe, timestampMs, width, height, data, presentNs)

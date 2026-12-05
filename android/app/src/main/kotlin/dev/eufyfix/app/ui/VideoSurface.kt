@@ -29,19 +29,21 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import dev.eufyfix.app.media.SplitRenderer
 import dev.eufyfix.app.media.StreamPlayer
 
 /**
  * The decoded video, fitted into the space given. A dual-lens camera's stacked frame can be cropped to one
- * lens ("wide" = top half, "ptz" = bottom half). Pinch to zoom up to 8x around the fingers, drag to pan,
- * double-tap to reset. Zoom and crop are view transforms on the SurfaceView: the compositor scales the
- * decoded picture, nothing is re-rendered.
+ * lens ("wide" = top half, "ptz" = bottom half), or, showing both, laid out side by side when that draws the
+ * picture clearly larger in this space (landscape, fullscreen) than stacked; that goes through [SplitRenderer].
+ * Pinch to zoom up to 8x around the fingers, drag to pan, double-tap to reset. Zoom and crop are view
+ * transforms on the SurfaceView: the compositor scales the decoded picture, nothing is re-rendered.
  */
 @Composable
 fun VideoSurface(player: StreamPlayer, videoW: Int, videoH: Int, lens: String, modifier: Modifier = Modifier, onTap: () -> Unit = {}) {
     val dual = videoW > 0 && videoH > videoW * 0.9f
     val shownH = if (dual && lens != "both") videoH / 2f else videoH.toFloat()
-    val aspect = if (videoW > 0 && videoH > 0) videoW / shownH else 16f / 9f
+    val stackedAspect = if (videoW > 0 && videoH > 0) videoW / shownH else 16f / 9f
 
     var zoom by remember { mutableFloatStateOf(1f) }
     var tx by remember { mutableFloatStateOf(0f) }
@@ -50,12 +52,18 @@ fun VideoSurface(player: StreamPlayer, videoW: Int, videoH: Int, lens: String, m
 
     BoxWithConstraints(modifier.background(Color.Black), contentAlignment = Alignment.Center) {
         val maxW = constraints.maxWidth.toFloat()
-        val maxH = constraints.maxHeight.toFloat().takeIf { constraints.hasBoundedHeight } ?: (maxW / aspect)
+        val boundedH = constraints.maxHeight.toFloat().takeIf { constraints.hasBoundedHeight }
+        // Both lenses: stacked (as decoded) or side by side, whichever is drawn at least 20% larger here.
+        val splitAspect = if (videoW > 0 && videoH > 0) 2f * videoW / (videoH / 2f) else stackedAspect
+        fun fitArea(a: Float): Float { val h = boundedH ?: (maxW / a); val w = minOf(maxW, h * a); return w * (w / a) }
+        val split = dual && lens == "both" && boundedH != null && (fitArea(splitAspect) > fitArea(stackedAspect) * 1.2f || forceSplit)
+        val aspect = if (split) splitAspect else stackedAspect
+        val maxH = boundedH ?: (maxW / aspect)
         val boxW = minOf(maxW, maxH * aspect)
         val boxH = boxW / aspect
         val density = LocalDensity.current
         // The SurfaceView always shows the whole frame; a lens crop makes it twice the box height.
-        val surfH = if (dual && lens != "both") boxH * 2 else boxH
+        val surfH = if (dual && lens != "both" && !split) boxH * 2 else boxH
         val baseY = if (dual && lens == "ptz") -boxH else 0f
 
         fun clamp() {
@@ -99,13 +107,24 @@ fun VideoSurface(player: StreamPlayer, videoW: Int, videoH: Int, lens: String, m
                 },
             contentAlignment = Alignment.TopStart,
         ) {
-            AndroidView(
+            androidx.compose.runtime.key(split) { AndroidView(
                 factory = { ctx ->
                     SurfaceView(ctx).apply {
                         holder.addCallback(object : SurfaceHolder.Callback {
-                            override fun surfaceCreated(h: SurfaceHolder) = player.setSurface(h.surface)
-                            override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, hh: Int) {}
-                            override fun surfaceDestroyed(h: SurfaceHolder) = player.setSurface(null)
+                            var renderer: SplitRenderer? = null
+                            var given: android.view.Surface? = null
+                            override fun surfaceCreated(h: SurfaceHolder) {
+                                val target = if (split) SplitRenderer(h.surface).also { renderer = it }.input else h.surface
+                                given = target
+                                player.setSurface(target)
+                            }
+                            override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, hh: Int) { renderer?.setSize(w, hh) }
+                            override fun surfaceDestroyed(h: SurfaceHolder) {
+                                val r = renderer
+                                renderer = null
+                                given?.let { s -> player.releaseSurface(s) { r?.release() } } ?: r?.release()
+                                given = null
+                            }
                         })
                         pivotX = 0f
                         pivotY = 0f
@@ -119,7 +138,7 @@ fun VideoSurface(player: StreamPlayer, videoW: Int, videoH: Int, lens: String, m
                 },
                 // Taller than the box for a lens crop: pin it to the top-left (a plain oversize would be centred).
                 modifier = Modifier.wrapContentSize(Alignment.TopStart, unbounded = true).requiredSize(with(density) { boxW.toDp() }, with(density) { surfH.toDp() }),
-            )
+            ) }
         }
         if (zoom > 1.01f) {
             androidx.compose.material3.Text(
@@ -130,5 +149,12 @@ fun VideoSurface(player: StreamPlayer, videoW: Int, videoH: Int, lens: String, m
             )
         }
     }
-    DisposableEffect(player) { onDispose { player.setSurface(null) } }
+
+}
+
+/** Testing aid: `adb shell setprop debug.eufyfix.split 1` shows both lenses side by side wherever possible. */
+private val forceSplit: Boolean by lazy {
+    try {
+        Class.forName("android.os.SystemProperties").getMethod("get", String::class.java).invoke(null, "debug.eufyfix.split") == "1"
+    } catch (_: Exception) { false }
 }
