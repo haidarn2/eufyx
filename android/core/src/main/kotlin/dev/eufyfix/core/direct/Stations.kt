@@ -21,7 +21,8 @@ internal class Stations(
     private val cipherCache = ConcurrentHashMap<Int, CipherKeys>()
     private val cipherLock = Mutex()
 
-    class StationAddr(val sn: String, val p2pDid: String, val lanIp: String?, val adminUserId: String)
+    /** `cloud`: how to reach the station from outside the LAN (null = LAN only). */
+    class StationAddr(val sn: String, val p2pDid: String, val lanIp: String?, val adminUserId: String, val cloud: CloudLookup? = null)
 
     private suspend fun cipherKeys(cipherId: Int, adminUserId: String, stationSn: String): CipherKeys? {
         cipherCache[cipherId]?.let { return it }
@@ -45,6 +46,7 @@ internal class Stations(
         resolveCipher = { id -> cipherKeys(id, addr.adminUserId, addr.sn) },
         log = log,
         label = label,
+        cloud = addr.cloud,
     )
 
     /** The station's control session, connected and (when the station offers one) holding its level-2 key. */

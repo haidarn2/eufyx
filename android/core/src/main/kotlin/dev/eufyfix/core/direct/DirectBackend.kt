@@ -16,6 +16,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import okhttp3.OkHttpClient
@@ -49,7 +50,13 @@ class DirectBackend(
         if (!refresh && infos.isNotEmpty()) return infos
         return listLock.withLockCompat {
             if (!refresh && infos.isNotEmpty()) return@withLockCompat infos
-            DeviceMapper.load(cloud).also { infos = it; fetchedAt = System.currentTimeMillis() }
+            DeviceMapper.load(cloud).also { list ->
+                infos = list; fetchedAt = System.currentTimeMillis()
+                // Have each HomeBase's DSK key ready, so connecting from outside the LAN doesn't wait on it.
+                // (Only stations: the cloud has keys for those, not for the cameras on them.)
+                val stationSns = list.mapNotNull { it.stationSn }.toSet()
+                for (d in list) if (d.sn in stationSns && d.p2pDid != null && !dskKeys.containsKey(d.sn)) fetchDsk(d.sn, d.raw)
+            }
         }
     }
 
@@ -63,8 +70,44 @@ class DirectBackend(
         val s = deviceInfos().firstOrNull { it.sn == st } ?: throw NoSuchElementException("station $st is not in the device list")
         val did = s.p2pDid ?: throw IllegalStateException("no P2P id for station $st")
         val admin = info(sn).adminUserId ?: s.adminUserId ?: cloud.session?.userId ?: throw IllegalStateException("no account id for $st")
-        return Stations.StationAddr(st, did, DeviceMapper.freshestLanIp(s.raw), admin)
+        return Stations.StationAddr(st, did, DeviceMapper.freshestLanIp(s.raw), admin, cloudLookup(st, s.raw))
     }
+
+    /** stationSn -> (DSK key, when fetched). */
+    private val dskKeys = java.util.concurrent.ConcurrentHashMap<String, Pair<String, Long>>()
+    private val dskJobs = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Deferred<String?>>()
+
+    /**
+     * How to reach the station from anywhere: its DSK key (cached 12 h) and the lookup servers its `app_conn` names.
+     * Null when either is missing (then only the LAN works). Waits at most 3 s for a key not fetched yet.
+     */
+    private suspend fun cloudLookup(stationSn: String, raw: kotlinx.serialization.json.JsonObject): CloudLookup? {
+        val conn = raw["app_conn"].str?.takeIf { it.isNotEmpty() } ?: raw["p2p_conn"].str?.takeIf { it.isNotEmpty() } ?: return null
+        val servers = runCatching { P2PWire.decodeCloudIps(conn) }.getOrDefault(emptyList())
+            .map { java.net.InetSocketAddress(it, P2PWire.CLOUD_LOOKUP_PORT) }
+        if (servers.isEmpty()) return null
+        val key = dskKeys[stationSn]?.takeIf { System.currentTimeMillis() - it.second < 12 * 3600_000L }?.first
+            ?: kotlinx.coroutines.withTimeoutOrNull(3_000) { fetchDsk(stationSn, raw).await() }
+            ?: dskKeys[stationSn]?.first
+            ?: return null
+        return CloudLookup(key, servers)
+    }
+
+    /** One fetch at a time per station; the result is cached even if the asker stopped waiting. */
+    private fun fetchDsk(stationSn: String, raw: kotlinx.serialization.json.JsonObject): kotlinx.coroutines.Deferred<String?> =
+        dskJobs.compute(stationSn) { _, cur ->
+            if (cur != null && cur.isActive) cur else scope.async {
+                try {
+                    cloud.dskKey(stationSn, raw["category"].str).also {
+                        if (it != null) dskKeys[stationSn] = it to System.currentTimeMillis()
+                        log("[remote] ${stationSn.takeLast(4)}: ${if (it != null) "reachable from outside the LAN (DSK key ready)" else "the cloud gave no DSK key: LAN only"}")
+                    }
+                } catch (e: Exception) {
+                    log("[remote] no DSK key for ${stationSn.takeLast(4)}: ${e.message}")
+                    null
+                }
+            }
+        }!!
 
     internal suspend fun controlSession(sn: String): P2PSession = stations.controlSession(stationAddr(sn))
 

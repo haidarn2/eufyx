@@ -34,13 +34,22 @@ internal class P2PFrame(
 internal class CipherKeys(val ecc: String?, val rsa: String?)
 
 internal class P2PUnreachableException(message: String) : Exception(message)
+
+/** How to reach a station from anywhere: its DSK key and eufy's lookup servers for it (from `app_conn`). */
+internal class CloudLookup(val dskKey: String, val servers: List<InetSocketAddress>)
 internal class StationKeyUnavailableException(message: String) : Exception(message)
 
 /**
- * A P2P (UDP) session to one station on the LAN: lookup, CHECK_CAM handshake, per-datagram ACKs, in-order delivery
+ * A P2P (UDP) session to one station: lookup, CHECK_CAM handshake, per-datagram ACKs, in-order delivery
  * with a short reorder window, frame reassembly, level-1 (AES-128-ECB) and level-2 (AES-256-GCM, key from
  * CMD_GATEWAYINFO via the cloud cipher) crypto, retransmission of our commands until acknowledged, heartbeat and
- * a clean END. A port of the SDK's `P2PSession` (index.js 17255–19480), LAN path only (no cloud lookup / relay).
+ * a clean END. A port of the SDK's `P2PSession` (index.js 17255–19480).
+ *
+ * Finding the station: on the LAN by broadcast / its LAN address (answers in ~0.3 s); and, with [cloud], from
+ * anywhere: eufy's lookup servers (LOOKUP_WITH_KEY) answer with the station's public address and both sides punch
+ * through their NATs with CHECK_CAM; if that hasn't connected a while after the servers accepted the request, the
+ * vendor's relay handshake (ListReq_DSK, RLY_HELLO, RLY_PORT, RLY_REQ, then RLY_TO/RLY_PKT and RLY_RDY) routes the
+ * session through a eufy relay. The cloud path starts a moment after the LAN one, so at home the LAN wins.
  *
  * Threading: one "pump" thread per session receives datagrams, runs timers between reads and calls the frame
  * listeners in order. Listeners must be quick. Sending is safe from any thread.
@@ -54,6 +63,7 @@ internal class P2PSession(
     private val log: (String) -> Unit = {},
     val label: String = stationSn.takeLast(4),
     private val broadcast: Boolean = true,
+    private val cloud: CloudLookup? = null,
 ) : AutoCloseable {
     private val level1Key = P2PWire.level1Key(stationSn, p2pDid)
     private val socket = DatagramSocket(null as java.net.SocketAddress?).apply {
@@ -117,9 +127,9 @@ internal class P2PSession(
     }
 
     /** Wait for the handshake; throws [P2PUnreachableException] after `timeoutMs`. */
-    suspend fun awaitConnected(timeoutMs: Long = 20_000) {
+    suspend fun awaitConnected(timeoutMs: Long = if (cloud != null) 40_000 else 20_000) {
         withTimeoutOrNull(timeoutMs) { connectedSignal.await() }
-            ?: throw P2PUnreachableException("HomeBase $stationSn did not answer the LAN lookup in ${timeoutMs / 1000} s (sent to ${localAddress ?: "broadcast only"}:32108 from local port ${socket.localPort}; firewall/NAT may drop its reply, which comes from another port)")
+            ?: throw P2PUnreachableException("HomeBase $stationSn could not be reached in ${timeoutMs / 1000} s (${lookupProgress()})")
         if (closed.get()) throw P2PUnreachableException("session to $stationSn closed before connecting: $closeReason")
     }
 
@@ -145,6 +155,7 @@ internal class P2PSession(
         val buf = ByteArray(65536)
         val pkt = DatagramPacket(buf, buf.size)
         connectDeadlineNs = System.nanoTime() + 45_000_000_000L
+        cloudStartNs = System.nanoTime() + CLOUD_DELAY_NS
         try {
             while (!closed.get()) {
                 var got = false
@@ -186,7 +197,7 @@ internal class P2PSession(
                 nextLookupNs = now + if (now < connectDeadlineNs - 43_000_000_000L) 100_000_000L else 1_000_000_000L
                 sendLookups()
             }
-            if (now > connectDeadlineNs) close("no answer to the LAN lookup within 45 s (target ${localAddress ?: "broadcast only"}:32108)")
+            if (now > connectDeadlineNs) close("not reachable within 45 s (${lookupProgress()})")
             return
         }
         if (now >= nextPingNs) {
@@ -215,6 +226,122 @@ internal class P2PSession(
         localAddress?.let {
             sendTo(InetSocketAddress(it, P2PWire.LOCAL_LOOKUP_PORT), msg)
         }
+        sendCloudLookups(System.nanoTime())
+    }
+
+    // ---- remote: cloud lookup, NAT punching, relay (pump thread only) ----
+
+    private var cloudStartNs = 0L
+    private var nextCloudNs = 0L
+    /** When the lookup servers accepted our request (P2P_REQ_ACK result 0); 0 = not yet. */
+    private var acceptedAtNs = 0L
+    private var selfHost: String? = null
+    private var selfHostTried = false
+    private var sawLookupAddr = false
+    private class Relay {
+        var step = "list" // list, hello, port, request
+        val relays = ArrayList<InetSocketAddress>()
+        var via: InetSocketAddress? = null
+        var mark = 0L
+    }
+    private var relay: Relay? = null
+    private val didBuf by lazy { P2PWire.p2pDidToBuffer(p2pDid) }
+    /** How this session reached the station: "LAN", "direct" (punched) or "relay". */
+    @Volatile var path: String? = null
+        private set
+
+    /** Where the connect got to, for errors. */
+    private fun lookupProgress(): String = buildString {
+        append("LAN: ").append(localAddress ?: "broadcast only")
+        if (cloud == null) append("; no cloud lookup (no DSK key or lookup servers)")
+        else {
+            append("; cloud: ")
+            append(
+                when {
+                    acceptedAtNs == 0L -> "the lookup servers didn't accept the request"
+                    sawLookupAddr -> "got the HomeBase's address, the NAT punch didn't connect"
+                    else -> "accepted, no address yet"
+                },
+            )
+            append("; relay: ").append(relay?.step ?: "not started")
+        }
+    }
+
+    /** Our own outbound address (the one the OS would route to the internet); no packet is sent. */
+    private fun detectSelfHost(): String? = try {
+        DatagramSocket().use { s ->
+            s.connect(InetSocketAddress("8.8.8.8", 53))
+            s.localAddress?.hostAddress?.takeIf { it != "0.0.0.0" && !it.contains(':') }
+        }
+    } catch (_: Exception) { null }
+
+    private fun sendCloudLookups(now: Long) {
+        val c = cloud ?: return
+        if (peer != null || now < cloudStartNs || now < nextCloudNs) return
+        nextCloudNs = now + 1_000_000_000L
+        if (!selfHostTried) { selfHostTried = true; selfHost = detectSelfHost() }
+        val self = selfHost
+        val msg = if (self != null) P2PWire.frameMessage(P2PWire.LOOKUP_WITH_KEY, P2PWire.lookupWithKeyPayload(p2pDid, self, socket.localPort, c.dskKey))
+            else P2PWire.frameMessage(P2PWire.LOOKUP_WITH_KEY2, P2PWire.lookupWithKey2Payload(p2pDid, c.dskKey))
+        for (srv in c.servers) sendTo(srv, msg)
+        // No direct path a while after the servers accepted the request: also try a relay (the punch keeps going;
+        // whichever connects first wins).
+        if (relay == null && acceptedAtNs != 0L && now - acceptedAtNs > RELAY_AFTER_NS) {
+            relay = Relay()
+            log("[p2p $label] no direct path yet: trying a eufy relay")
+        }
+        sendRelay()
+    }
+
+    private fun sendRelay() {
+        val r = relay ?: return
+        val c = cloud ?: return
+        if (peer != null) return
+        when (r.step) {
+            "list" -> {
+                val m = P2PWire.frameMessage(P2PWire.LOOKUP_WITH_KEY2, P2PWire.lookupWithKey2Payload(p2pDid, c.dskKey))
+                for (srv in c.servers) sendTo(srv, m)
+            }
+            "hello" -> {
+                val m = P2PWire.frameMessage(P2PWire.RLY_HELLO)
+                for (a in r.relays) sendTo(a, m)
+            }
+            "port" -> r.via?.let { sendTo(it, P2PWire.frameMessage(P2PWire.RLY_PORT)) }
+            "request" -> r.via?.let { v ->
+                val m = P2PWire.frameMessage(P2PWire.RLY_REQ, P2PWire.relayRequestPayload(p2pDid, v.address.hostAddress ?: return, v.port, r.mark))
+                for (srv in c.servers) sendTo(srv, m)
+            }
+        }
+    }
+
+    private fun onRelayMessage(type: Int, b: ByteArray, len: Int, from: InetAddress, port: Int) {
+        val r = relay ?: return
+        if (peer != null) return
+        when (type) {
+            P2PWire.R_LIST_REQ_ACK -> {
+                if (r.step != "list" && r.step != "hello") return
+                for ((h, pt) in P2PWire.parseRelayList(b, len)) {
+                    val a = InetSocketAddress(h, pt)
+                    if (r.relays.none { it == a }) r.relays += a
+                }
+                if (r.relays.isNotEmpty()) r.step = "hello"
+            }
+            P2PWire.R_RLY_HELLO_ACK -> {
+                if (r.step != "hello" || r.relays.none { it.address == from && it.port == port }) return
+                r.via = InetSocketAddress(from, port)
+                r.step = "port"
+            }
+            P2PWire.R_RLY_PORT_ACK -> {
+                val v = r.via
+                if (r.step != "port" || v == null || len < 10) return
+                r.mark = b.u32be(4)
+                r.via = InetSocketAddress(v.address, b.u16be(8))
+                r.step = "request"
+            }
+            else -> return
+        }
+        log("[p2p $label] relay: ${r.step}")
+        sendRelay()
     }
 
     private val sendFailures = java.util.Collections.synchronizedSet(HashSet<String>())
@@ -239,7 +366,8 @@ internal class P2PSession(
             if (!closed.get() && sendFailures.add("$addr ${e.javaClass.simpleName}")) log("[p2p $label] send to $addr failed: $e")
             // Android 17+ blocks LAN traffic (EPERM) until the app holds ACCESS_LOCAL_NETWORK. Waiting out the
             // lookup timeout would just spin; fail now so the caller can say why.
-            if (peer == null && !addr.address.isBroadcast() && e.message?.contains("EPERM") == true) close(LOCAL_NETWORK_BLOCKED)
+            // (With a cloud lookup there's still the remote path: keep going.)
+            if (peer == null && cloud == null && !addr.address.isBroadcast() && e.message?.contains("EPERM") == true) close(LOCAL_NETWORK_BLOCKED)
         }
     }
 
@@ -258,6 +386,31 @@ internal class P2PSession(
             P2PWire.R_ACK -> onAck(b, len)
             P2PWire.R_DATA -> if (fromPeer) onData(b, len)
             P2PWire.R_END -> if (fromPeer) close("the station ended the session (END)")
+            // Remote: the station's public address from a lookup server; punch towards it.
+            P2PWire.R_LOOKUP_ADDR -> if (p == null && len >= 12) {
+                val (h, pt) = P2PWire.readAddress(b, 4)
+                if (h != "0.0.0.0") {
+                    if (!sawLookupAddr) log("[p2p $label] lookup server answered with the HomeBase's public address")
+                    sawLookupAddr = true
+                    beginCheckCam(InetSocketAddress(h, pt))
+                }
+            }
+            P2PWire.R_P2P_REQ_ACK -> if (p == null && acceptedAtNs == 0L && len > 4 && b[4].toInt() == 0) acceptedAtNs = System.nanoTime()
+            P2PWire.R_LIST_REQ_ACK, P2PWire.R_RLY_HELLO_ACK, P2PWire.R_RLY_PORT_ACK, P2PWire.R_RLY_REQ_ACK -> onRelayMessage(type, b, len, from, port)
+            // A relay endpoint to register with: answer with RLY_PKTs carrying its handle.
+            P2PWire.R_RLY_TO -> if (p == null && len >= 24) {
+                val (h, pt) = P2PWire.readAddress(b, 4)
+                if (h != "0.0.0.0") {
+                    val m = P2PWire.frameMessage(P2PWire.RLY_PKT, P2PWire.relayPacketPayload(b.u32be(20), p2pDid))
+                    val to = InetSocketAddress(h, pt)
+                    repeat(4) { sendTo(to, m) }
+                }
+            }
+            // The relay has a path to the station: the relay is our peer from here.
+            P2PWire.R_RLY_RDY -> if (p == null && len >= 24 && b.copyOfRange(4, 24).contentEquals(didBuf)) {
+                path = "relay"
+                onConnected(InetSocketAddress(from, port))
+            }
         }
     }
 
@@ -268,9 +421,10 @@ internal class P2PSession(
     }
 
     private fun onConnected(addr: InetSocketAddress) {
+        if (path == null) path = if (addr.address.isSiteLocalAddress || addr.address.isLinkLocalAddress) "LAN" else "direct"
         peer = addr
         connectedAtMs = System.currentTimeMillis()
-        log("[p2p $label] connected to ${addr.address.hostAddress}:${addr.port} after ${System.currentTimeMillis() - createdAt} ms")
+        log("[p2p $label] connected ($path) to ${if (path == "LAN") addr.address.hostAddress + ":" + addr.port else "a public address"} after ${System.currentTimeMillis() - createdAt} ms")
         sendCommand(Cmd.GATEWAYINFO)
         sendTo(addr, P2PWire.frameMessage(P2PWire.PING, lastPongData))
         nextPingNs = System.nanoTime() + 5_000_000_000L
@@ -665,6 +819,10 @@ internal class P2PSession(
 
     companion object {
         /** Close reason when the OS refuses to send to the LAN (Android's local network permission). */
+        /** The LAN gets this head start before the cloud lookup (a LAN answer takes ~0.3 s). */
+        const val CLOUD_DELAY_NS = 1_200_000_000L
+        /** Also try a relay once the direct punch hasn't connected this long after the lookup servers accepted. */
+        const val RELAY_AFTER_NS = 8_000_000_000L
         const val LOCAL_NETWORK_BLOCKED = "this phone blocked the app from the local network (allow Nearby devices / local network access for eufy-fix)"
         /** Log every datagram received before the handshake completes (diagnosing firewalls/NAT). */
         private val DEBUG_P2P = try { System.getenv("EUFY_DEBUG_P2P") != null } catch (_: Exception) { false }

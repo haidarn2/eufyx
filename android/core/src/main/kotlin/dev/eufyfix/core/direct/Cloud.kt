@@ -261,6 +261,23 @@ class EufyCloud(
         return if (shard == "us") "security-app.eufylife.com" else "security-app-$shard.eufylife.com"
     }
 
+    /**
+     * The station's DSK key (SDK `getDskKeys`): what eufy's P2P lookup servers want before they'll tell us where the
+     * station is, for connecting from outside the LAN. Null when the cloud has none.
+     */
+    suspend fun dskKey(stationSn: String, category: String?): String? {
+        val out = post(
+            "devicerelation", "/app/devicerelation/get_dsk_keys",
+            mapOf(
+                "device_dsks" to listOf(mapOf("invalid_dsk" to "", "device_sn" to stationSn, "category" to (category ?: "eufy_security"))),
+                "invalid_dsks" to mapOf(stationSn to ""),
+                "station_sns" to listOf(stationSn),
+            ),
+        )
+        val list = out["device_dsks"].arr ?: out.arr
+        return list?.firstOrNull { it["device_sn"].str == stationSn }?.get("dsk_key").str?.takeIf { it.isNotEmpty() }
+    }
+
     /** `[{cipher_id, ecc_private_key, private_key}]` for a station's cipher ids. `userId` = the station's admin user id. */
     suspend fun ciphers(cipherIds: List<Int>, userId: String, stationSn: String): List<JsonObject> = withContext(Dispatchers.IO) {
         val out = postSignedBlocking(securityAppHost(), "/v3/app/cipher/get_ciphers", mapOf("cipher_ids" to cipherIds, "user_id" to userId, "station_sn" to stationSn), true)

@@ -18,6 +18,13 @@ internal object P2PWire {
     val DATA = byteArrayOf(0xF1.toByte(), 0xD0.toByte())
     val ACK = byteArrayOf(0xF1.toByte(), 0xD1.toByte())
     val END = byteArrayOf(0xF1.toByte(), 0xF0.toByte())
+    // Remote (cloud lookup + relay), SDK RequestMessageType
+    val LOOKUP_WITH_KEY = byteArrayOf(0xF1.toByte(), 0x26)
+    val LOOKUP_WITH_KEY2 = byteArrayOf(0xF1.toByte(), 0x6A)
+    val RLY_HELLO = byteArrayOf(0xF1.toByte(), 0x70)
+    val RLY_PORT = byteArrayOf(0xF1.toByte(), 0x72)
+    val RLY_REQ = byteArrayOf(0xF1.toByte(), 0x80.toByte())
+    val RLY_PKT = byteArrayOf(0xF1.toByte(), 0x83.toByte())
 
     // Response message types (second byte)
     const val R_LOCAL_LOOKUP_RESP = 0x41
@@ -29,6 +36,15 @@ internal object P2PWire {
     const val R_DATA = 0xD0
     const val R_ACK = 0xD1
     const val R_END = 0xF0
+    const val R_P2P_REQ_ACK = 0x21
+    const val R_LIST_REQ_ACK = 0x69
+    const val R_RLY_HELLO_ACK = 0x71
+    const val R_RLY_PORT_ACK = 0x73
+    const val R_RLY_REQ_ACK = 0x81
+    const val R_RLY_TO = 0x82
+    const val R_RLY_RDY = 0x84
+    /** eufy's cloud lookup servers listen here. */
+    const val CLOUD_LOOKUP_PORT = 32100
 
     const val DT_DATA = 0
     const val DT_VIDEO = 1
@@ -64,6 +80,67 @@ internal object P2PWire {
     }
 
     fun checkCamPayload(did: String): ByteArray = p2pDidToBuffer(did) + byteArrayOf(0, 0, 0)
+
+    // ---- remote: cloud lookup and relay (SDK codec.js) ----
+
+    /** A 16-byte address record: `[2 u16 BE][port u16 LE][ip octets reversed][8 zero]`. */
+    fun encodeAddress(host: String, port: Int): ByteArray {
+        val out = ByteArray(16)
+        out[1] = 2
+        out.put16le(2, port)
+        val o = host.split(".").map { it.toInt() }
+        out[4] = o[3].toByte(); out[5] = o[2].toByte(); out[6] = o[1].toByte(); out[7] = o[0].toByte()
+        return out
+    }
+
+    /** An address record at `at` → (dotted host, port). */
+    fun readAddress(b: ByteArray, at: Int): Pair<String, Int> =
+        "${b.u8(at + 7)}.${b.u8(at + 6)}.${b.u8(at + 5)}.${b.u8(at + 4)}" to b.u16le(at + 2)
+
+    /** LOOKUP_WITH_KEY: our device id, our own (private) address, `02 05 01 05`, the DSK key, 4 zero bytes. */
+    fun lookupWithKeyPayload(did: String, selfHost: String, selfPort: Int, dskKey: String): ByteArray =
+        p2pDidToBuffer(did) + encodeAddress(selfHost, selfPort) + byteArrayOf(2, 5, 1, 5) + dskKey.toByteArray() + ByteArray(4)
+
+    /** LOOKUP_WITH_KEY2 / ListReq_DSK: the device id, the DSK key, 4 zero bytes. */
+    fun lookupWithKey2Payload(did: String, dskKey: String): ByteArray = p2pDidToBuffer(did) + dskKey.toByteArray() + ByteArray(4)
+
+    fun relayRequestPayload(did: String, relayHost: String, relayPort: Int, mark: Long): ByteArray =
+        p2pDidToBuffer(did) + encodeAddress(relayHost, relayPort) + ByteArray(4).also { it.put32be(0, mark) }
+
+    fun relayPacketPayload(handle: Long, did: String): ByteArray = ByteArray(4).also { it.put32be(0, handle) } + p2pDidToBuffer(did) + ByteArray(4)
+
+    /** LIST_REQ_ACK: `[count][pad 3]` then `count` 16-byte address records. */
+    fun parseRelayList(b: ByteArray, len: Int): List<Pair<String, Int>> {
+        val count = if (len > 4) b.u8(4) else 0
+        val out = ArrayList<Pair<String, Int>>()
+        var i = 0
+        while (i < count && 8 + 16 * (i + 1) <= len) {
+            val a = readAddress(b, 8 + 16 * i)
+            if (a.first != "0.0.0.0") out += a
+            i++
+        }
+        return out
+    }
+
+    /**
+     * The station's cloud lookup servers from its `app_conn` / `p2p_conn` field (SDK `decodeP2PCloudIPs`): a
+     * letter-pair encoding XOR-chained with a fixed table, decoding to "ip,ip,…"; each serves on 32100.
+     */
+    fun decodeCloudIps(data: String): List<String> {
+        val table = hex("4959433db5bf6da347534f6165e371e9677f02030badb3892b2f35c16b8b959711e5a70deff1050783fb9d3bc5c713171d1f2529d3df")
+        val encoded = data.substringBefore(':')
+        val out = ByteArray(encoded.length / 2)
+        for (i in out.indices) {
+            var z = 57
+            for (j in 0 until i) z = z xor (out[j].toInt() and 0xff)
+            val x = encoded[i * 2 + 1].code - 65
+            val y = (encoded[i * 2].code - 65) * 16
+            out[i] = (z xor (table[i % table.size].toInt() and 0xff) xor (x + y)).toByte()
+        }
+        return String(out, Charsets.UTF_8).split(',').map { it.trim() }.filter { Regex("""^\d{1,3}(\.\d{1,3}){3}$""").matches(it) }
+    }
+
+    private fun hex(s: String) = ByteArray(s.length / 2) { ((s[it * 2].digitToInt(16) shl 4) or s[it * 2 + 1].digitToInt(16)).toByte() }
 
     /** The level-1 (AES-128-ECB) key: the station serial's last 7 chars + 9 chars of the DID from its first '-'. */
     fun level1Key(stationSn: String, did: String): ByteArray {

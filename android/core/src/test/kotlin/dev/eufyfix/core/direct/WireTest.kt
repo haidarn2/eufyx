@@ -67,4 +67,25 @@ class WireTest {
         assertEquals("hello?", String(base64Lenient("aGVsbG8/")))
         assertEquals("hi", String(base64Lenient("aGk")))
     }
+
+    /** Remote path: vectors from the SDK's codec (fake id, key and addresses). */
+    @Test fun remotePayloads() {
+        val d = "TESTCAM-123456-ABCDE"
+        assertEquals(
+            listOf("10.1.2.3", "203.0.113.77", "198.51.100.9"),
+            P2PWire.decodeCloudIps("EBGBFFBKLMIEHIIFENGLEHFKHAMGHKNDGMEHBECCBNJHLILLCBALCEOBGFLEJKKIAAMN:xyz"),
+        )
+        assertEquals(
+            "5445535443414d000001e24041424344450000000002cbc31401a8c00000000000000000020501054b45594b45594b455900000000",
+            P2PWire.lookupWithKeyPayload(d, "192.168.1.20", 50123, "KEYKEYKEY").hex(),
+        )
+        assertEquals("5445535443414d000001e24041424344450000004b45594b45594b455900000000", P2PWire.lookupWithKey2Payload(d, "KEYKEYKEY").hex())
+        assertEquals(
+            "5445535443414d000001e24041424344450000000002409c057100cb0000000000000000deadbeef",
+            P2PWire.relayRequestPayload(d, "203.0.113.5", 40000, 0xDEADBEEFL).hex(),
+        )
+        assertEquals("010203045445535443414d000001e240414243444500000000000000", P2PWire.relayPacketPayload(0x01020304L, d).hex())
+        val rec = P2PWire.encodeAddress("203.0.113.5", 40000)
+        assertEquals("203.0.113.5" to 40000, P2PWire.readAddress(rec, 0))
+    }
 }
