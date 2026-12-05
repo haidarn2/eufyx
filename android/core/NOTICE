@@ -1,0 +1,10 @@
+eufy-fix Android core (dev.eufyfix.core)
+
+Portions of this module (the eufy cloud client, the P2P session/framing/crypto, the media decoders, the station
+database, recording download and continuous-playback wire code, and the generated property tables in
+ParamTables.kt) are ported from @mega-yfue/eufy-sdk 0.6.0
+(https://github.com/mega-yfue/eufy-sdk), Copyright mega-yfue and contributors, licensed under the
+Apache License, Version 2.0, and have been modified (translated to Kotlin, restructured, reduced to what this
+app needs). A copy of that license is in LICENSE-eufy-sdk.
+
+The 24/7 playback pacing is ported from this repository's lib/continuous.mjs.

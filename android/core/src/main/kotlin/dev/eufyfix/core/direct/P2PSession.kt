@@ -1,0 +1,689 @@
+package dev.eufyfix.core.direct
+
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.JsonElement
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.SocketTimeoutException
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
+
+/** One reassembled P2P frame. `data` is decrypted (level 1/2) for commands; media frames are left as received. */
+internal class P2PFrame(
+    val commandId: Int,
+    val channel: Int,
+    val signCode: Int,
+    val version: Int,
+    val dataType: Int,
+    /** Decrypted body (= [raw] for media and clear frames). */
+    val data: ByteArray,
+    /** The frame body as received. */
+    val raw: ByteArray,
+    /** Parsed JSON when the body is a JSON text (non-media frames only). */
+    val json: JsonElement?,
+)
+
+internal class CipherKeys(val ecc: String?, val rsa: String?)
+
+internal class P2PUnreachableException(message: String) : Exception(message)
+internal class StationKeyUnavailableException(message: String) : Exception(message)
+
+/**
+ * A P2P (UDP) session to one station on the LAN: lookup, CHECK_CAM handshake, per-datagram ACKs, in-order delivery
+ * with a short reorder window, frame reassembly, level-1 (AES-128-ECB) and level-2 (AES-256-GCM, key from
+ * CMD_GATEWAYINFO via the cloud cipher) crypto, retransmission of our commands until acknowledged, heartbeat and
+ * a clean END. A port of the SDK's `P2PSession` (index.js 17255–19480), LAN path only (no cloud lookup / relay).
+ *
+ * Threading: one "pump" thread per session receives datagrams, runs timers between reads and calls the frame
+ * listeners in order. Listeners must be quick. Sending is safe from any thread.
+ */
+internal class P2PSession(
+    val stationSn: String,
+    private val p2pDid: String,
+    private val localAddress: String?,
+    val adminUserId: String,
+    private val resolveCipher: (suspend (Int) -> CipherKeys?)?,
+    private val log: (String) -> Unit = {},
+    val label: String = stationSn.takeLast(4),
+    private val broadcast: Boolean = true,
+) : AutoCloseable {
+    private val level1Key = P2PWire.level1Key(stationSn, p2pDid)
+    private val socket = DatagramSocket(null as java.net.SocketAddress?).apply {
+        reuseAddress = false
+        try { receiveBufferSize = 4 * 1024 * 1024 } catch (_: Exception) {}
+        bind(InetSocketAddress(0))
+        try { this.broadcast = true } catch (_: Exception) {}
+        soTimeout = 20
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val closed = AtomicBoolean(false)
+    private val connectedSignal = CompletableDeferred<Unit>()
+    private val level2Signal = CompletableDeferred<Boolean>()
+
+    @Volatile var peer: InetSocketAddress? = null
+        private set
+    val isConnected get() = peer != null && !closed.get()
+    val isClosed get() = closed.get()
+
+    @Volatile private var level2Key: ByteArray? = null
+    val hasLevel2Key get() = level2Key != null
+    @Volatile var gatewayCipherId: Int? = null
+        private set
+    private var level2Negotiating = false
+    @Volatile private var lastPeerAnswerNs = 0L
+    @Volatile var connectedAtMs = 0L
+        private set
+    private var lastPongData: ByteArray? = null
+
+    private val sendLock = Any()
+    private var seq = 0
+    private var level2Seq = 0
+
+    /** Our DATA datagrams not yet ACKed: seq → (datagram, firstSent, lastSent). */
+    private class Unacked(val datagram: ByteArray, val first: Long, var last: Long)
+    private val unacked = HashMap<Int, Unacked>()
+
+    val frameListeners = CopyOnWriteArrayList<(P2PFrame) -> Unit>()
+    /** Raised when a hole in the inbound video sequence was skipped (media consumers resync on a keyframe). */
+    val videoGapListeners = CopyOnWriteArrayList<() -> Unit>()
+    val closeListeners = CopyOnWriteArrayList<() -> Unit>()
+
+    private val pump = Thread({ runPump() }, "p2p-$label").apply { isDaemon = true; priority = Thread.MAX_PRIORITY - 1 }
+
+    // ---- inbound sequencing / reassembly state (pump thread only) ----
+    private val lastSeq = IntArray(4) { -1 }
+    private class Held(val body: ByteArray)
+    private val reorder = Array(4) { HashMap<Int, Held>() }
+    private val reorderDeadline = LongArray(4)
+    private class Pending(val header: P2PWire.FrameHeader?, var buf: ByteArray, var filled: Int)
+    private val pending = arrayOfNulls<Pending>(4)
+
+    fun start(): P2PSession {
+        pump.start()
+        return this
+    }
+
+    /** Wait for the handshake; throws [P2PUnreachableException] after `timeoutMs`. */
+    suspend fun awaitConnected(timeoutMs: Long = 20_000) {
+        withTimeoutOrNull(timeoutMs) { connectedSignal.await() }
+            ?: throw P2PUnreachableException("HomeBase $stationSn did not answer on the LAN (${localAddress ?: "broadcast"})")
+        if (closed.get()) throw P2PUnreachableException("session to $stationSn closed")
+    }
+
+    /** Wait for the level-2 key; false when the station offers none (or it did not arrive in time). */
+    suspend fun awaitLevel2(timeoutMs: Long = 10_000): Boolean {
+        if (level2Key != null) return true
+        return withTimeoutOrNull(timeoutMs) { level2Signal.await() } ?: false
+    }
+
+    /** False when the station stopped answering our heartbeat for 15 s. */
+    val pathAnswering: Boolean
+        get() = lastPeerAnswerNs == 0L || System.nanoTime() - lastPeerAnswerNs < 15_000_000_000L
+
+    // ---------------------------------------------------------------------------------------------
+    // Pump
+
+    private var nextLookupNs = 0L
+    private var nextPingNs = 0L
+    private var nextTimersNs = 0L
+    private var connectDeadlineNs = 0L
+
+    private fun runPump() {
+        val buf = ByteArray(65536)
+        val pkt = DatagramPacket(buf, buf.size)
+        connectDeadlineNs = System.nanoTime() + 45_000_000_000L
+        try {
+            while (!closed.get()) {
+                var got = false
+                try {
+                    pkt.setData(buf, 0, buf.size)
+                    socket.receive(pkt)
+                    got = true
+                } catch (_: SocketTimeoutException) {
+                }
+                if (got) {
+                    try {
+                        onDatagram(buf, pkt.length, pkt.address, pkt.port)
+                    } catch (e: Exception) {
+                        log("[p2p $label] datagram handling failed: $e")
+                    }
+                }
+                val now = System.nanoTime()
+                if (now >= nextTimersNs) {
+                    nextTimersNs = now + 10_000_000L
+                    timers(now)
+                }
+            }
+        } catch (e: Exception) {
+            if (!closed.get()) log("[p2p $label] pump stopped: $e")
+        } finally {
+            if (!closed.get()) close()
+        }
+    }
+
+    private fun timers(now: Long) {
+        val p = peer
+        if (p == null) {
+            if (now >= nextLookupNs) {
+                nextLookupNs = now + 1_000_000_000L
+                sendLookups()
+            }
+            if (now > connectDeadlineNs) {
+                log("[p2p $label] connect timeout")
+                close()
+            }
+            return
+        }
+        if (now >= nextPingNs) {
+            nextPingNs = now + 5_000_000_000L
+            sendTo(p, P2PWire.frameMessage(P2PWire.PING, lastPongData))
+        }
+        // Retransmit our unacknowledged commands every 150 ms, for up to 3 s.
+        val ms = System.currentTimeMillis()
+        val resend = ArrayList<ByteArray>()
+        synchronized(sendLock) {
+            val it = unacked.entries.iterator()
+            while (it.hasNext()) {
+                val (_, u) = it.next()
+                if (ms - u.first > 3_000) { it.remove(); continue }
+                if (ms - u.last >= 150) { u.last = ms; resend += u.datagram }
+            }
+        }
+        for (d in resend) sendTo(p, d)
+        for (dt in 0 until 4) if (reorder[dt].isNotEmpty() && now >= reorderDeadline[dt]) abandonHole(dt)
+    }
+
+    private fun sendLookups() {
+        val payload = byteArrayOf(0, 0)
+        val msg = P2PWire.frameMessage(P2PWire.LOCAL_LOOKUP, payload)
+        if (broadcast) sendTo(InetSocketAddress("255.255.255.255", P2PWire.LOCAL_LOOKUP_PORT), msg)
+        localAddress?.let { sendTo(InetSocketAddress(it, P2PWire.LOCAL_LOOKUP_PORT), msg) }
+    }
+
+    private fun sendTo(addr: InetSocketAddress, bytes: ByteArray) {
+        if (closed.get()) return
+        try {
+            socket.send(DatagramPacket(bytes, bytes.size, addr))
+        } catch (e: Exception) {
+            if (!closed.get()) log("[p2p $label] send to $addr failed: $e")
+        }
+    }
+
+    private fun onDatagram(b: ByteArray, len: Int, from: InetAddress, port: Int) {
+        if (len < 4 || b[0] != 0xF1.toByte()) return
+        val type = b.u8(1)
+        val p = peer
+        val fromPeer = p != null && p.address == from && p.port == port
+        if (fromPeer && (type == P2PWire.R_PONG || type == P2PWire.R_ACK)) lastPeerAnswerNs = System.nanoTime()
+        when (type) {
+            P2PWire.R_LOCAL_LOOKUP_RESP -> if (p == null) beginCheckCam(InetSocketAddress(from, port))
+            P2PWire.R_CAM_ID -> if (p == null) onConnected(InetSocketAddress(from, port))
+            P2PWire.R_PING -> sendTo(InetSocketAddress(from, port), P2PWire.frameMessage(P2PWire.PONG))
+            P2PWire.R_PONG -> lastPongData = if (len > 4) b.copyOfRange(4, len) else null
+            P2PWire.R_ACK -> onAck(b, len)
+            P2PWire.R_DATA -> if (fromPeer) onData(b, len)
+            P2PWire.R_END -> if (fromPeer) {
+                log("[p2p $label] station ended the session")
+                close()
+            }
+        }
+    }
+
+    private fun beginCheckCam(addr: InetSocketAddress) {
+        val msg = P2PWire.frameMessage(P2PWire.CHECK_CAM, P2PWire.checkCamPayload(p2pDid))
+        sendTo(addr, msg)
+        for (port in addr.port - 3..addr.port + 3) if (port != addr.port && port in 1..65535) sendTo(InetSocketAddress(addr.address, port), msg)
+    }
+
+    private fun onConnected(addr: InetSocketAddress) {
+        peer = addr
+        connectedAtMs = System.currentTimeMillis()
+        log("[p2p $label] connected to ${addr.address.hostAddress}:${addr.port}")
+        sendCommand(Cmd.GATEWAYINFO)
+        sendTo(addr, P2PWire.frameMessage(P2PWire.PING, lastPongData))
+        nextPingNs = System.nanoTime() + 5_000_000_000L
+        if (resolveCipher == null) level2Signal.complete(false)
+        connectedSignal.complete(Unit)
+    }
+
+    private fun onAck(b: ByteArray, len: Int) {
+        if (len < 8 || b[4] != 0xD1.toByte()) return
+        if (b.u8(5) != P2PWire.DT_DATA) return
+        val count = b.u16be(6)
+        synchronized(sendLock) {
+            var i = 0
+            while (i < count && 10 + 2 * i <= len) {
+                unacked.remove(b.u16be(8 + 2 * i)); i++
+            }
+        }
+    }
+
+    // ---- inbound DATA: ack, order, reassemble ----
+
+    private fun onData(b: ByteArray, len: Int) {
+        if (len < 8) return
+        val dataType = b.u8(5) and 3
+        val s = b.u16be(6)
+        peer?.let { sendTo(it, P2PWire.frameMessage(P2PWire.ACK, P2PWire.ackPayload(b.u8(5), s))) }
+        val prev = lastSeq[dataType]
+        val advance = if (prev < 0) 1 else (s - prev) and 0xffff
+        if (advance == 0) return
+        if (advance > 32768) {
+            if (65536 - advance <= 1024) return // a stale retransmit
+            // The station restarted its sequence.
+            reorder[dataType].clear(); pending[dataType] = null
+            if (dataType == P2PWire.DT_VIDEO) videoGap()
+            lastSeq[dataType] = s
+            reassemble(dataType, b, 8, len - 8)
+            return
+        }
+        if (advance == 1) {
+            lastSeq[dataType] = s
+            reassemble(dataType, b, 8, len - 8)
+            drainReorder(dataType)
+            return
+        }
+        val held = reorder[dataType]
+        if (!held.containsKey(s)) held[s] = Held(b.copyOfRange(8, len))
+        if (held.size > 128) { abandonHole(dataType); return }
+        if (held.size == 1) reorderDeadline[dataType] = System.nanoTime() + (if (dataType == P2PWire.DT_VIDEO) 700 else 250) * 1_000_000L
+    }
+
+    private fun drainReorder(dt: Int) {
+        val held = reorder[dt]
+        if (held.isEmpty()) return
+        while (true) {
+            val next = (lastSeq[dt] + 1) and 0xffff
+            val h = held.remove(next) ?: break
+            lastSeq[dt] = next
+            reassemble(dt, h.body, 0, h.body.size)
+        }
+        if (held.isNotEmpty()) reorderDeadline[dt] = System.nanoTime() + (if (dt == P2PWire.DT_VIDEO) 700 else 250) * 1_000_000L
+    }
+
+    private fun abandonHole(dt: Int) {
+        val held = reorder[dt]
+        if (held.isEmpty()) return
+        pending[dt] = null
+        if (dt == P2PWire.DT_VIDEO) videoGap()
+        val last = lastSeq[dt]
+        val earliest = held.keys.minByOrNull { (it - last) and 0xffff }!!
+        lastSeq[dt] = (earliest - 1) and 0xffff
+        drainReorder(dt)
+    }
+
+    private fun videoGap() {
+        for (l in videoGapListeners) try { l() } catch (e: Exception) { log("[p2p $label] gap listener: $e") }
+    }
+
+    private fun reassemble(dt: Int, b: ByteArray, off0: Int, len0: Int) {
+        var off = off0
+        var len = len0
+        val p = pending[dt]
+        pending[dt] = null
+        if (p != null && p.header == null) {
+            // A frame header cut by the datagram boundary: join it with this datagram.
+            val joined = ByteArray(p.filled + len)
+            System.arraycopy(p.buf, 0, joined, 0, p.filled)
+            System.arraycopy(b, off, joined, p.filled, len)
+            reassembleFrom(dt, joined, 0, joined.size)
+            return
+        }
+        if (p != null) {
+            val need = p.header!!.bytesToRead - p.filled
+            val take = minOf(need, len)
+            System.arraycopy(b, off, p.buf, p.filled, take)
+            p.filled += take
+            off += take; len -= take
+            if (p.filled < p.header.bytesToRead) { pending[dt] = p; return }
+            handleFrame(p.header, p.buf, dt)
+        }
+        reassembleFrom(dt, b, off, len)
+    }
+
+    private fun reassembleFrom(dt: Int, b: ByteArray, off0: Int, len0: Int) {
+        var off = off0
+        var len = len0
+        while (len >= P2PWire.FRAME_HEADER && P2PWire.isFrameStart(b, off, len)) {
+            val h = P2PWire.parseFrameHeader(b, off)
+            val avail = len - P2PWire.FRAME_HEADER
+            if (h.bytesToRead < 0 || h.bytesToRead > 32 * 1024 * 1024) return
+            if (avail < h.bytesToRead) {
+                val buf = ByteArray(h.bytesToRead)
+                System.arraycopy(b, off + P2PWire.FRAME_HEADER, buf, 0, avail)
+                pending[dt] = Pending(h, buf, avail)
+                return
+            }
+            handleFrame(h, b.copyOfRange(off + P2PWire.FRAME_HEADER, off + P2PWire.FRAME_HEADER + h.bytesToRead), dt)
+            off += P2PWire.FRAME_HEADER + h.bytesToRead
+            len -= P2PWire.FRAME_HEADER + h.bytesToRead
+        }
+        if (len in 1 until P2PWire.FRAME_HEADER && P2PWire.isMagicPrefix(b, off, len)) {
+            pending[dt] = Pending(null, b.copyOfRange(off, off + len), len)
+        }
+    }
+
+    // ---- frame handling ----
+
+    private val dbChunks = java.io.ByteArrayOutputStream()
+    @Volatile private var dbWaiter: ((ByteArray) -> Unit)? = null
+
+    private fun handleFrame(h: P2PWire.FrameHeader, payload: ByteArray, dt: Int) {
+        val isMedia = h.commandId == Cmd.VIDEO_FRAME || h.commandId == Cmd.AUDIO_FRAME
+        var data = payload
+        var openedLevel2 = false
+        if (!isMedia) {
+            val k2 = level2Key
+            if ((h.signCode == 2 || h.signCode == 8) && k2 != null) {
+                decryptLevel2(payload, h.signCode, k2)?.let { data = it; openedLevel2 = true }
+            } else if (h.signCode > 0 && data.isNotEmpty() && data.size % 16 == 0) {
+                try { data = Crypto.aesEcb(false, level1Key, data) } catch (_: Exception) {}
+            }
+        }
+        if (h.commandId == Cmd.GATEWAYINFO && h.signCode <= 1) onGatewayInfo(data, h.version)
+        if (h.commandId == Cmd.DATABASE) {
+            val chunk: ByteArray? = when {
+                openedLevel2 -> data
+                h.signCode > 0 -> {
+                    val n = payload.size - payload.size % 16
+                    if (n >= 16) try { Crypto.aesEcb(false, level1Key, payload, 0, n) } catch (_: Exception) { null } else null
+                }
+                gatewayCipherId == 0 -> payload
+                else -> null
+            }
+            if (chunk != null) dbWaiter?.invoke(chunk)
+        }
+        var json: JsonElement? = null
+        if (!isMedia && data.isNotEmpty() && data[0] == '{'.code.toByte()) json = parseJsonOrNull(data.cString())
+        if (h.commandId == Cmd.GET_DEVICE_PING && dt == P2PWire.DT_CONTROL && h.channel == 0 && payload.size == 8 && payload.all { it == 0.toByte() }) {
+            sendIntString(Cmd.GET_DEVICE_PING, 0, 0, adminUserId, h.channel, signCode = 0)
+        }
+        val frame = P2PFrame(h.commandId, h.channel, h.signCode, h.version, dt, data, payload, json)
+        for (l in frameListeners) {
+            try { l(frame) } catch (e: Exception) { log("[p2p $label] listener failed: $e") }
+        }
+    }
+
+    /** The command's 4-byte result code, for frames that are one (SDK `commandResult`); null otherwise. */
+    fun resultCode(f: P2PFrame): Int? {
+        if (f.commandId == Cmd.VIDEO_FRAME || f.commandId == Cmd.AUDIO_FRAME || f.json != null) return null
+        val padded = (f.commandId == Cmd.SET_PAYLOAD || f.commandId == Cmd.CONTROL_PAYLOAD) && f.signCode == 0 && f.data.size == 132
+        return if (f.data.size == 4 || padded) f.data.i32le(0) else null
+    }
+
+    private fun decryptLevel2(payload: ByteArray, signCode: Int, key: ByteArray): ByteArray? {
+        val ctOff = if (signCode == 8) 32 else 28
+        if (payload.size < ctOff) return null
+        return Crypto.gcmOpen(key, payload, 16, GCM_AAD, payload, 0, payload, ctOff, payload.size - ctOff)
+    }
+
+    private fun onGatewayInfo(data: ByteArray, version: Int) {
+        if (level2Key != null || level2Negotiating) return
+        val resolver = resolveCipher ?: return
+        if (data.size >= 4 && data.i32le(0) == -103) {
+            log("[p2p $label] gateway info refused level-2")
+            level2Signal.complete(false)
+            return
+        }
+        if (version != 8) return // the RSA (v≠8) variant only keys set-payloads; HomeBase 3 answers v8 as well
+        val cipherId = if (data.size >= 2) data.u16le(0) else 0
+        gatewayCipherId = cipherId
+        level2Negotiating = true
+        val gw = data.copyOf()
+        scope.launch {
+            try {
+                val keys = resolver(cipherId)
+                val ecc = keys?.ecc
+                if (ecc == null) {
+                    log("[p2p $label] no ECC key for cipher $cipherId")
+                    level2Signal.complete(false)
+                    return@launch
+                }
+                val plain = if (gw.size >= 4 + 97) Crypto.eciesUnwrap(gw, 4, minOf(129, gw.size - 4), Crypto.ecPrivateFromHex(ecc)) else null
+                if (plain == null || plain.size < 32) {
+                    log("[p2p $label] level-2 key derivation failed (cipher $cipherId)")
+                    level2Signal.complete(false)
+                    return@launch
+                }
+                level2Key = plain.copyOf(32)
+                log("[p2p $label] level-2 key ready (cipher $cipherId)")
+                // The SDK asks for the station's param table once level-2 is up.
+                sendRawLevel2(STATION_TABLE_QUERY, 0, Cmd.CAMERA_INFO)
+                level2Signal.complete(true)
+            } catch (e: Exception) {
+                log("[p2p $label] level-2 negotiation failed: $e")
+                level2Signal.complete(false)
+            } finally {
+                level2Negotiating = false
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Sending
+
+    /** Frame and send one DATA datagram with the next sequence number; retransmitted until ACKed. */
+    private fun sendData(commandType: Int, body: ByteArray, reliable: Boolean = true): Boolean {
+        val p = peer ?: return false
+        val dg: ByteArray
+        synchronized(sendLock) {
+            val s = seq
+            seq = (seq + 1) and 0xffff
+            dg = P2PWire.frameMessage(P2PWire.DATA, P2PWire.commandHeader(s, commandType) + body)
+            if (reliable) {
+                val now = System.currentTimeMillis()
+                unacked[s] = Unacked(dg, now, now)
+            }
+        }
+        sendTo(p, dg)
+        return true
+    }
+
+    fun sendCommand(commandType: Int, channel: Int = 255) = sendData(commandType, P2PWire.voidCommandPayload(channel))
+
+    fun sendStringCommand(commandType: Int, value: String, channel: Int = 255) =
+        sendData(commandType, P2PWire.stringCommandPayload(value, channel, level1Key))
+
+    fun sendIntString(commandType: Int, value: Int, valueSub: Int, str: String, channel: Int = 255, signCode: Int = 1) =
+        sendData(commandType, P2PWire.intStringCommandPayload(value, valueSub, str, channel, if (signCode == 0) null else level1Key, signCode))
+
+    fun sendStringPair(commandType: Int, a: String, b: String, channel: Int) =
+        sendData(commandType, P2PWire.stringPairCommandPayload(a, b, channel, level1Key))
+
+    fun sendRawLevel1(payload: ByteArray, channel: Int, outerCmd: Int) =
+        sendData(outerCmd, P2PWire.rawCommandPayload(Crypto.aesEcb(true, level1Key, Crypto.zeroPad16(payload)), channel, 1))
+
+    /** `[tag 16][nonce 12][u32 LE 0x01020300 + n][ciphertext]` (SDK `encryptLevel2`). */
+    private fun encryptLevel2(plain: ByteArray): ByteArray? {
+        val key = level2Key ?: return null
+        val nonce = Crypto.randomBytes(12)
+        val (tag, ct) = Crypto.gcmSeal(key, nonce, GCM_AAD, plain)
+        val sub = ByteArray(4)
+        synchronized(sendLock) { sub.put32le(0, (LEVEL2_SEQ_BASE + level2Seq++).toLong() and 0xffffffffL) }
+        return tag + nonce + sub + ct
+    }
+
+    fun sendRawLevel2(payload: ByteArray, channel: Int, outerCmd: Int = Cmd.SET_PAYLOAD, signCode: Int = 8, streamId: Int = 0): Boolean {
+        val body = encryptLevel2(payload) ?: return false
+        return sendData(outerCmd, P2PWire.rawCommandPayload(body, channel, signCode, 8, 0, streamId))
+    }
+
+    fun sendRawLevel2(json: String, channel: Int, outerCmd: Int = Cmd.SET_PAYLOAD) = sendRawLevel2(json.toByteArray(), channel, outerCmd)
+
+    /** 1350 envelope `{account_id, cmd, mChannel, mValue3, payload}`, level-2 sealed (SDK `sendControlLevel2`). */
+    fun sendControlLevel2(cmd: Int, channel: Int, payload: Any?, mValue3: Int = cmd, streamId: Int = 0): Boolean {
+        val value = jsonString(linkedMapOf("account_id" to adminUserId, "cmd" to cmd, "mChannel" to channel, "mValue3" to mValue3, "payload" to payload))
+        return sendRawLevel2(value.toByteArray(), channel, Cmd.SET_PAYLOAD, 8, streamId)
+    }
+
+    /**
+     * A media start/stop for a HomeBase-attached camera (SDK `sendMediaPayloadLevel2`): the 1350 envelope with
+     * `mValue3 = cmd`, level-2 sealed, on stream id `10 + (level2Seq & 127)` for a camera channel.
+     */
+    fun sendMediaPayloadLevel2(cmd: Int, channel: Int, payload: Any?): Boolean {
+        val value = jsonString(linkedMapOf("account_id" to adminUserId, "cmd" to cmd, "mChannel" to channel, "mValue3" to cmd, "payload" to payload))
+        val body = encryptLevel2(value.toByteArray()) ?: return false
+        val streamId = if (channel == 255 || channel == 0) 0 else 10 + (synchronized(sendLock) { level2Seq } and 127)
+        return sendData(Cmd.SET_PAYLOAD, P2PWire.rawCommandPayload(body, channel, 8, 8, 0, streamId))
+    }
+
+    /** 1350 envelope, level-1 sealed (SDK `sendSetPayload`), for sessions without a level-2 key. */
+    fun sendSetPayloadLevel1(cmd: Int, payload: Any?, channel: Int) {
+        val value = jsonString(linkedMapOf("account_id" to adminUserId, "cmd" to cmd, "mChannel" to channel, "mValue3" to 0, "payload" to payload))
+        sendData(Cmd.SET_PAYLOAD, P2PWire.stringCommandPayload(value, channel, level1Key))
+    }
+
+    /** A 1700 control command `{commandType, data}` on the best available level. */
+    fun sendControl(commandType: Int, data: Any?, channel: Int): Boolean {
+        val json = jsonString(linkedMapOf("commandType" to commandType, "data" to data))
+        return if (level2Key != null) sendRawLevel2(json.toByteArray(), channel, Cmd.CONTROL_PAYLOAD)
+        else sendStringCommand(Cmd.CONTROL_PAYLOAD, json, channel)
+    }
+
+    /** CMD_DATABASE / CMD_DATABASE_IMAGE requests ride a level-1 string payload (or clear on cipher 0). */
+    fun sendDatabase(value: String, channel: Int) {
+        if (level2Key == null && gatewayCipherId == 0) sendData(Cmd.SET_PAYLOAD, P2PWire.rawCommandPayload(value.toByteArray(), channel, 0, 1, nextClearCount(), 0))
+        else sendData(Cmd.SET_PAYLOAD, P2PWire.stringCommandPayload(value, channel, level1Key))
+    }
+
+    private var clearCount = 0
+    private fun nextClearCount(): Int { clearCount = clearCount % 255 + 1; return clearCount }
+
+    // ---- station database (one read at a time per session) ----
+
+    private val dbLock = kotlinx.coroutines.sync.Mutex()
+
+    /**
+     * Read a station table: CMD_DATABASE (1306) inside a 1350 envelope `{account_id, cmd:1306, mChannel, mValue3:0,
+     * payload:{cmd: innerCmd, table, payload: query, transaction}}`. The answer arrives in chunks; the first complete
+     * `{… "data": [...]}` object wins (SDK `readDatabase` / `firstTableRows`).
+     */
+    suspend fun readDatabase(table: String?, innerCmd: Int, query: Any?, timeoutMs: Long = 15_000): List<JsonElement> = dbLock.withLockCompat {
+        if (level2Key == null) awaitLevel2(8_000)
+        val done = CompletableDeferred<List<JsonElement>>()
+        val acc = java.io.ByteArrayOutputStream()
+        dbWaiter = { chunk ->
+            acc.write(chunk)
+            when (val r = DatabaseText.firstTableRows(String(acc.toByteArray(), Charsets.UTF_8))) {
+                is DatabaseText.Rows -> done.complete(r.rows)
+                is DatabaseText.Refused -> done.completeExceptionally(IllegalStateException("$table refused: ${r.code}"))
+                null -> {}
+            }
+        }
+        try {
+            val inner = linkedMapOf<String, Any?>("cmd" to innerCmd)
+            if (table != null) inner["table"] = table
+            if (query != null) inner["payload"] = query
+            inner["transaction"] = System.currentTimeMillis().toString()
+            sendDatabase(jsonString(linkedMapOf("account_id" to adminUserId, "cmd" to Cmd.DATABASE, "mChannel" to 255, "mValue3" to 0, "payload" to inner)), 255)
+            withTimeoutOrNull(timeoutMs) { done.await() } ?: throw IllegalStateException("$stationSn sent no complete $table")
+        } finally {
+            dbWaiter = null
+        }
+    }
+
+    /** One stored image (CMD_DATABASE_IMAGE 1308): the answer is JSON `{file, content: base64}`. */
+    suspend fun requestImage(file: String, timeoutMs: Long = 15_000): ByteArray {
+        val done = CompletableDeferred<ByteArray>()
+        val l: (P2PFrame) -> Unit = { f ->
+            if (f.commandId == Cmd.DATABASE_IMAGE) {
+                val j = f.json
+                val content = j["content"].str
+                val name = j["file"].str ?: ""
+                if (content != null && (name.isEmpty() || name == file)) {
+                    try { done.complete(java.util.Base64.getDecoder().decode(content)) } catch (e: Exception) { done.completeExceptionally(e) }
+                }
+            }
+        }
+        frameListeners += l
+        try {
+            sendDatabase(jsonString(linkedMapOf("account_id" to adminUserId, "cmd" to Cmd.DATABASE_IMAGE, "mChannel" to 0, "payload" to listOf(mapOf("file" to file)), "transaction" to file)), 0)
+            return withTimeoutOrNull(timeoutMs) { done.await() } ?: throw IllegalStateException("the station sent no image")
+        } finally {
+            frameListeners -= l
+        }
+    }
+
+    override fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        peer?.let {
+            try { socket.send(DatagramPacket(P2PWire.frameMessage(P2PWire.END).let { b -> b }, 4, it)) } catch (_: Exception) {}
+        }
+        try { socket.close() } catch (_: Exception) {}
+        scope.cancel()
+        connectedSignal.complete(Unit)
+        level2Signal.complete(false)
+        log("[p2p $label] closed")
+        for (l in closeListeners) try { l() } catch (_: Exception) {}
+    }
+
+    companion object {
+        val GCM_AAD = "eufy security".toByteArray()
+        const val LEVEL2_SEQ_BASE = 16909056L
+        val STATION_TABLE_QUERY = "ff00000087030000".unhex()
+    }
+}
+
+/** `Mutex.withLock` without the import dance (kotlinx.coroutines.sync.withLock is inline). */
+internal suspend inline fun <T> kotlinx.coroutines.sync.Mutex.withLockCompat(block: () -> T): T {
+    lock()
+    try {
+        return block()
+    } finally {
+        unlock()
+    }
+}
+
+/** Parsing the station database's chunked JSON answer (SDK `firstTableRows` / `closingBrace`). */
+internal object DatabaseText {
+    sealed interface Result
+    class Rows(val rows: List<JsonElement>) : Result
+    class Refused(val code: Int) : Result
+
+    fun firstTableRows(text: String): Result? {
+        var start = text.indexOf('{')
+        while (start >= 0) {
+            val end = closingBrace(text, start)
+            if (end < 0) return null
+            val parsed = parseJsonOrNull(text.substring(start, end + 1))
+            if (parsed != null) {
+                val ret = parsed["mIntRet"].int
+                if (ret != null && ret != 0) return Refused(ret)
+                val data = parsed["data"]
+                if (data.str == "[]" || data.str == "") return Rows(emptyList())
+                data.arr?.let { return Rows(it) }
+            }
+            start = text.indexOf('{', start + 1)
+        }
+        return null
+    }
+
+    fun closingBrace(text: String, start: Int): Int {
+        var depth = 0
+        var inString = false
+        var escaped = false
+        for (i in start until text.length) {
+            val c = text[i]
+            if (inString) {
+                if (escaped) escaped = false
+                else if (c == '\\') escaped = true
+                else if (c == '"') inString = false
+                continue
+            }
+            when (c) {
+                '"' -> inString = true
+                '{' -> depth++
+                '}' -> if (--depth == 0) return i
+            }
+        }
+        return -1
+    }
+}

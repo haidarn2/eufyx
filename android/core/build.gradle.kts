@@ -2,6 +2,7 @@
 // runs and is tested on a desktop JVM against the real HomeBase, and the app links it unchanged.
 plugins {
     alias(libs.plugins.kotlin.jvm)
+    `java-library`
     application
 }
 
@@ -15,6 +16,7 @@ kotlin {
 }
 
 dependencies {
+    api(project(":api"))
     implementation(libs.kotlinx.coroutines.core)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.okhttp)

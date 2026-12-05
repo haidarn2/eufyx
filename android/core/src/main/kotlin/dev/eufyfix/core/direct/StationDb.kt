@@ -1,0 +1,144 @@
+package dev.eufyfix.core.direct
+
+import dev.eufyfix.core.api.Picture
+import dev.eufyfix.core.api.RecordedEvent
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.serialization.json.JsonElement
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * The HomeBase's own database, read over P2P (port of this repo's lib/playback.mjs on the SDK's
+ * `readDatabase`/`requestImage`):
+ *  - a day's events: `history_record_info` with inner cmd 10011 (the event album query) and
+ *    `start_date = end_date = yyyyMMdd`; companion table `record_crop_picture_info` gives `detection_type` bits
+ *    (1 face, 2 person, 4 vehicle, 8 pet) per `record_id`;
+ *  - each camera's latest event picture: inner cmd 10013 → `{device_sn, payload:{crop_hb3_path}}`, the JPEG then
+ *    comes with CMD_DATABASE_IMAGE (1308).
+ * The station serves one read at a time; reads are serialised per station.
+ */
+internal class StationDb(private val backend: DirectBackend) {
+    private class Day(val at: Long, val rows: List<JsonElement>, val crops: List<JsonElement>)
+
+    private val dayCache = ConcurrentHashMap<String, Day>()
+    private val thumbPaths = ConcurrentHashMap<String, Pair<Long, Map<String, String>>>()
+    private val images = object : LinkedHashMap<String, ByteArray>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>?) = size > 40
+    }
+    private val queues = ConcurrentHashMap<String, Mutex>()
+
+    private suspend fun <T> queued(stationSn: String, block: suspend () -> T): T {
+        val m = queues.getOrPut(stationSn) { Mutex() }
+        m.lock()
+        try {
+            return block()
+        } finally {
+            m.unlock()
+        }
+    }
+
+    /** One day's rows for a whole station (`day` = yyyyMMdd); today cached 30 s, other days 10 min. */
+    suspend fun stationDay(sn: String, day: String, fresh: Boolean = false): Pair<List<JsonElement>, List<JsonElement>> {
+        val stationSn = backend.info(sn).stationSn
+        val key = "$stationSn|$day"
+        val today = day == java.time.LocalDate.now().format(java.time.format.DateTimeFormatter.BASIC_ISO_DATE)
+        dayCache[key]?.let { if (!fresh && System.currentTimeMillis() - it.at < if (today) 30_000 else 600_000) return it.rows to it.crops }
+        val groups = queued(stationSn) {
+            backend.controlSession(sn).readDatabase(
+                "history_record_info", ALBUM_QUERY,
+                linkedMapOf(
+                    "count" to DAY_COUNT, "start_date" to day, "end_date" to day, "start_id" to 0, "end_id" to 1, "flag" to 0,
+                    "need_ai" to 1, "res_unzip" to 1, "update_time" to "0", "start_time" to "0", "alarm_id" to "",
+                ),
+                timeoutMs = 30_000,
+            )
+        }
+        fun table(name: String) = groups.firstOrNull { it["table_name"].str == name }?.get("payload").arr ?: emptyList()
+        val d = Day(System.currentTimeMillis(), table("history_record_info"), table("record_crop_picture_info"))
+        dayCache[key] = d
+        return d.rows to d.crops
+    }
+
+    suspend fun events(sn: String, day: String): List<RecordedEvent> {
+        val ymd = normalizeDay(day)
+        val (rows, crops) = stationDay(sn, ymd)
+        val detected = HashMap<String, Int>()
+        for (c in crops) {
+            val id = c["record_id"]?.toPlain()?.toString() ?: continue
+            detected.merge(id, c["detection_type"].int ?: 0) { a, b -> a or b }
+        }
+        return rows.asSequence()
+            .filter { r ->
+                r["device_sn"].str == sn && PATH_RE.matches(r["storage_path"].str ?: "") &&
+                    (r["end_time"].str ?: "").let { it.isNotEmpty() && !it.startsWith("0000") }
+            }
+            .map { r ->
+                val id = recordId(r)
+                val start = r["start_time"].str!!
+                val end = r["end_time"].str!!
+                RecordedEvent(id, sn, start, end, secOfDay(start), secOfDay(end), detectionTypes(detected[id] ?: 0))
+            }
+            .sortedBy { it.start }
+            .toList()
+    }
+
+    /** The row of one recording (by record id), re-reading the day once if it isn't cached yet. */
+    suspend fun recordRow(sn: String, id: String): JsonElement? {
+        val day = id.take(8)
+        stationDay(sn, day).first.firstOrNull { recordId(it) == id }?.let { return it }
+        return stationDay(sn, day, fresh = true).first.firstOrNull { recordId(it) == id }
+    }
+
+    suspend fun latestPicture(sn: String): Picture? {
+        val stationSn = backend.info(sn).stationSn
+        var hit = thumbPaths[stationSn]
+        if (hit == null || System.currentTimeMillis() - hit.first > 20_000) {
+            val rows = queued(stationSn) { backend.controlSession(sn).readDatabase("history_record_info", EVENT_COUNT_QUERY, emptyMap<String, Any>(), 15_000) }
+            val m = HashMap<String, String>()
+            for (r in rows) {
+                val dsn = r["device_sn"].str ?: continue
+                r["payload"]["crop_hb3_path"].str?.let { m[dsn] = it }
+            }
+            hit = System.currentTimeMillis() to m
+            thumbPaths[stationSn] = hit
+        }
+        val file = hit.second[sn] ?: return null
+        if (!THUMB_RE.matches(file)) return null
+        val jpeg = synchronized(images) { images[file] } ?: queued(stationSn) { backend.controlSession(sn).requestImage(file) }.also {
+            synchronized(images) { images[file] = it }
+        }
+        val m = Regex("/(\\d{4})(\\d{2})(\\d{2})(\\d{2})(\\d{2})(\\d{2})/[^/]+$").find(file)
+        val at = m?.groupValues?.let { g -> "${g[1]}-${g[2]}-${g[3]} ${g[4]}:${g[5]}:${g[6]}" }
+        return Picture(jpeg, at)
+    }
+
+    companion object {
+        const val ALBUM_QUERY = 10011
+        const val EVENT_COUNT_QUERY = 10013
+        const val DAY_COUNT = 250
+        val PATH_RE = Regex("^/zx/[a-z0-9_]+/Camera\\d+/\\d{6}/\\d{14}/\\d{14}\\.zxvideo$")
+        val THUMB_RE = Regex("^/zx/[a-z0-9_]+/Camera\\d+/\\d{6}/\\d{14}/[A-Za-z0-9_]+\\.jpg$")
+
+        fun recordId(r: JsonElement): String = r["record_id"]?.toPlain()?.let { if (it is Double) it.toLong().toString() else it.toString() } ?: ""
+
+        /** "yyyy-MM-dd" or "yyyyMMdd" → "yyyyMMdd". */
+        fun normalizeDay(day: String): String {
+            val d = day.replace("-", "")
+            require(Regex("^\\d{8}$").matches(d)) { "day must be yyyy-MM-dd" }
+            return d
+        }
+
+        fun secOfDay(s: String): Int {
+            val m = Regex("(\\d{2}):(\\d{2}):(\\d{2})$").find(s) ?: return 0
+            return m.groupValues[1].toInt() * 3600 + m.groupValues[2].toInt() * 60 + m.groupValues[3].toInt()
+        }
+
+        /** detection bits → ["person", "vehicle", "pet"]; nothing recognised → ["motion"]. */
+        fun detectionTypes(bits: Int): List<String> {
+            val out = ArrayList<String>()
+            if (bits and (1 or 2) != 0) out += "person"
+            if (bits and 4 != 0) out += "vehicle"
+            if (bits and 8 != 0) out += "pet"
+            return out.ifEmpty { listOf("motion") }
+        }
+    }
+}

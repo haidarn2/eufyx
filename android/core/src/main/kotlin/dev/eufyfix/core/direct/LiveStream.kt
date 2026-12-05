@@ -1,0 +1,234 @@
+package dev.eufyfix.core.direct
+
+import dev.eufyfix.core.api.AudioCodec
+import dev.eufyfix.core.api.MediaSink
+import dev.eufyfix.core.api.VideoCodec
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+
+/**
+ * Live view of a HomeBase-attached camera over a dedicated P2P session (SDK `LiveStream` + the T8030 own-session
+ * rule, index.js 20391–20745, 18121–18170, 18723–18760).
+ *
+ * Start: 1350/1003 level-2 `{ClientOS, accountId, camera_type:0, entrytype:0, key, streamtype:2}` where `key` is our
+ * fresh P-256 public point (X‖Y hex, "IOS") — or, if the station answers with plaintext keyframes, a 1024-bit RSA
+ * modulus ("Android") on the next start. It is re-sent every 3 s until video flows, then only after 6 s of
+ * silence. Stop: 1350/1004. Frames are delivered on the session's receive thread.
+ */
+internal class LiveStream(
+    private val session: P2PSession,
+    private val channel: Int,
+    private val sink: MediaSink,
+    @Volatile var audio: Boolean,
+    private val log: (String) -> Unit,
+    private val onStopped: () -> Unit = {},
+) {
+    private val ecc = Crypto.generateEc()
+    private val decoder = VideoFrameDecoder(ecc.privateKey)
+    private var rsa: Crypto.RsaPair? = null
+    private var startKey = "ecc"
+    private var keyAnswered = false
+    private var unitOpenedBy = "plain"
+    private val assembler = AccessUnitAssembler(AccessUnitAssembler.HB2_CHUNK) { awaitingKeyframe = true }
+    @Volatile private var awaitingKeyframe = false
+    private var params: AnnexB.ParamSets? = null
+    private var codec: VideoCodec = VideoCodec.H264
+    private var width = 0
+    private var height = 0
+    @Volatile private var lastMediaAt = 0L
+    @Volatile private var flowing = false
+    @Volatile private var stopped = false
+    private val timer = Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "live-ka-$channel").apply { isDaemon = true } }
+    private var ka: ScheduledFuture<*>? = null
+    val startedAt = System.currentTimeMillis()
+    @Volatile var firstFrameMs: Long? = null
+        private set
+    var videoUnits = 0L
+        private set
+    var audioFrames = 0L
+        private set
+    var droppedUnits = 0L
+        private set
+    private var clockBase: Pair<Long, Long>? = null // (camera ts, wall ms) when the stamp isn't epoch ms
+    private var lastVideoTs = 0L
+
+    private val frameListener: (P2PFrame) -> Unit = { f -> onFrame(f) }
+    private val gapListener: () -> Unit = { assembler.discard(); awaitingKeyframe = true }
+
+    fun start(): LiveStream {
+        session.frameListeners += frameListener
+        session.videoGapListeners += gapListener
+        session.closeListeners += { if (!stopped) finish(IllegalStateException("the HomeBase closed the session")) }
+        sendStart()
+        ka = timer.scheduleWithFixedDelay({ tick() }, 1000, 1000, TimeUnit.MILLISECONDS)
+        return this
+    }
+
+    private var lastStartAt = 0L
+
+    private fun tick() {
+        if (stopped) return
+        val now = System.currentTimeMillis()
+        if (!flowing) {
+            if (now - lastStartAt >= 3000) sendStart()
+            if (now - startedAt > 25_000) finish(IllegalStateException("the camera sent no video"))
+        } else if (now - lastMediaAt > 6000) {
+            log("[live ch$channel] no media for ${now - lastMediaAt} ms: re-asserting the stream")
+            flowing = false
+            sendStart()
+        }
+        if (!session.isConnected) finish(IllegalStateException("P2P session lost"))
+    }
+
+    private fun sendStart() {
+        lastStartAt = System.currentTimeMillis()
+        val key: String
+        val clientOs: String
+        if (startKey == "ecc") {
+            key = ecc.publicUncompressed.hex(1, 64); clientOs = "IOS"
+        } else {
+            val r = rsa ?: Crypto.generateRsa1024().also { rsa = it }
+            key = r.modulusHex; clientOs = "Android"
+        }
+        val payload = linkedMapOf<String, Any?>(
+            "ClientOS" to clientOs, "accountId" to session.adminUserId, "camera_type" to 0, "entrytype" to 0,
+            "key" to key, "streamtype" to 2,
+        )
+        if (!session.sendMediaPayloadLevel2(Cmd.START_REALTIME_MEDIA, channel, payload)) log("[live ch$channel] start not sent (no level-2 key)")
+    }
+
+    private fun onFrame(f: P2PFrame) {
+        if (stopped) return
+        if (f.commandId != Cmd.VIDEO_FRAME && f.commandId != Cmd.AUDIO_FRAME) return
+        if (f.channel != channel) return
+        lastMediaAt = System.currentTimeMillis()
+        if (f.commandId == Cmd.VIDEO_FRAME) onVideo(f) else if (audio) onAudio(f.raw)
+    }
+
+    private fun annexbOf(p: ByteArray, signCode: Int): ByteArray? {
+        decoder.decode(p)?.let { if (AccessUnitAssembler.beginsAccessUnit(it)) unitOpenedBy = "ecc"; return it }
+        val len = VideoHeader.payloadLength(p)
+        // RSA-wrapped key (own-session style): [hdr 22][RSA(key) 128][?][ECB first 128 bytes][clear tail]
+        val r = rsa
+        if (signCode > 0 && len >= 128 && r != null && p.size >= 151) {
+            val key = Crypto.rsaPkcs1Decrypt(r.privateKey, p, 22, 128)
+            if (key != null && key.size >= 16) {
+                val use256 = key.size >= 32
+                val k = key.copyOf(if (use256) 32 else 16)
+                val end = minOf(p.size, 151 + len)
+                if (end - 151 >= 128) {
+                    val head = Crypto.aesEcb(false, k, p, 151, 128)
+                    val out = ByteArray(end - 151)
+                    System.arraycopy(head, 0, out, 0, 128)
+                    System.arraycopy(p, 151 + 128, out, 128, end - 151 - 128)
+                    unitOpenedBy = "rsa"
+                    return out
+                }
+            }
+        }
+        if (p.size > 22) {
+            val end = minOf(p.size, 22 + len)
+            if (end - 22 >= 4 && p[22] == 0.toByte() && p[23] == 0.toByte() && (p[24] == 1.toByte() || (p[24] == 0.toByte() && p[25] == 1.toByte()))) {
+                unitOpenedBy = if (signCode > 0) "rsa" else "plain"
+                return p.copyOfRange(22, end)
+            }
+        }
+        return null
+    }
+
+    private var debugFrames = if (System.getenv("EUFY_DEBUG") != null) 12 else 0
+    private var maxPiece = 0
+
+    private fun onVideo(f: P2PFrame) {
+        val r = f.raw
+        if (r.size >= 22) {
+            val pl = VideoHeader.payloadLength(r)
+            if (pl > maxPiece) { maxPiece = pl; if (pl >= 60_000) log("[live ch$channel] largest piece so far: $pl bytes") }
+            if (debugFrames > 0) {
+                debugFrames--
+                log("[live ch$channel] frame sign=${f.signCode} len=$pl/${r.size} key=${VideoHeader.keyframe(r)} seq=${VideoHeader.sequence(r)} ${VideoHeader.width(r)}x${VideoHeader.height(r)} ts32=${VideoHeader.timestamp32(r)} ts48=${VideoHeader.stamp48(r)} now=${System.currentTimeMillis()} hdr=${r.hex(0, 22)}")
+            }
+        }
+        val u = assembler.push(f.raw) { annexbOf(it, f.signCode) } ?: return
+        if (awaitingKeyframe) {
+            if (!u.keyframe) return
+            awaitingKeyframe = false
+        }
+        var data = u.data
+        if (u.keyframe) {
+            AnnexB.sniffCodec(data)?.let { codec = it }
+            val found = AnnexB.paramSets(data)
+            if (found != null) params = found
+            else params?.let { data = AnnexB.prefix(it, data) } // keyframes must carry their parameter sets
+            settleKey()
+        }
+        if (!u.keyframe && params == null) return // nothing decodable before the first keyframe
+        var w = u.width
+        var h = u.height
+        if (w <= 0 || h <= 0) params?.sps?.lastOrNull()?.let { AnnexB.geometry(codec, it) }?.let { (gw, gh) -> w = gw; h = gh }
+        width = w; height = h
+        flowing = true
+        if (firstFrameMs == null) {
+            firstFrameMs = System.currentTimeMillis() - startedAt
+            log("[live ch$channel] first frame after ${firstFrameMs} ms (${codec.name} ${w}x$h, key via $unitOpenedBy)")
+        }
+        videoUnits++
+        val ts = timestampOf(u)
+        lastVideoTs = ts
+        sink.onVideo(codec, u.keyframe, ts, w, h, data)
+    }
+
+    /** Epoch ms: the HomeBase's 6-byte stamp when it is one, else the camera's ms clock anchored to arrival. */
+    private fun timestampOf(u: AccessUnit): Long {
+        val now = System.currentTimeMillis()
+        if (kotlin.math.abs(u.stamp48 - now) < 86_400_000L) return u.stamp48
+        val base = clockBase ?: (u.timestamp32 to now).also { clockBase = it }
+        val d = (u.timestamp32 - base.first) and 0xffffffffL
+        if (d > 3_600_000L) { clockBase = u.timestamp32 to now; return now }
+        return base.second + d
+    }
+
+    private fun settleKey() {
+        if (keyAnswered) return
+        if (unitOpenedBy == "plain" && startKey == "ecc") {
+            // A plaintext keyframe answered the P-256 offer: start again with RSA, as the SDK does.
+            log("[live ch$channel] plaintext keyframe answered the P-256 offer: restarting with RSA")
+            startKey = "rsa"
+            sendStart()
+            return
+        }
+        keyAnswered = true
+    }
+
+    private fun onAudio(frame: ByteArray) {
+        val c = Audio.codecOf(frame) ?: return
+        val body = if (Audio.isSealed(frame) && decoder.mediaKey != null) decoder.openAudio(frame) else if (frame.size > Audio.HEADER) frame.copyOfRange(Audio.HEADER, frame.size) else null
+        if (body == null || body.isEmpty()) return
+        if (params == null) return
+        audioFrames++
+        sink.onAudio(if (lastVideoTs > 0) lastVideoTs else System.currentTimeMillis(), body, c)
+    }
+
+    private fun finish(error: Throwable?) {
+        if (stopped) return
+        stopped = true
+        ka?.cancel(false)
+        timer.shutdown()
+        session.frameListeners -= frameListener
+        session.videoGapListeners -= gapListener
+        try {
+            if (session.isConnected) session.sendMediaPayloadLevel2(Cmd.STOP_REALTIME_MEDIA, channel, emptyMap<String, Any>())
+        } catch (_: Exception) {}
+        log("[live ch$channel] stopped: ${videoUnits} video, ${audioFrames} audio, first frame ${firstFrameMs} ms${error?.let { ", error: ${it.message}" } ?: ""}")
+        try { sink.onEnd(error) } catch (_: Exception) {}
+        onStopped()
+    }
+
+    fun stop() = finish(null)
+
+    companion object {
+        val ELD_CONFIG: ByteArray get() = Audio.AAC_ELD_ASC
+        @Suppress("unused") private val unusedAudioCodec = AudioCodec.AAC_LC
+    }
+}
