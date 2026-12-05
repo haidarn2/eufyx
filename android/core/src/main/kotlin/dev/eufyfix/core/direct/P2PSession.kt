@@ -833,9 +833,16 @@ internal class P2PSession(
         if (quiet > 0) kotlinx.coroutines.delay(quiet)
         val done = CompletableDeferred<List<JsonElement>>()
         val acc = java.io.ByteArrayOutputStream()
+        var chunks = 0
         dbWaiter = { chunk ->
             acc.write(chunk)
-            when (val r = DatabaseText.firstTableRows(String(acc.toByteArray(), Charsets.UTF_8))) {
+            chunks++
+            // Re-parsing everything so far on every chunk is quadratic on a big day (and runs on the pump thread):
+            // try only when this chunk could close the object, or now and then in case it ends in padding.
+            var end = chunk.size - 1
+            while (end >= 0 && (chunk[end].toInt() and 0xFF).let { it == 0 || it == 0x20 || it == 0x0A || it == 0x0D || it == 0x09 }) end--
+            val mayClose = end >= 0 && (chunk[end] == '}'.code.toByte() || chunk[end] == ']'.code.toByte())
+            if (mayClose || chunks % 16 == 0) when (val r = DatabaseText.firstTableRows(String(acc.toByteArray(), Charsets.UTF_8))) {
                 is DatabaseText.Rows -> done.complete(r.rows)
                 is DatabaseText.Refused -> done.completeExceptionally(IllegalStateException("$table refused: ${r.code}"))
                 null -> {}
@@ -847,7 +854,19 @@ internal class P2PSession(
             if (query != null) inner["payload"] = query
             inner["transaction"] = System.currentTimeMillis().toString()
             sendDatabase(jsonString(linkedMapOf("account_id" to adminUserId, "cmd" to Cmd.DATABASE, "mChannel" to 255, "mValue3" to 0, "payload" to inner)), 255)
-            withTimeoutOrNull(timeoutMs) { done.await() } ?: run {
+            // Wait, and every half second of quiet look at what's arrived ourselves (in case the last chunk didn't
+            // end in a brace, so the waiter never tried it).
+            val deadline = System.currentTimeMillis() + timeoutMs
+            var rows: List<JsonElement>? = null
+            while (rows == null && System.currentTimeMillis() < deadline) {
+                rows = withTimeoutOrNull(minOf(500L, maxOf(1L, deadline - System.currentTimeMillis()))) { done.await() }
+                if (rows == null && acc.size() > 0) when (val r = DatabaseText.firstTableRows(String(acc.toByteArray(), Charsets.UTF_8))) {
+                    is DatabaseText.Rows -> rows = r.rows
+                    is DatabaseText.Refused -> throw IllegalStateException("$table refused: ${r.code}")
+                    null -> {}
+                }
+            }
+            rows ?: run {
                 dbTimedOutAt = System.currentTimeMillis()
                 throw IllegalStateException("$stationSn sent no complete $table")
             }
