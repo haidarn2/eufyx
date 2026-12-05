@@ -1469,18 +1469,27 @@ const aim = {
     if (!iw || !ih) return null;
     const dual = view !== "both" || ih > iw * 0.9; // stacked frame (both lenses)
     if (!dual) return null;
-    const r = el.getBoundingClientRect();
-    const s = $("#stage").getBoundingClientRect();
+    // From the layout box and the zoom's own numbers, not getBoundingClientRect(): mid-way through a
+    // zoom animation the DOM still reports the old box, and the bullseye would lag behind the picture.
+    const z = zoom.z > 1.001 ? zoom.z : 1;
+    const r = {
+      left: el.offsetLeft + (z > 1 ? zoom.tx : 0), // transform-origin 0 0: x' = tx + z·x
+      top: el.offsetTop + (z > 1 ? zoom.ty : 0),
+      width: el.offsetWidth * z,
+      height: el.offsetHeight * z,
+    };
     const scale = Math.min(r.width / iw, r.height / ih); // object-fit: contain
     const w = iw * scale;
     const h = ih * scale;
-    const left = r.left - s.left + (r.width - w) / 2;
-    const top = r.top - s.top + (r.height - h) / 2;
+    const left = r.left + (r.width - w) / 2;
+    const top = r.top + (r.height - h) / 2;
     return view === "both" ? { left, top, width: w, height: h / 2 } : { left, top, width: w, height: h };
   },
 
-  update() {
+  /** `animate`: glide with the picture's zoom animation (same timing), so it stays pinned to the scene. */
+  update(animate = false) {
     const el = $("#aim");
+    el.style.transition = animate ? "left 110ms ease-out, top 110ms ease-out" : "none";
     // Only with both lenses on screen: you aim on the wide view and watch the PTZ view move under it.
     const both = $("#player-view").value === "both";
     const rect = both && ptz.aimOk && ptz.sn && playerTab === "live" ? this.wideRect() : null;
@@ -1588,7 +1597,7 @@ const zoom = {
     $("#stage").classList.toggle("zoomed", on);
     $("#zoom-badge").hidden = !on;
     if (on) $("#zoom-level").textContent = `${this.z.toFixed(1)}×`;
-    aim.update();
+    aim.update(animate);
   },
 
   /** Zoom to `nz`, keeping the point under (clientX, clientY) where it is. */
