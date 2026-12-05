@@ -119,6 +119,8 @@ private class StepTracker {
 }
 
 private val FieldBorder = Color(0xFF2E3440)
+/** No field fill: the outlined field cuts a notch for its floating label, which only blends in over the card colour. */
+private val FieldFill = Color.Transparent
 private val CardShape = RoundedCornerShape(18.dp)
 private val FieldShape = RoundedCornerShape(12.dp)
 
@@ -202,10 +204,12 @@ fun SignInScreen(model: AppModel, state: AuthState) {
     DisposableEffect(Unit) { onDispose { password.clearText() } }
     BackHandler(enabled = (step == Step.Captcha || step == Step.Code) && !working) { startOver() }
 
-    // Keep the button above the keyboard when it opens.
+    // Keep the button (and a little space under it: see the requester's padding) above the keyboard when it opens,
+    // if there's room for it and the field being typed in (not on a landscape phone, where the field matters more).
     val imeVisible = WindowInsets.isImeVisible
+    val roomy = remember { mutableStateOf(true) }
     LaunchedEffect(imeVisible, step) {
-        if (imeVisible) { delay(250); runCatching { submitView.bringIntoView() } }
+        if (imeVisible) { delay(300); if (roomy.value) runCatching { submitView.bringIntoView() } }
     }
 
     val failure = (state as? AuthState.Failed)?.message?.let { friendlyError(it, step) }
@@ -214,6 +218,7 @@ fun SignInScreen(model: AppModel, state: AuthState) {
         BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
             val wide = maxWidth >= 700.dp && maxWidth > maxHeight * 1.15f
             val minHeight = maxHeight
+            roomy.value = maxHeight >= 340.dp
             Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
                 Box(
                     Modifier.fillMaxWidth().heightIn(min = minHeight).padding(horizontal = 20.dp, vertical = 24.dp),
@@ -230,7 +235,7 @@ fun SignInScreen(model: AppModel, state: AuthState) {
                     val card: @Composable () -> Unit = {
                         Column(
                             Modifier.widthIn(max = 440.dp).fillMaxWidth().clip(CardShape).background(C.panel).border(1.dp, C.line, CardShape)
-                                .padding(horizontal = 20.dp, vertical = 22.dp),
+                                .padding(start = 20.dp, end = 20.dp, top = 22.dp, bottom = 10.dp),
                         ) {
                             when (step) {
                                 Step.Captcha -> CaptchaStep(
@@ -351,7 +356,7 @@ private fun CredentialsStep(
     PrimaryButton(
         "Sign in", busyText = "Signing in…",
         enabled = email.text.isNotBlank() && password.text.isNotEmpty(), busy = working,
-        modifier = Modifier.bringIntoViewRequester(submitView), onClick = onSubmit,
+        modifier = Modifier.bringIntoViewRequester(submitView).padding(bottom = 12.dp), onClick = onSubmit,
     )
 }
 
@@ -395,8 +400,7 @@ private fun CaptchaStep(
     )
     failure?.let { Spacer(Modifier.height(14.dp)); ErrorBanner(it) }
     Spacer(Modifier.height(18.dp))
-    PrimaryButton("Continue", "Checking…", enabled = answer.text.isNotBlank(), busy = working, modifier = Modifier.bringIntoViewRequester(submitView), onClick = onSubmit)
-    Spacer(Modifier.height(6.dp))
+    PrimaryButton("Continue", "Checking…", enabled = answer.text.isNotBlank(), busy = working, modifier = Modifier.bringIntoViewRequester(submitView).padding(bottom = 12.dp), onClick = onSubmit)
     SecondaryButton("Use a different account", enabled = !working, onClick = onBack)
 }
 
@@ -443,8 +447,7 @@ private fun CodeStep(
     )
     failure?.let { Spacer(Modifier.height(14.dp)); ErrorBanner(it) }
     Spacer(Modifier.height(18.dp))
-    PrimaryButton("Verify", "Verifying…", enabled = code.text.length >= 4, busy = working, modifier = Modifier.bringIntoViewRequester(submitView), onClick = onSubmit)
-    Spacer(Modifier.height(6.dp))
+    PrimaryButton("Verify", "Verifying…", enabled = code.text.length >= 4, busy = working, modifier = Modifier.bringIntoViewRequester(submitView).padding(bottom = 12.dp), onClick = onSubmit)
     SecondaryButton("Use a different account", enabled = !working, onClick = onBack)
 }
 
@@ -500,7 +503,7 @@ private fun StepTitle(title: String, onBack: (() -> Unit)?) {
 @Composable
 private fun CountryField(country: Country, source: CountrySource?, enabled: Boolean, onClick: () -> Unit) {
     Row(
-        Modifier.fillMaxWidth().heightIn(min = 58.dp).clip(FieldShape).background(C.bg).border(1.dp, FieldBorder, FieldShape)
+        Modifier.fillMaxWidth().heightIn(min = 58.dp).clip(FieldShape).background(FieldFill).border(1.dp, FieldBorder, FieldShape)
             .clickable(enabled = enabled, role = Role.DropdownList, onClickLabel = "Change country", onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -687,7 +690,7 @@ private fun SecondaryButton(text: String, enabled: Boolean, onClick: () -> Unit)
 @Composable
 private fun fieldColors(): TextFieldColors = OutlinedTextFieldDefaults.colors(
     focusedTextColor = C.text, unfocusedTextColor = C.text, disabledTextColor = C.muted, errorTextColor = C.text,
-    focusedContainerColor = C.bg, unfocusedContainerColor = C.bg, disabledContainerColor = C.bg, errorContainerColor = C.bg,
+    focusedContainerColor = FieldFill, unfocusedContainerColor = FieldFill, disabledContainerColor = FieldFill, errorContainerColor = FieldFill,
     cursorColor = C.accent, errorCursorColor = C.bad,
     focusedBorderColor = C.accent, unfocusedBorderColor = FieldBorder, disabledBorderColor = C.line, errorBorderColor = C.bad,
     focusedLeadingIconColor = C.text, unfocusedLeadingIconColor = C.muted, disabledLeadingIconColor = C.muted, errorLeadingIconColor = C.bad,
