@@ -147,7 +147,7 @@ label { display: block; margin-bottom: 12px; color: var(--muted); }
   inset: 0;
   background: rgb(0 0 0 / 0.8);
   display: grid;
-  place-items: center;
+  place-items: safe center; /* on a window too small even for the controls, scroll the page, never clip */
   padding: 16px;
   z-index: 10;
   overflow: auto;
@@ -155,10 +155,9 @@ label { display: block; margin-bottom: 12px; color: var(--muted); }
 /* The player always fits the window: header and controls keep their height, the picture shrinks. */
 .player-box {
   width: min(1200px, 100%);
-  max-height: calc(100dvh - 32px);
   background: var(--panel);
   border-radius: var(--radius);
-  overflow: hidden auto;
+  overflow: hidden;
 }
 /* --stage-max (set by app.js) is the height left for the picture once the header and controls fit. */
 .player-box > .stage { display: flex; justify-content: center; }
@@ -335,3 +334,16 @@ select {
 .player-box:fullscreen.ui-bottom > .pb,
 .player-box:fullscreen.ui-bottom > .ptz { opacity: 1; pointer-events: auto; }
 .player-box:fullscreen.idle { cursor: none; }
+
+/* Digital zoom on the picture */
+.stage { overflow: hidden; }
+#player-canvas, #player-video, #pb-video { transform-origin: 0 0; }
+.stage.zoomed #player-canvas, .stage.zoomed #player-video, .stage.zoomed #pb-video { cursor: grab; }
+.stage.panning, .stage.panning * { cursor: grabbing !important; }
+.zoom-badge {
+  position: absolute; top: 10px; left: 10px; z-index: 2; display: flex; align-items: center; gap: 8px;
+  padding: 4px 4px 4px 10px; border-radius: 999px; background: rgb(15 17 21 / 0.72); backdrop-filter: blur(8px);
+  font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; color: #fff;
+}
+.zoom-badge button { padding: 3px 9px; font-size: 11px; border-radius: 999px; background: rgb(255 255 255 / 0.14); }
+.player-box:fullscreen .zoom-badge { top: 70px; }

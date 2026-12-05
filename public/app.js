@@ -449,8 +449,10 @@ class FramePlayer {
    * `playback: {t, speed, audio}` streams the HomeBase's 24/7 recording from unix second `t` instead of live;
    * then seek() / setSpeed() / setAudio() / pause() / resume() steer it without reconnecting.
    */
-  start(sn, { playback = null } = {}) {
+  start(sn, { playback = null, keepRetries = false } = {}) {
+    const retries = this.retries;
     this.stop();
+    if (keepRetries) this.retries = retries;
     this.playback = playback;
     this.position = null; // recorded time (epoch ms) of the frame on screen, in playback
     this.paused = false;
@@ -472,7 +474,9 @@ class FramePlayer {
     ws.binaryType = "arraybuffer";
     ws.onmessage = (ev) => (typeof ev.data === "string" ? this.onControl(JSON.parse(ev.data)) : this.onMedia(ev.data));
     ws.onclose = () => {
-      if (this.ws === ws && !this.failed) this.onStatus(this.firstShown ? "stream ended" : "connection closed");
+      if (this.ws !== ws || this.failed) return;
+      if (!this.playback && this.reconnect(sn)) return;
+      this.onStatus(this.firstShown ? "stream ended" : "connection closed");
     };
     const loop = () => {
       if (this.ws !== ws) return;
@@ -514,8 +518,9 @@ class FramePlayer {
       this.position = null;
       this.onFlush?.();
     } else if (msg.type === "ended") {
+      if (!this.playback) return; // live: the close that follows reconnects
       this.ended = true;
-      this.onStatus(this.playback ? "end of the recording" : "stream ended");
+      this.onStatus("end of the recording");
       this.onEnded?.();
     }
   }
@@ -539,6 +544,24 @@ class FramePlayer {
     this.setMuted(!on);
     this.playback && (this.playback.audio = on);
     this.send({ type: "audio", on });
+  }
+
+  /**
+   * Live only: the camera ended the stream (Wi-Fi drop, SDK teardown…). Start it again, a few times a
+   * minute at most, so the view recovers by itself. Returns false once the retries are used up.
+   */
+  reconnect(sn) {
+    const now = Date.now();
+    this.retries = (this.retries ?? []).filter((t) => now - t < 60_000);
+    if (this.retries.length >= 5) return false;
+    this.retries.push(now);
+    const ws = this.ws;
+    this.onStatus("stream dropped · reconnecting…");
+    clearTimeout(this.retryTimer);
+    this.retryTimer = setTimeout(() => {
+      if (this.ws === ws) this.start(sn, { keepRetries: true });
+    }, 800);
+    return true;
   }
 
   /** Playback only: hold the picture (the server stops releasing frames) and carry on later. */
@@ -798,6 +821,7 @@ let muted = true;
 
 function openPlayer(sn) {
   const d = devicesBySn.get(sn);
+  zoom.reset();
   currentSn = sn;
   $("#player-title").textContent = d?.name ?? sn;
   $("#player").hidden = false;
@@ -825,6 +849,7 @@ function startCurrent() {
 }
 
 function closePlayer() {
+  zoom.reset();
   mse.stop();
   frames?.stop();
   currentSn = null;
@@ -834,6 +859,7 @@ function closePlayer() {
 }
 
 $("#player-mode").addEventListener("change", (e) => {
+  zoom.reset();
   mode = e.target.value;
   try {
     localStorage.setItem("eufy-fix.mode", mode);
@@ -1201,6 +1227,129 @@ $("#stage").addEventListener("click", (e) => {
 new ResizeObserver(() => aim.update()).observe($("#stage"));
 setInterval(() => !$("#player").hidden && !aim.dragging && aim.update(), 1000); // frame size changes
 
+// ------------------------------------------------------------------------------------------
+// Digital zoom on the picture: scroll to zoom around the pointer, drag to pan, double-click (or 0) to reset.
+// Works on live and playback alike; the bullseye keeps aiming correctly because it reads the zoomed box.
+// ------------------------------------------------------------------------------------------
+
+const zoom = {
+  z: 1,
+  tx: 0,
+  ty: 0,
+  drag: null,
+  suppressClick: false,
+  MAX: 8,
+
+  media() {
+    return [$("#player-canvas"), $("#player-video"), $("#pb-video")];
+  },
+
+  visible() {
+    return this.media().find((el) => !el.hidden) ?? null;
+  },
+
+  apply(animate = false) {
+    const el = this.visible();
+    if (el) {
+      const w = el.offsetWidth;
+      const h = el.offsetHeight;
+      this.tx = Math.min(0, Math.max(w - w * this.z, this.tx));
+      this.ty = Math.min(0, Math.max(h - h * this.z, this.ty));
+    }
+    const t = this.z > 1.001 ? `translate(${this.tx}px, ${this.ty}px) scale(${this.z})` : "";
+    for (const m of this.media()) {
+      m.style.transition = animate ? "transform 110ms ease-out" : "none";
+      m.style.transform = t;
+    }
+    const on = this.z > 1.001;
+    $("#stage").classList.toggle("zoomed", on);
+    $("#zoom-badge").hidden = !on;
+    if (on) $("#zoom-level").textContent = `${this.z.toFixed(1)}×`;
+    aim.update();
+  },
+
+  /** Zoom to `nz`, keeping the point under (clientX, clientY) where it is. */
+  zoomAt(clientX, clientY, nz, animate) {
+    const el = this.visible();
+    if (!el) return;
+    nz = Math.min(this.MAX, Math.max(1, nz));
+    const s = $("#stage").getBoundingClientRect();
+    const ox = clientX - s.left - el.offsetLeft;
+    const oy = clientY - s.top - el.offsetTop;
+    this.tx = ox - (ox - this.tx) * (nz / this.z);
+    this.ty = oy - (oy - this.ty) * (nz / this.z);
+    this.z = nz;
+    if (nz <= 1.001) this.tx = this.ty = 0;
+    this.apply(animate);
+  },
+
+  reset(animate = false) {
+    this.z = 1;
+    this.tx = this.ty = 0;
+    this.drag = null;
+    this.apply(animate);
+  },
+};
+
+const stageEl = $("#stage");
+stageEl.addEventListener(
+  "wheel",
+  (e) => {
+    if (!zoom.visible()) return;
+    e.preventDefault();
+    const px = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 400 : 1;
+    const k = e.ctrlKey ? 0.01 : 0.0025; // trackpad pinch arrives as ctrl+wheel
+    zoom.zoomAt(e.clientX, e.clientY, zoom.z * Math.exp(-e.deltaY * px * k), Math.abs(e.deltaY * px) >= 50);
+  },
+  { passive: false },
+);
+stageEl.addEventListener("pointerdown", (e) => {
+  if (zoom.z <= 1.001 || e.button !== 0 || e.target === $("#aim") || e.target.closest("#zoom-badge")) return;
+  zoom.drag = { x: e.clientX, y: e.clientY, tx: zoom.tx, ty: zoom.ty, moved: false };
+  stageEl.setPointerCapture(e.pointerId);
+});
+stageEl.addEventListener("pointermove", (e) => {
+  const d = zoom.drag;
+  if (!d) return;
+  if (!d.moved && Math.hypot(e.clientX - d.x, e.clientY - d.y) < 4) return;
+  d.moved = true;
+  stageEl.classList.add("panning");
+  zoom.tx = d.tx + (e.clientX - d.x);
+  zoom.ty = d.ty + (e.clientY - d.y);
+  zoom.apply(false);
+});
+const endPan = () => {
+  if (!zoom.drag) return;
+  zoom.suppressClick = zoom.drag.moved; // a pan isn't a click (don't aim the PTZ)
+  zoom.drag = null;
+  stageEl.classList.remove("panning");
+};
+stageEl.addEventListener("pointerup", endPan);
+stageEl.addEventListener("pointercancel", endPan);
+stageEl.addEventListener(
+  "click",
+  (e) => {
+    if (!zoom.suppressClick) return;
+    zoom.suppressClick = false;
+    e.stopImmediatePropagation();
+  },
+  true,
+);
+stageEl.addEventListener("dblclick", (e) => {
+  if (e.target === $("#aim") || e.target.closest("#zoom-badge")) return;
+  if (zoom.z > 1.001) zoom.reset(true);
+  else if (playerTab === "playback") zoom.zoomAt(e.clientX, e.clientY, 2.5, true);
+});
+$("#zoom-reset").addEventListener("click", (e) => {
+  e.stopPropagation();
+  zoom.reset(true);
+});
+new ResizeObserver(() => zoom.z > 1.001 && zoom.apply(false)).observe(stageEl);
+document.addEventListener("keydown", (e) => {
+  if ($("#player").hidden || e.target.closest?.("input, select, textarea")) return;
+  if (e.key === "0" && zoom.z > 1.001) zoom.reset(true);
+});
+
 // Fullscreen the stage (not just the video) so the bullseye comes along.
 // Fullscreen takes the whole player; header and controls float over the picture and show while the
 // pointer is near them (or using them), fading out when it moves away.
@@ -1211,8 +1360,9 @@ const fsUi = { idleTimer: 0 };
 // controls leave (the controls change height with the tab, wrapping, presets…).
 function fitStage() {
   let used = 32; // overlay padding
-  for (const el of playerBox.children) if (el.id !== "stage" && !el.hidden) used += el.offsetHeight;
-  playerBox.style.setProperty("--stage-max", `${Math.max(140, window.innerHeight - used)}px`);
+  for (const el of playerBox.children) if (el.id !== "stage" && !el.hidden) used += el.getBoundingClientRect().height;
+  // Floor it: fractional heights rounding up by a hair would overflow the window and show a scrollbar.
+  playerBox.style.setProperty("--stage-max", `${Math.max(140, Math.floor(window.innerHeight - used) - 1)}px`);
 }
 const fitObserver = new ResizeObserver(() => fitStage());
 for (const el of playerBox.children) if (el.id !== "stage") fitObserver.observe(el);
@@ -1330,7 +1480,10 @@ $("#ptz-calibrate").addEventListener("click", async () => {
     btn.textContent = "Calibrate pan/tilt";
   }
 });
-$("#player-view").addEventListener("change", (e) => ptz.setView(e.target.value));
+$("#player-view").addEventListener("change", (e) => {
+  zoom.reset();
+  ptz.setView(e.target.value);
+});
 
 const KEY_DIRS = { ArrowLeft: "left", ArrowRight: "right", ArrowUp: "up", ArrowDown: "down" };
 document.addEventListener("keydown", (e) => {
@@ -1808,6 +1961,7 @@ const pb = {
 
 function setTab(tab) {
   playerTab = tab;
+  zoom.reset();
   for (const b of document.querySelectorAll("#player-tabs button")) b.classList.toggle("on", b.dataset.tab === tab);
   const live = tab === "live";
   $("#pb").hidden = live;

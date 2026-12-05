@@ -335,6 +335,11 @@ export class Timeline {
       const x0 = Math.max(0, this.x(this.now));
       ctx.fillStyle = "rgb(0 0 0 / 0.28)";
       ctx.fillRect(x0, TRACK_Y, w - x0, TRACK_H);
+      // Hatching, clipped to the empty stretch so the slanted lines don't run into recorded time.
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(x0, TRACK_Y, w - x0, TRACK_H);
+      ctx.clip();
       ctx.strokeStyle = "rgb(255 255 255 / 0.05)";
       ctx.lineWidth = 1;
       ctx.beginPath();
@@ -343,6 +348,7 @@ export class Timeline {
         ctx.lineTo(x + TRACK_H, TRACK_Y);
       }
       ctx.stroke();
+      ctx.restore();
     }
 
     // Events

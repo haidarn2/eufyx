@@ -104,6 +104,12 @@ The player's **Playback** tab is a transport bar, a day timeline and the day's e
   refreshes every minute.
 - **Event chips** jump to each event. The chip of the event under the playhead lights up.
 - Cameras without 24/7 play events as clips, and **Auto-play next** runs through the day.
+- **Zoom into the picture** (live and playback): scroll over the video to zoom around the pointer (up to 8×),
+  drag to pan, double-click or press 0 to reset. On the S4 the bullseye still aims correctly while zoomed,
+  and a pan never aims the PTZ.
+- The player always fits the window. Fullscreen covers the whole player, and the header and controls float
+  over the picture while the pointer is near them.
+- Live view reconnects by itself (up to 5 times a minute) when the camera drops the stream.
 - The lens-view picker applies to recordings too. The live stream stops while you're in Playback, so the
   two don't compete for the camera's Wi-Fi.
 
