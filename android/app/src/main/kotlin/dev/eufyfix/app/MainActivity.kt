@@ -13,6 +13,9 @@ import dev.eufyfix.app.ui.EufyTheme
 import dev.eufyfix.app.ui.HomeScreen
 import dev.eufyfix.app.ui.PlayerScreen
 import dev.eufyfix.app.ui.SettingsScreen
+import dev.eufyfix.app.ui.SignInScreen
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.eufyfix.core.api.AuthState
 import dev.eufyfix.core.api.RecordedEvent
 
 private sealed interface Screen {
@@ -30,6 +33,12 @@ class MainActivity : ComponentActivity() {
         setContent {
             EufyTheme {
                 var screen by remember { mutableStateOf<Screen>(Screen.Home) }
+                val auth by model.auth.collectAsStateWithLifecycle()
+                val a = auth
+                if (a != null && a !is AuthState.SignedIn && screen != Screen.Settings) {
+                    SignInScreen(model, a, onSettings = { screen = Screen.Settings })
+                    return@EufyTheme
+                }
                 when (val s = screen) {
                     Screen.Home -> HomeScreen(model, onOpen = { sn, tab, ev -> screen = Screen.Player(sn, tab, ev) }, onSettings = { screen = Screen.Settings })
                     Screen.Settings -> SettingsScreen(model) { screen = Screen.Home }

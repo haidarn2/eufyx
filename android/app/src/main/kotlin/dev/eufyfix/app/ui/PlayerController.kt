@@ -70,6 +70,25 @@ class PlayerController(private val model: AppModel, val sn: String, private val 
         player.release()
     }
 
+    private var resumeAt: Int? = null
+    private var backgrounded = false
+
+    /** The app went to the background: stop streaming (battery, camera wake-ups, Wi-Fi). */
+    fun onBackground() {
+        if (backgrounded) return
+        backgrounded = true
+        resumeAt = if (tab == "playback") playheadSec(player.state.value.positionMs) else null
+        stopPlayback()
+    }
+
+    /** Back in front: Live picks up the live stream again, Playback continues where it was. */
+    fun onForeground() {
+        if (!backgrounded) return
+        backgrounded = false
+        if (tab == "live") showLive()
+        else resumeAt?.let { sec -> if (covered(sec)) seekTo(sec) else events.firstOrNull { sec in it.startSec..it.endSec }?.let { playClip(it) } }
+    }
+
     // ---- live -----------------------------------------------------------------------------
 
     fun showLive() {

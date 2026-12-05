@@ -12,7 +12,9 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.eufyfix.app.backend.Backends
+import dev.eufyfix.core.api.AuthState
 import dev.eufyfix.core.api.Device
+import dev.eufyfix.core.api.EufyAuth
 import dev.eufyfix.core.api.DeviceKind
 import dev.eufyfix.core.api.EufyBackend
 import dev.eufyfix.core.api.RecordedEvent
@@ -46,15 +48,20 @@ data class HomeState(
 /** Everything the screens share: the backend, the device list, card pictures and today's activity. */
 class AppModel(app: Application) : AndroidViewModel(app) {
     val settings = Settings(app)
-    var backend: EufyBackend = Backends.create(settings)
+    var backend: EufyBackend = Backends.create(app, settings)
         private set
+
+    /** Native mode only: null while it doesn't apply (server mode), else the sign-in state. */
+    private val _auth = MutableStateFlow<AuthState?>(null)
+    val auth: StateFlow<AuthState?> = _auth.asStateFlow()
+    private var authApi: EufyAuth? = null
 
     private val _home = MutableStateFlow(HomeState())
     val home: StateFlow<HomeState> = _home.asStateFlow()
     private var refreshJob: Job? = null
 
     init {
-        refresh()
+        startBackend()
         viewModelScope.launch {
             while (isActive) {
                 delay(120_000)
@@ -65,9 +72,50 @@ class AppModel(app: Application) : AndroidViewModel(app) {
 
     fun reconnect() {
         runCatching { backend.close() }
-        backend = Backends.create(settings)
+        backend = Backends.create(getApplication(), settings)
         _home.value = HomeState()
-        refresh()
+        startBackend()
+    }
+
+    /** Server mode: load straight away. Native mode: resume the saved session first, or ask to sign in. */
+    private fun startBackend() {
+        if (settings.mode != "direct" || !Backends.directAvailable) {
+            _auth.value = null
+            refresh()
+            return
+        }
+        val a = Backends.auth(getApplication()) ?: return
+        authApi = a
+        _auth.value = AuthState.Working
+        viewModelScope.launch {
+            val st = runCatching { a.resume() }.getOrElse { AuthState.Failed(it.message ?: it.toString()) }
+            onAuth(st)
+        }
+    }
+
+    private fun onAuth(st: AuthState) {
+        _auth.value = st
+        if (st is AuthState.SignedIn) {
+            runCatching { backend.close() }
+            backend = Backends.create(getApplication(), settings)
+            refresh()
+        }
+    }
+
+    fun signIn(email: String, password: String, country: String) = authStep { it.signIn(email, password, country) }
+    fun captcha(answer: String) = authStep { it.captcha(answer) }
+    fun verify(code: String) = authStep { it.verify(code) }
+
+    fun signOut() = viewModelScope.launch {
+        runCatching { authApi?.signOut() }
+        _auth.value = AuthState.SignedOut
+        _home.value = HomeState()
+    }
+
+    private fun authStep(step: suspend (EufyAuth) -> AuthState) {
+        val a = authApi ?: return
+        _auth.value = AuthState.Working
+        viewModelScope.launch { onAuth(runCatching { step(a) }.getOrElse { AuthState.Failed(it.message ?: it.toString()) }) }
     }
 
     fun refresh() {

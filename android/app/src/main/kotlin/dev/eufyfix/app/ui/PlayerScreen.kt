@@ -71,6 +71,15 @@ fun PlayerScreen(model: AppModel, sn: String, startTab: String, event: RecordedE
 
     LaunchedEffect(sn) { ctl.open(startTab, event) }
     DisposableEffect(sn) { onDispose { ctl.close() } }
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(lifecycle, ctl) {
+        val obs = androidx.lifecycle.LifecycleEventObserver { _, e ->
+            if (e == androidx.lifecycle.Lifecycle.Event.ON_STOP) ctl.onBackground()
+            else if (e == androidx.lifecycle.Lifecycle.Event.ON_START) ctl.onForeground()
+        }
+        lifecycle.addObserver(obs)
+        onDispose { lifecycle.removeObserver(obs) }
+    }
     BackHandler { if (fullscreen) fullscreen = false else onClose() }
     // Fullscreen: landscape, system bars hidden (swipe to peek).
     DisposableEffect(fullscreen) {
