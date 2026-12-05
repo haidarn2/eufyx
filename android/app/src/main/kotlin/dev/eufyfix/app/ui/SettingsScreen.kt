@@ -83,9 +83,6 @@ fun SettingsPage(model: AppModel) {
     }
 }
 
-/** Notification settings (filled in once notifications exist). */
-@Composable
-internal fun NotificationSettings(model: AppModel, modifier: Modifier) {}
 
 @Composable
 internal fun Section(title: String, content: @Composable () -> Unit) {

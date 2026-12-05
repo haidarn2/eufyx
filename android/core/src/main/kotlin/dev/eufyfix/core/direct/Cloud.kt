@@ -8,6 +8,7 @@ import kotlinx.serialization.json.JsonObject
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.util.Base64
 import java.util.concurrent.TimeUnit
@@ -254,6 +255,39 @@ class EufyCloud(
         }
         if (seen.isEmpty() && lastError != null) throw lastError
         return seen.values.toList()
+    }
+
+    /** Tell eufy where to send this phone's pushes (the SDK's `registerPushToken`: three calls, the first two count). */
+    suspend fun registerPushToken(token: String) = withContext(Dispatchers.IO) {
+        postSignedBlocking("app-push-${region()}.eufy.com", "/app/push/register_push_token",
+            mapOf("is_notification_enable" to true, "token" to token, "voip_token" to ""), true)
+        postSignedBlocking(securityAppHost(), "/v1/apppush/register_push_token",
+            mapOf("is_notification_enable" to true, "token" to token, "transaction" to System.currentTimeMillis().toString()), true)
+        runCatching {
+            postSignedBlocking(securityAppHost(), "/v1/app/review/app_push_check",
+                mapOf("app_type" to "eufySecurity", "transaction" to System.currentTimeMillis().toString()), true)
+        }
+        Unit
+    }
+
+    /** Download a push picture (only from eufy's media hosts), with the session's headers. Null when refused. */
+    suspend fun downloadMedia(url: String): ByteArray? = withContext(Dispatchers.IO) {
+        val s = requireSession()
+        val u = url.toHttpUrlOrNull() ?: return@withContext null
+        val okHost = Regex("^security-app(-(eu|ie))?\\.eufylife\\.com$").matches(u.host) ||
+            Regex("^zhixin-security-[a-z0-9-]+\\.s3(\\.[a-z0-9-]+)?\\.amazonaws\\.com$").matches(u.host)
+        if (u.scheme != "https" || !okHost) return@withContext null
+        val req = Request.Builder().url(u)
+            .header("x-auth-token", s.authToken)
+            .header("gtoken", Crypto.md5Hex(s.accountUserId.ifEmpty { s.userId }))
+            .header("app-name", "eufy_mega")
+            .header("model-type", "PHONE")
+            .get().build()
+        http.newCall(req).execute().use { res ->
+            if (!res.isSuccessful) return@withContext null
+            val b = res.body.bytes()
+            if (b.size > 10 * 1024 * 1024) null else b
+        }
     }
 
     private fun securityAppHost(): String {

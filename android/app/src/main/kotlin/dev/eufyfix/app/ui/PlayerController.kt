@@ -86,7 +86,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     fun isToday() = day == LocalDate.now()
     fun covered(sec: Int) = ranges.any { sec >= it.first && sec < it.second }
 
-    fun open(startTab: String, event: RecordedEvent?) {
+    fun open(startTab: String, event: RecordedEvent?, at: Long? = null) {
         watchLive()
         scope.launch {
             while (true) {
@@ -126,7 +126,8 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
                 }
             }
         }
-        if (startTab == "playback") showPlayback(event) else showLive()
+        if (startTab == "playback" && at != null) showPlaybackAt(at)
+        else if (startTab == "playback") showPlayback(event) else showLive()
     }
 
     fun close() {
@@ -237,6 +238,18 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         loadDay()
     }
 
+    /** Playback at a moment (unix seconds): the event that starts there if there is one, else the 24/7 footage. */
+    fun showPlaybackAt(atSec: Long) {
+        player.stopStream()
+        resumeAt = null
+        tab = "playback"
+        message = null
+        day = java.time.Instant.ofEpochSecond(atSec).atZone(zone).toLocalDate()
+        autoplay = atSec
+        span = 1800f
+        loadDay()
+    }
+
     fun setDay(d: LocalDate, auto: Any? = null) {
         if (d > LocalDate.now()) return
         stopPlayback()
@@ -277,6 +290,12 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
                 if (e != null) playEvent(e) else message = "That event isn't on the HomeBase any more."
             }
             a == "latest" -> events.lastOrNull()?.let { playEvent(it) } ?: ranges.lastOrNull()?.let { seekTo(it.second - 60) }
+            a is Long -> {
+                // From a notification: the event that started around then (eufy's push comes a few seconds in).
+                val e = events.filter { kotlin.math.abs(it.startSec - (a - dayStartSec())) <= 90 }
+                    .minByOrNull { kotlin.math.abs(it.startSec - (a - dayStartSec())) }
+                if (e != null) playEvent(e) else seekTo(((a - dayStartSec()) - 10).toInt().coerceAtLeast(0))
+            }
             // Today: start ~10 minutes ago (or 10 minutes before the end of the footage before then, if there's a gap).
             ranges.isNotEmpty() && isToday() -> {
                 val t = ((System.currentTimeMillis() / 1000) - dayStartSec()).toInt() - 600

@@ -22,11 +22,47 @@ import dev.eufyfix.core.api.RecordedEvent
 
 private sealed interface Screen {
     data object Home : Screen
-    data class Player(val sn: String, val tab: String, val event: RecordedEvent?) : Screen
+    data class Player(val sn: String, val tab: String, val event: RecordedEvent?, val at: Long? = null) : Screen
 }
 
 class MainActivity : ComponentActivity() {
     private val model: AppModel by viewModels()
+
+    /** A notification was tapped: the camera, and the moment (unix seconds) or live. */
+    private val opened = mutableStateOf<Triple<String, Long?, Boolean>?>(null)
+
+    private fun takeIntent(i: android.content.Intent?) {
+        val sn = i?.getStringExtra(EXTRA_SN) ?: return
+        val at = i.getLongExtra(EXTRA_AT, 0L).takeIf { it > 0 }
+        opened.value = Triple(sn, at, i.getBooleanExtra(EXTRA_LIVE, false))
+        i.removeExtra(EXTRA_SN)
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        takeIntent(intent)
+    }
+
+    private val notifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        model.settings.notifyEnabled = granted
+        dev.eufyfix.app.push.PushService.sync(this)
+    }
+
+    /** Turn event notifications on (asks for the notification permission first) or off. */
+    fun setNotifications(on: Boolean) {
+        if (on && Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            notifications.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+            return
+        }
+        model.settings.notifyEnabled = on
+        dev.eufyfix.app.push.PushService.sync(this)
+    }
+
+    companion object {
+        const val EXTRA_SN = "sn"
+        const val EXTRA_AT = "at"
+        const val EXTRA_LIVE = "live"
+    }
 
     // Android 17+ only lets an app reach LAN devices (the HomeBase) once the user allows local network access.
     private val localNetwork = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -55,6 +91,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        if (savedInstanceState == null) takeIntent(intent)
+        dev.eufyfix.app.push.PushService.sync(this)
         setContent {
             EufyTheme {
                 var screen by remember { mutableStateOf<Screen>(Screen.Home) }
@@ -66,6 +104,10 @@ class MainActivity : ComponentActivity() {
                     SignInScreen(model, a)
                     return@EufyTheme
                 }
+                opened.value?.let { (sn, at, live) ->
+                    opened.value = null
+                    screen = if (live) Screen.Player(sn, "live", null) else Screen.Player(sn, "playback", null, at)
+                }
                 when (val s = screen) {
                     // Saved state (scroll positions, filters) outlives trips to the player and settings.
                     Screen.Home -> saved.SaveableStateProvider("main") {
@@ -75,7 +117,7 @@ class MainActivity : ComponentActivity() {
                         )
                     }
                     is Screen.Player -> PlayerScreen(
-                        model, s.sn, s.tab, s.event, onClose = { screen = Screen.Home },
+                        model, s.sn, s.tab, s.event, at = s.at, onClose = { screen = Screen.Home },
                         onEvents = { sn, day ->
                             model.eventsCamera = sn
                             model.loadEvents(day)

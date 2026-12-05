@@ -1,0 +1,189 @@
+package dev.eufyfix.app.push
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.graphics.BitmapFactory
+import android.net.ConnectivityManager
+import android.net.Network
+import android.os.Build
+import android.os.IBinder
+import android.util.Log
+import dev.eufyfix.app.MainActivity
+import dev.eufyfix.app.R
+import dev.eufyfix.app.Settings
+import dev.eufyfix.app.backend.Backends
+import dev.eufyfix.app.backend.KeystoreSessionStore
+import dev.eufyfix.core.direct.push.PushDevice
+import dev.eufyfix.core.direct.push.PushEvent
+import dev.eufyfix.core.direct.push.PushReceiver
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+
+/**
+ * Keeps the connection eufy's event pushes arrive on (Google's MCS, registered as eufy's own app) open while
+ * notifications are on, and turns each event into a notification with its picture. A foreground service: Android
+ * would otherwise close the connection soon after the app leaves the screen.
+ */
+class PushService : Service() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var receiver: PushReceiver? = null
+    private var netCallback: ConnectivityManager.NetworkCallback? = null
+    private lateinit var settings: Settings
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        settings = Settings(this)
+        createChannels(this)
+        val n = Notification.Builder(this, CH_SERVICE)
+            .setSmallIcon(R.drawable.ic_stat_eufy)
+            .setContentTitle("Watching for events")
+            .setContentText("Notifications from your cameras are on")
+            .setContentIntent(openApp(this, null, null, 0))
+            .setOngoing(true)
+            .build()
+        if (Build.VERSION.SDK_INT >= 34) startForeground(ID_SERVICE, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        else startForeground(ID_SERVICE, n)
+
+        val log: (String) -> Unit = { Log.d("eufy-push", it) }
+        val r = PushReceiver(
+            Backends.sessionStore(this),
+            KeystoreSessionStore(applicationContext, "push.bin"),
+            log,
+            onConnected = { _connected.value = it },
+        ) { e, d -> scope.launch { notify(e, d) } }
+        receiver = r
+        r.start()
+
+        // A new network means the old MCS socket is dead: reconnect at once rather than after a timeout.
+        val cm = getSystemService(ConnectivityManager::class.java)
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            private var current: Network? = null
+            override fun onAvailable(network: Network) {
+                if (current != null && current != network) r.networkChanged()
+                current = network
+            }
+        }
+        runCatching { cm.registerDefaultNetworkCallback(cb) }.onSuccess { netCallback = cb }
+        running.value = true
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
+
+    override fun onDestroy() {
+        running.value = false
+        _connected.value = false
+        netCallback?.let { runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) } }
+        receiver?.stop()
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    private suspend fun notify(e: PushEvent, d: PushDevice?) {
+        val sn = e.deviceSn ?: d?.sn
+        if (!settings.notifyKind(e.kind)) return
+        if (sn != null && sn in settings.notifyMutedCameras) return
+        val name = d?.name ?: e.title ?: "Camera"
+        val what = when (e.kind) {
+            "person" -> "Person detected"
+            "stranger" -> "Stranger detected"
+            "ring" -> "Someone rang the doorbell"
+            "vehicle" -> "Vehicle detected"
+            "pet" -> "Pet detected"
+            "motion" -> "Motion detected"
+            "sound" -> "Sound detected"
+            "crying" -> "Crying detected"
+            "package" -> "Package activity"
+            "alarm" -> "Alarm"
+            else -> e.body ?: "New event"
+        }
+        val channel = when (e.kind) { "person", "stranger", "ring", "alarm" -> CH_ALERTS; "motion", "sound" -> CH_MOTION; else -> CH_EVENTS }
+        val id = (sn ?: "").hashCode() xor (e.sentMs / 1000).toInt()
+        val atSec = e.sentMs / 1000
+        val b = Notification.Builder(this, channel)
+            .setSmallIcon(R.drawable.ic_stat_eufy)
+            .setContentTitle(name)
+            .setContentText(what)
+            .setWhen(e.sentMs).setShowWhen(true)
+            .setAutoCancel(true)
+            .setCategory(if (e.kind == "ring") Notification.CATEGORY_CALL else Notification.CATEGORY_EVENT)
+            .setGroup("events")
+            .setContentIntent(openApp(this, sn, atSec, id))
+        if (sn != null) b.addAction(
+            Notification.Action.Builder(null, "Live", openApp(this, sn, null, id + 1, live = true)).build(),
+        )
+        // The picture, when eufy sent one and it arrives quickly; otherwise the notification goes out without it.
+        val pic = withTimeoutOrNull(6_000) { receiver?.picture(e, d) }
+        val bmp = pic?.let { runCatching { BitmapFactory.decodeByteArray(it, 0, it.size) }.getOrNull() }
+        if (bmp != null) {
+            b.setLargeIcon(bmp)
+            b.setStyle(Notification.BigPictureStyle().bigPicture(bmp).setSummaryText(what))
+        }
+        getSystemService(NotificationManager::class.java).notify(id, b.build())
+    }
+
+    companion object {
+        const val CH_SERVICE = "service"
+        const val CH_ALERTS = "alerts"
+        const val CH_EVENTS = "events"
+        const val CH_MOTION = "motion"
+        private const val ID_SERVICE = 1
+
+        val running = MutableStateFlow(false)
+        private val _connected = MutableStateFlow(false)
+        /** Whether the push connection to Google is up (for Settings). */
+        val connected: StateFlow<Boolean> = _connected
+
+        fun createChannels(c: Context) {
+            val nm = c.getSystemService(NotificationManager::class.java)
+            nm.createNotificationChannels(listOf(
+                NotificationChannel(CH_ALERTS, "People and doorbell", NotificationManager.IMPORTANCE_HIGH).apply {
+                    description = "Person and stranger detection, doorbell rings, alarms"
+                },
+                NotificationChannel(CH_EVENTS, "Vehicles, pets and packages", NotificationManager.IMPORTANCE_DEFAULT),
+                NotificationChannel(CH_MOTION, "Motion and sound", NotificationManager.IMPORTANCE_DEFAULT),
+                NotificationChannel(CH_SERVICE, "Background connection", NotificationManager.IMPORTANCE_MIN).apply {
+                    description = "The always-on notification that keeps event alerts coming"
+                    setShowBadge(false)
+                },
+            ))
+        }
+
+        /** Start (or stop) the service to match the setting. */
+        fun sync(c: Context) {
+            val s = Settings(c)
+            val i = Intent(c, PushService::class.java)
+            if (s.notifyEnabled) runCatching { c.startForegroundService(i) }.onFailure { Log.w("eufy-push", "start failed: ${it.message}") }
+            else c.stopService(i)
+        }
+
+        /** Sign-out: stop and forget the Google registration. */
+        fun forget(c: Context) {
+            c.stopService(Intent(c, PushService::class.java))
+            KeystoreSessionStore(c.applicationContext, "push.bin").clear()
+        }
+
+        private fun openApp(c: Context, sn: String?, atSec: Long?, code: Int, live: Boolean = false): PendingIntent {
+            val i = Intent(c, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                if (sn != null) putExtra(MainActivity.EXTRA_SN, sn)
+                if (atSec != null) putExtra(MainActivity.EXTRA_AT, atSec)
+                if (live) putExtra(MainActivity.EXTRA_LIVE, true)
+            }
+            return PendingIntent.getActivity(c, code, i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        }
+    }
+}

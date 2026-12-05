@@ -216,6 +216,8 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     fun verify(code: String) = authStep { it.verify(code) }
 
     fun signOut() = viewModelScope.launch {
+        settings.notifyEnabled = false
+        dev.eufyfix.app.push.PushService.forget(getApplication())
         runCatching { authApi?.signOut() }
         // Drop the backend holding the old session, so the next sign-in starts clean.
         runCatching { backend.close() }
@@ -390,6 +392,26 @@ class Settings(context: Context) {
     var playbackSpeed: Int
         get() = prefs.getInt("pbSpeed", 1)
         set(v) = prefs.edit().putInt("pbSpeed", v).apply()
+
+    /** Event notifications on (the push connection runs while this is set). */
+    var notifyEnabled: Boolean
+        get() = prefs.getBoolean("notify", false)
+        set(v) = prefs.edit().putBoolean("notify", v).apply()
+
+    /** Event kinds turned off for notifications ("person", "ring", "vehicle", "pet", "motion", "sound", "package", "other"). */
+    var notifyOffKinds: Set<String>
+        get() = prefs.getStringSet("notifyOffKinds", emptySet()) ?: emptySet()
+        set(v) = prefs.edit().putStringSet("notifyOffKinds", v).apply()
+
+    fun notifyKind(kind: String): Boolean {
+        val group = when (kind) { "stranger" -> "person"; "crying" -> "sound"; "alarm" -> "ring"; else -> kind }
+        return group !in notifyOffKinds
+    }
+
+    /** Cameras whose events don't notify (serial numbers). */
+    var notifyMutedCameras: Set<String>
+        get() = prefs.getStringSet("notifyMuted", emptySet()) ?: emptySet()
+        set(v) = prefs.edit().putStringSet("notifyMuted", v).apply()
 
     /** The home screen's camera order (serial numbers), as arranged by dragging; empty = by name. */
     var cameraOrder: List<String>
