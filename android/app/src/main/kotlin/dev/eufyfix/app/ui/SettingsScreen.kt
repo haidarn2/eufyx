@@ -51,7 +51,12 @@ fun SettingsPage(model: AppModel) {
         Modifier.fillMaxSize().background(C.bg)
             .windowInsetsPadding(WindowInsets.safeDrawing.only(androidx.compose.foundation.layout.WindowInsetsSides.Top + androidx.compose.foundation.layout.WindowInsetsSides.Horizontal)),
     ) {
-        Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
+        // Same centred column as the cards below (on a wide screen the title sits over them, not at the far left).
+        Row(
+            Modifier.fillMaxWidth().wrapContentWidth(Alignment.CenterHorizontally).widthIn(max = 720.dp).fillMaxWidth()
+                .height(56.dp).padding(horizontal = 22.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Text("Settings", fontWeight = FontWeight.SemiBold, fontSize = 20.sp, color = C.text)
         }
         Column(
