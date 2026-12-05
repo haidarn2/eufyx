@@ -18,8 +18,8 @@ import javax.crypto.spec.GCMParameterSpec
  * For testing, a plain `filesDir/session.import.json` (put there with `adb shell run-as`) is taken in
  * once, encrypted, and deleted.
  */
-class KeystoreSessionStore(context: Context) : SessionStore {
-    private val file = File(context.filesDir, "session.bin")
+class KeystoreSessionStore(context: Context, private val name: String = "session.bin") : SessionStore {
+    private val file = File(context.filesDir, name)
     private val import = File(context.filesDir, "session.import.json")
 
     private fun key(): SecretKey {
@@ -57,7 +57,7 @@ class KeystoreSessionStore(context: Context) : SessionStore {
         val c = Cipher.getInstance("AES/GCM/NoPadding")
         c.init(Cipher.ENCRYPT_MODE, key())
         val out = c.iv + c.doFinal(json.toByteArray(Charsets.UTF_8))
-        val tmp = File(file.parentFile, "session.bin.tmp")
+        val tmp = File(file.parentFile, "$name.tmp")
         tmp.writeBytes(out)
         tmp.renameTo(file)
     }

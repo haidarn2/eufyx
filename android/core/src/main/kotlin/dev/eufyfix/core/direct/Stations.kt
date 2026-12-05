@@ -19,6 +19,15 @@ internal class Stations(
     /** stationSn → the last failed control connect, reused for [FAILURE_REUSE_MS] instead of retrying at once. */
     private val lastFailure = ConcurrentHashMap<String, Pair<Long, Exception>>()
     private val cipherCache = ConcurrentHashMap<Int, CipherKeys>()
+    /** stationSn -> how its latest connected session reached it ("LAN" | "direct" | "relay"). */
+    private val paths = ConcurrentHashMap<String, String>()
+
+    fun path(stationSn: String): String? = paths[stationSn]
+
+    private fun noteConnected(sn: String, s: P2PSession) {
+        s.path?.let { paths[sn] = it }
+        s.closeListeners += { if (control[sn]?.isConnected != true && spares[sn]?.session?.isConnected != true) paths.remove(sn) }
+    }
     private val cipherLock = Mutex()
 
     /** `cloud`: how to reach the station from outside the LAN (null = LAN only). */
@@ -73,6 +82,7 @@ internal class Stations(
                 throw e
             }
             lastFailure.remove(addr.sn)
+            noteConnected(addr.sn, s)
             log("[stations] control session to ${addr.sn.takeLast(4)} ready in ${System.currentTimeMillis() - t0} ms (level-2: ${s.hasLevel2Key})")
             s.closeListeners += { control.remove(addr.sn, s) }
             control[addr.sn] = s
@@ -91,6 +101,7 @@ internal class Stations(
         try {
             s.awaitConnected()
             if (!s.awaitLevel2(10_000)) throw StationKeyUnavailableException("no level-2 key from ${addr.sn}")
+            noteConnected(addr.sn, s)
         } catch (e: Exception) {
             s.close(if (e is kotlinx.coroutines.CancellationException) "cancelled while connecting (caller went away)" else "media connect failed: ${e.message}")
             throw e
@@ -137,6 +148,7 @@ internal class Stations(
         for (s in spares.values) s.session.close(reason)
         spares.clear()
         lastFailure.clear()
+        paths.clear()
     }
 
     fun closeAll() {

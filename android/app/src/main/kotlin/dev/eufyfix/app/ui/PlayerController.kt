@@ -30,6 +30,9 @@ class PlayerController(private val model: AppModel, val sn: String, private val 
     var muted by mutableStateOf(model.settings.muted)
         private set
     var message by mutableStateOf<String?>(null)
+    /** How the HomeBase is reached right now: "local" | "remote" | "relay" | null (see EufyBackend.route). */
+    var route by mutableStateOf<String?>(null)
+        private set
     var nightVision by mutableStateOf((device?.props?.get("nightVision") as? Number)?.toInt())
         private set
 
@@ -64,6 +67,26 @@ class PlayerController(private val model: AppModel, val sn: String, private val 
 
     fun open(startTab: String, event: RecordedEvent?) {
         watchLive()
+        scope.launch {
+            while (true) {
+                route = model.backend.route(sn)
+                kotlinx.coroutines.delay(1000)
+            }
+        }
+        // The phone switched networks: the stream's path is gone; restart it over the new one, same spot.
+        scope.launch {
+            var seen = model.networkEpoch.value
+            model.networkEpoch.collect { n ->
+                if (n == seen) return@collect
+                seen = n
+                if (backgrounded) return@collect
+                message = "Network changed: reconnecting…"
+                onBackground()
+                onForeground()
+                kotlinx.coroutines.delay(2500)
+                if (message == "Network changed: reconnecting…") message = null
+            }
+        }
         if (startTab == "playback") showPlayback(event) else showLive()
     }
 

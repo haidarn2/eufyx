@@ -32,6 +32,8 @@ class DirectBackend(
     store: SessionStore,
     private val log: (String) -> Unit = {},
     http: OkHttpClient? = null,
+    /** Keeps the HomeBases' DSK keys between runs (so a cold start away from home doesn't wait on the cloud). */
+    private val remoteKeys: SessionStore? = null,
 ) : EufyBackend {
     val cloud = EufyCloud(store, log, http)
     internal val stations = Stations(cloud, log)
@@ -55,7 +57,7 @@ class DirectBackend(
                 // Have each HomeBase's DSK key ready, so connecting from outside the LAN doesn't wait on it.
                 // (Only stations: the cloud has keys for those, not for the cameras on them.)
                 val stationSns = list.mapNotNull { it.stationSn }.toSet()
-                for (d in list) if (d.sn in stationSns && d.p2pDid != null && !dskKeys.containsKey(d.sn)) fetchDsk(d.sn, d.raw)
+                for (d in list) if (d.sn in stationSns && d.p2pDid != null && dskKeys[d.sn].let { it == null || !it.usable || it.stale }) fetchDsk(d.sn, d.raw)
             }
         }
     }
@@ -73,22 +75,52 @@ class DirectBackend(
         return Stations.StationAddr(st, did, DeviceMapper.freshestLanIp(s.raw), admin, cloudLookup(st, s.raw))
     }
 
-    /** stationSn -> (DSK key, when fetched). */
-    private val dskKeys = java.util.concurrent.ConcurrentHashMap<String, Pair<String, Long>>()
+    /** A station's DSK key, when it was fetched and when it expires (epoch ms; null = unknown). */
+    private class Dsk(val key: String, val at: Long, val expires: Long?) {
+        val usable get() = expires == null || System.currentTimeMillis() < expires - 600_000L
+        val stale get() = System.currentTimeMillis() - at > 12 * 3600_000L
+    }
+
+    /** stationSn -> DSK key, loaded from [remoteKeys] at start. */
+    private val dskKeys = java.util.concurrent.ConcurrentHashMap<String, Dsk>().also { m ->
+        runCatching {
+            val o = remoteKeys?.load()?.let { kotlinx.serialization.json.Json.parseToJsonElement(it) as? kotlinx.serialization.json.JsonObject } ?: return@runCatching
+            for ((sn, v) in o) {
+                val key = v["key"].str ?: continue
+                m[sn] = Dsk(key, v["at"]?.toPlain()?.toString()?.toDoubleOrNull()?.toLong() ?: 0L, v["expires"]?.toPlain()?.toString()?.toDoubleOrNull()?.toLong())
+            }
+        }
+    }
+
+    private fun saveDskKeys() {
+        val store = remoteKeys ?: return
+        runCatching {
+            val o = kotlinx.serialization.json.buildJsonObject {
+                for ((sn, d) in dskKeys) put(sn, kotlinx.serialization.json.buildJsonObject {
+                    put("key", kotlinx.serialization.json.JsonPrimitive(d.key))
+                    put("at", kotlinx.serialization.json.JsonPrimitive(d.at))
+                    d.expires?.let { put("expires", kotlinx.serialization.json.JsonPrimitive(it)) }
+                })
+            }
+            store.save(o.toString())
+        }
+    }
     private val dskJobs = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Deferred<String?>>()
 
     /**
-     * How to reach the station from anywhere: its DSK key (cached 12 h) and the lookup servers its `app_conn` names.
-     * Null when either is missing (then only the LAN works). Waits at most 3 s for a key not fetched yet.
+     * How to reach the station from anywhere: its DSK key and the lookup servers its `app_conn` names. Null when
+     * either is missing (then only the LAN works). A key kept from before is used until it expires (refreshed in
+     * the background once it's 12 h old); without one, waits at most 3 s for the cloud.
      */
     private suspend fun cloudLookup(stationSn: String, raw: kotlinx.serialization.json.JsonObject): CloudLookup? {
         val conn = raw["app_conn"].str?.takeIf { it.isNotEmpty() } ?: raw["p2p_conn"].str?.takeIf { it.isNotEmpty() } ?: return null
         val servers = runCatching { P2PWire.decodeCloudIps(conn) }.getOrDefault(emptyList())
             .map { java.net.InetSocketAddress(it, P2PWire.CLOUD_LOOKUP_PORT) }
         if (servers.isEmpty()) return null
-        val key = dskKeys[stationSn]?.takeIf { System.currentTimeMillis() - it.second < 12 * 3600_000L }?.first
+        val held = dskKeys[stationSn]?.takeIf { it.usable }
+        if (held != null && held.stale) fetchDsk(stationSn, raw)
+        val key = held?.key
             ?: kotlinx.coroutines.withTimeoutOrNull(3_000) { fetchDsk(stationSn, raw).await() }
-            ?: dskKeys[stationSn]?.first
             ?: return null
         return CloudLookup(key, servers)
     }
@@ -98,10 +130,13 @@ class DirectBackend(
         dskJobs.compute(stationSn) { _, cur ->
             if (cur != null && cur.isActive) cur else scope.async {
                 try {
-                    cloud.dskKey(stationSn, raw["category"].str).also {
-                        if (it != null) dskKeys[stationSn] = it to System.currentTimeMillis()
-                        log("[remote] ${stationSn.takeLast(4)}: ${if (it != null) "reachable from outside the LAN (DSK key ready)" else "the cloud gave no DSK key: LAN only"}")
+                    val got = cloud.dskKey(stationSn, raw["category"].str)
+                    if (got != null) {
+                        dskKeys[stationSn] = Dsk(got.first, System.currentTimeMillis(), got.second)
+                        saveDskKeys()
                     }
+                    log("[remote] ${stationSn.takeLast(4)}: ${if (got != null) "reachable from outside the LAN (DSK key ready)" else "the cloud gave no DSK key: LAN only"}")
+                    got?.first
                 } catch (e: Exception) {
                     log("[remote] no DSK key for ${stationSn.takeLast(4)}: ${e.message}")
                     null
@@ -139,6 +174,26 @@ class DirectBackend(
      * within seconds anyway, so keeping them only costs heartbeats and a reconnect storm later.
      */
     fun pause() = stations.closeSessions("the app went to the background")
+
+    /**
+     * The phone switched networks (Wi-Fi <-> mobile data, another Wi-Fi): every session's path is gone (its address
+     * changed), even if it hasn't noticed yet. Drop them all now and reconnect over the new network, rather than
+     * waiting 15 s for the heartbeat to give up.
+     */
+    fun networkChanged() {
+        stations.closeSessions("the phone switched networks")
+        resume()
+    }
+
+    override fun route(sn: String): String? {
+        val st = infos.firstOrNull { it.sn == sn }?.stationSn ?: sn
+        return when (stations.path(st)) {
+            "LAN" -> "local"
+            "direct" -> "remote"
+            "relay" -> "relay"
+            else -> null
+        }
+    }
 
     /** Back in front: reconnect the control sessions ahead of the first tap (no warm media session). */
     fun resume() {

@@ -81,7 +81,37 @@ class AppModel(app: Application) : AndroidViewModel(app) {
 
     private val cache = HomeCache(app)
 
+    /** Bumped when the phone switches networks (players restart their stream over the new one). */
+    private val _networkEpoch = MutableStateFlow(0)
+    val networkEpoch: StateFlow<Int> = _networkEpoch.asStateFlow()
+    private val connectivity = app.getSystemService(android.net.ConnectivityManager::class.java)
+    private var networkJob: Job? = null
+    private val networkCallback = object : android.net.ConnectivityManager.NetworkCallback() {
+        private var current: android.net.Network? = null
+        override fun onAvailable(network: android.net.Network) {
+            val prev = current
+            current = network
+            if (prev != null && prev != network) viewModelScope.launch { onNetworkChanged() }
+        }
+    }
+
+    /**
+     * The default network changed (Wi-Fi <-> mobile data, another Wi-Fi): the HomeBase sessions' paths are gone.
+     * Reconnect now rather than after the 15 s heartbeat timeout. Debounced: a switch often comes as a burst.
+     */
+    private fun onNetworkChanged() {
+        networkJob?.cancel()
+        networkJob = viewModelScope.launch {
+            delay(400)
+            if (!foreground) return@launch
+            android.util.Log.d("eufy-app", "network switched: reconnecting")
+            (backend as? dev.eufyfix.core.direct.DirectBackend)?.networkChanged()
+            _networkEpoch.update { it + 1 }
+        }
+    }
+
     init {
+        runCatching { connectivity?.registerDefaultNetworkCallback(networkCallback) }
         showCached()
         startBackend()
         viewModelScope.launch {
@@ -184,7 +214,10 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         eventsJob?.cancel()
         _events.value = EventsState()
         eventPics.evictAll()
-        withContext(Dispatchers.IO) { eventDir.listFiles()?.forEach { it.delete() } }
+        withContext(Dispatchers.IO) {
+            eventDir.listFiles()?.forEach { it.delete() }
+            runCatching { Backends.remoteKeyStore(getApplication()).clear() }
+        }
         _auth.value = AuthState.SignedOut
         _home.value = HomeState()
     }
@@ -303,6 +336,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        runCatching { connectivity?.unregisterNetworkCallback(networkCallback) }
         runCatching { backend.close() }
     }
 

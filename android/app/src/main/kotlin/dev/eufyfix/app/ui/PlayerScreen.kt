@@ -124,6 +124,10 @@ fun PlayerScreen(model: AppModel, sn: String, startTab: String, event: RecordedE
             Box(Modifier.weight(1f).fillMaxHeight()) {
                 VideoSurface(ctl.player, st.width, st.height, ctl.lens, Modifier.fillMaxSize(), onTap = toggle, onTwoFinger = { pinching = it })
                 StatusOverlay(st, ctl, Modifier.align(Alignment.Center))
+                // Live, header hidden: the route as a small corner icon (Playback shows it in its strip).
+                if (!playback && chrome && !controls) RouteBadge(
+                    ctl.route, Modifier.align(Alignment.TopStart).windowInsetsPadding(WindowInsets.displayCutout).padding(12.dp), iconOnly = true,
+                )
                 if (controls && chrome) {
                     Row(
                         Modifier.align(Alignment.TopStart).fillMaxWidth()
@@ -132,7 +136,10 @@ fun PlayerScreen(model: AppModel, sn: String, startTab: String, event: RecordedE
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         RoundIcon(Ic.back, "Back", plain = true, onClick = onClose)
-                        Text(ctl.device?.name ?: sn, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(start = 4.dp))
+                        Row(Modifier.weight(1f).padding(start = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(ctl.device?.name ?: sn, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                            RouteBadge(ctl.route, Modifier.padding(start = 8.dp))
+                        }
                         Segmented(listOf("live" to "Live", "playback" to "Playback"), ctl.tab) { if (it == "live") ctl.showLive() else ctl.showPlayback(); poke() }
                         Spacer(Modifier.width(2.dp))
                         MoreMenu(ctl, st, onAny = poke, eventsInMenu = playback && !eventsSide, onOpen = { menuOpen = it })
@@ -151,6 +158,7 @@ fun PlayerScreen(model: AppModel, sn: String, startTab: String, event: RecordedE
                         // Clock and day on one slim line over the picture.
                         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(start = 4.dp)) {
                             Text(playClock(ctl, st), color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                            if (!(controls && chrome)) RouteBadge(ctl.route, Modifier.padding(start = 8.dp), iconOnly = true)
                             Spacer(Modifier.width(8.dp))
                             Text("‹", color = Color.White, fontSize = 18.sp, modifier = Modifier.clickable { ctl.setDay(ctl.day.minusDays(1), auto = "latest") }.padding(horizontal = 6.dp))
                             Text(dayLabel(ctl.day), color = Color(0xCCFFFFFF), fontSize = 12.sp)
@@ -187,6 +195,24 @@ fun PlayerScreen(model: AppModel, sn: String, startTab: String, event: RecordedE
                 }
             }
             if (eventsSide) EventList(ctl, st, Modifier.width(side).fillMaxHeight().background(C.bg).windowInsetsPadding(WindowInsets.displayCutout))
+        }
+    }
+}
+
+/** Local (same network as the HomeBase) or Remote (over the internet; "Relay" when through a eufy relay). */
+@Composable
+private fun RouteBadge(route: String?, modifier: Modifier = Modifier, iconOnly: Boolean = false) {
+    if (route == null) return
+    val local = route == "local"
+    val label = when (route) { "local" -> "Local"; "relay" -> "Relay"; else -> "Remote" }
+    Row(
+        modifier.background(Color(0x66000000), RoundedCornerShape(10.dp)).padding(horizontal = if (iconOnly) 5.dp else 7.dp, vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(if (local) Ic.home else Ic.globe, label, tint = if (local) Color(0xFFB9C0CD) else Color(0xFF8FB8FF), modifier = Modifier.size(13.dp))
+        if (!iconOnly) {
+            Spacer(Modifier.width(4.dp))
+            Text(label, color = Color(0xDDFFFFFF), fontSize = 11.sp)
         }
     }
 }

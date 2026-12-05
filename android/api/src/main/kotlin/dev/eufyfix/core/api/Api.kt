@@ -110,6 +110,12 @@ interface EufyBackend : AutoCloseable {
     /** The picture of the camera's latest event (what the eufy app's device list shows). */
     suspend fun latestPicture(sn: String): Picture?
 
+    /**
+     * How the app is reaching this camera's HomeBase right now: "local" (on the same network), "remote" (over the
+     * internet, directly), "relay" (over the internet through a eufy relay), or null when not connected / unknown.
+     */
+    fun route(sn: String): String? = null
+
     /** One event's picture (the station keeps a snapshot in each event's folder); null if there's none. */
     suspend fun eventPicture(sn: String, eventId: String): Picture? = null
 

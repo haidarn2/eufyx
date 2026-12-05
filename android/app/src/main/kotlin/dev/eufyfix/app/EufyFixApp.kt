@@ -16,7 +16,7 @@ class EufyFixApp : Application() {
         DirectFactory.instance = object : DirectFactory {
             private val log: (String) -> Unit = { Log.d("eufy-core", it) }
             override fun auth(store: SessionStore): EufyAuth = DirectAuth(store, log)
-            override fun backend(store: SessionStore): EufyBackend = DirectBackend(store, log)
+            override fun backend(store: SessionStore, remoteKeys: SessionStore): EufyBackend = DirectBackend(store, log, remoteKeys = remoteKeys)
         }
         watchMainThread()
     }

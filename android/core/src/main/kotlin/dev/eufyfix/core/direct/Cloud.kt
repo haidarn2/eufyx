@@ -265,7 +265,7 @@ class EufyCloud(
      * The station's DSK key (SDK `getDskKeys`): what eufy's P2P lookup servers want before they'll tell us where the
      * station is, for connecting from outside the LAN. Null when the cloud has none.
      */
-    suspend fun dskKey(stationSn: String, category: String?): String? {
+    suspend fun dskKey(stationSn: String, category: String?): Pair<String, Long?>? {
         val out = post(
             "devicerelation", "/app/devicerelation/get_dsk_keys",
             mapOf(
@@ -275,7 +275,11 @@ class EufyCloud(
             ),
         )
         val list = out["device_dsks"].arr ?: out.arr
-        return list?.firstOrNull { it["device_sn"].str == stationSn }?.get("dsk_key").str?.takeIf { it.isNotEmpty() }
+        val row = list?.firstOrNull { it["device_sn"].str == stationSn } ?: return null
+        val key = row["dsk_key"].str?.takeIf { it.isNotEmpty() } ?: return null
+        // `expiration`: unix time (seconds, or ms); null when absent.
+        val exp = row["expiration"]?.toPlain()?.toString()?.toDoubleOrNull()?.toLong()?.let { if (it < 100_000_000_000L) it * 1000 else it }
+        return key to exp
     }
 
     /** `[{cipher_id, ecc_private_key, private_key}]` for a station's cipher ids. `userId` = the station's admin user id. */
