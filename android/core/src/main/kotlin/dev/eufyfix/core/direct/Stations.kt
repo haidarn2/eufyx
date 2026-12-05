@@ -29,7 +29,13 @@ internal class Stations(
 
     fun sessionsOf(stationSn: String): List<P2PSession> = open.filter { it.stationSn == stationSn && it.isConnected }
 
-    private fun noteConnected(sn: String, s: P2PSession) {
+    /** Bumped by [retire]: sessions begun before it are on the old network. */
+    @Volatile private var generation = 0
+    /** Spares still connecting (closed by [retire]: they'd finish over the old network). */
+    private val pendingSpares = ConcurrentHashMap.newKeySet<P2PSession>()
+
+    private fun noteConnected(sn: String, s: P2PSession, gen: Int) {
+        if (gen != generation) return // began on the network the phone has since left: not how it's reached now
         s.path?.let { paths[sn] = it }
         s.closeListeners += { if (control[sn]?.isConnected != true && spares[sn]?.session?.isConnected != true) paths.remove(sn) }
     }
@@ -82,6 +88,7 @@ internal class Stations(
                 control.remove(addr.sn)
             }
             val t0 = System.currentTimeMillis()
+            val gen = generation
             val s = newSession(addr, "${addr.sn.takeLast(4)}/ctl").start()
             try {
                 s.awaitConnected()
@@ -91,8 +98,14 @@ internal class Stations(
                 if (e !is kotlinx.coroutines.CancellationException) lastFailure[addr.sn] = System.currentTimeMillis() to e
                 throw e
             }
+            if (gen != generation) {
+                // The phone switched networks while this connected: serve this caller, but don't keep it as the
+                // station's control session (the next caller gets one over the new network).
+                scope.launch { kotlinx.coroutines.delay(RETIRE_GRACE_MS); s.close("the phone switched networks") }
+                return@withLockCompat s
+            }
             lastFailure.remove(addr.sn)
-            noteConnected(addr.sn, s)
+            noteConnected(addr.sn, s, gen)
             log("[stations] control session to ${addr.sn.takeLast(4)} ready in ${System.currentTimeMillis() - t0} ms (level-2: ${s.hasLevel2Key})")
             s.closeListeners += { control.remove(addr.sn, s) }
             control[addr.sn] = s
@@ -106,15 +119,23 @@ internal class Stations(
     /** Keep one connected, keyed media session ready per station (cuts ~0.5 s off a live start). */
     @Volatile var keepSpare = true
 
-    private suspend fun openMedia(addr: StationAddr, label: String): P2PSession {
+    private suspend fun openMedia(addr: StationAddr, label: String, spare: Boolean = false): P2PSession {
+        val gen = generation
         val s = newSession(addr, label).start()
+        if (spare) pendingSpares += s
         try {
             s.awaitConnected()
             if (!s.awaitLevel2(10_000)) throw StationKeyUnavailableException("no level-2 key from ${addr.sn}")
-            noteConnected(addr.sn, s)
+            noteConnected(addr.sn, s, gen)
         } catch (e: Exception) {
             s.close(if (e is kotlinx.coroutines.CancellationException) "cancelled while connecting (caller went away)" else "media connect failed: ${e.message}")
             throw e
+        } finally {
+            if (spare) pendingSpares -= s
+        }
+        if (spare && gen != generation) {
+            s.close("the phone switched networks while it connected")
+            throw kotlinx.coroutines.CancellationException("stale spare")
         }
         return s
     }
@@ -136,7 +157,7 @@ internal class Stations(
         if (spares.containsKey(addr.sn)) return
         scope.launch {
             try {
-                val s = openMedia(addr, "${addr.sn.takeLast(4)}/spare")
+                val s = openMedia(addr, "${addr.sn.takeLast(4)}/spare", spare = true)
                 val prev = spares.putIfAbsent(addr.sn, Spare(s, System.currentTimeMillis()))
                 if (prev != null) s.close("a spare already exists")
                 else {
@@ -156,11 +177,13 @@ internal class Stations(
      * are left to finish what they're doing (a stream being handed over) and closed after `graceMs`. The known
      * path stays until a new session replaces it.
      */
-    fun retire(reason: String, graceMs: Long = 20_000) {
+    fun retire(reason: String, graceMs: Long = RETIRE_GRACE_MS) {
+        generation++
         val old = control.values.toList()
         control.clear()
         for (s in spares.values) s.session.close(reason)
         spares.clear()
+        for (s in pendingSpares.toList()) s.close(reason)
         lastFailure.clear()
         if (old.isNotEmpty()) scope.launch {
             kotlinx.coroutines.delay(graceMs)
@@ -170,6 +193,8 @@ internal class Stations(
 
     /** Close every session but stay usable (the next call reconnects): the app went to the background. */
     fun closeSessions(reason: String) {
+        generation++
+        for (s in pendingSpares.toList()) s.close(reason)
         for (s in control.values) s.close(reason)
         control.clear()
         for (s in spares.values) s.session.close(reason)
@@ -189,5 +214,6 @@ internal class Stations(
     companion object {
         const val SPARE_TTL_MS = 180_000L
         const val FAILURE_REUSE_MS = 2_000L
+        const val RETIRE_GRACE_MS = 20_000L
     }
 }
