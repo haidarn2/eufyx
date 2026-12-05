@@ -62,6 +62,10 @@ fun SettingsScreen(model: AppModel, onClose: () -> Unit) {
             OutlinedTextField(url, { url = it }, label = { Text("Server address") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             Text("From the Android emulator the PC is http://10.0.2.2:8080.", color = C.muted, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
         }
+        if (s.mode == "direct" && Backends.directAvailable) {
+            Spacer(Modifier.height(14.dp))
+            Text("Sign out of eufy", color = C.bad, fontSize = 14.sp, modifier = Modifier.clickable { model.signOut(); onClose() }.padding(vertical = 6.dp))
+        }
         Spacer(Modifier.height(20.dp))
         Text(
             "Save",

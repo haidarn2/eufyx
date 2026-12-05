@@ -62,6 +62,7 @@ class PlayerController(private val model: AppModel, val sn: String, private val 
     fun covered(sec: Int) = ranges.any { sec >= it.first && sec < it.second }
 
     fun open(startTab: String, event: RecordedEvent?) {
+        watchLive()
         if (startTab == "playback") showPlayback(event) else showLive()
     }
 
@@ -95,7 +96,35 @@ class PlayerController(private val model: AppModel, val sn: String, private val 
         stopPlayback()
         tab = "live"
         message = null
-        player.play { sink -> model.backend.live(sn, sink, audio = true) }
+        retries.clear()
+        startLive()
+    }
+
+    private fun startLive() = player.play { sink -> model.backend.live(sn, sink, audio = true) }
+
+    // Live reconnects on its own when the stream drops (Wi-Fi hiccup, HomeBase hang-up): at most 5 tries a
+    // minute, backing off 1, 2, 4… s, like the web player.
+    private val retries = ArrayDeque<Long>()
+    private var watchJob: Job? = null
+
+    private fun watchLive() {
+        watchJob?.cancel()
+        watchJob = scope.launch {
+            player.state.collect { st ->
+                if (tab != "live" || backgrounded) return@collect
+                if (st.phase != StreamPlayer.Phase.ERROR && st.phase != StreamPlayer.Phase.ENDED) return@collect
+                val now = System.currentTimeMillis()
+                while (retries.isNotEmpty() && now - retries.first() > 60_000) retries.removeFirst()
+                if (retries.size >= 5) {
+                    message = "The live stream keeps dropping (${st.error ?: "ended"}). Tap Live to try again."
+                    return@collect
+                }
+                retries.addLast(now)
+                message = "Reconnecting…"
+                kotlinx.coroutines.delay(1000L shl (retries.size - 1).coerceAtMost(4))
+                if (tab == "live" && !backgrounded) { startLive(); message = null }
+            }
+        }
     }
 
     fun toggleMute() {
