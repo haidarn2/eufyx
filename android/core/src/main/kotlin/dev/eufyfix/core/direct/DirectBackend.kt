@@ -91,6 +91,23 @@ class DirectBackend(
         }
     }
 
+    /**
+     * The app went to the background: drop the P2P sessions now. Android cuts a background app off the LAN
+     * within seconds anyway, so keeping them only costs heartbeats and a reconnect storm later.
+     */
+    fun pause() = stations.closeSessions("the app went to the background")
+
+    /** Back in front: reconnect the control sessions ahead of the first tap (no warm media session). */
+    fun resume() {
+        scope.launch {
+            val infos = runCatching { deviceInfos() }.getOrNull() ?: return@launch
+            for (st in infos.filter { i -> infos.any { it.attached && it.stationSn == i.sn } }) {
+                runCatching { stations.controlSession(stationAddr(st.sn)) }
+                    .onFailure { log("[backend] reconnect to ${st.sn.takeLast(4)} failed: ${it.message}") }
+            }
+        }
+    }
+
     // ---------------------------------------------------------------------------------------------
     // Live
 

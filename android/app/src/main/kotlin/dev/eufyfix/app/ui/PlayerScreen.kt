@@ -161,7 +161,21 @@ fun PlayerScreen(model: AppModel, sn: String, startTab: String, event: RecordedE
 }
 
 @Composable
-private fun StatusOverlay(st: StreamPlayer.State, ctl: PlayerController, modifier: Modifier) {
+private fun androidx.compose.foundation.layout.BoxScope.StatusOverlay(st: StreamPlayer.State, ctl: PlayerController, modifier: Modifier) {
+    val seeking = st.seekingTo
+    if (seeking != null && st.phase != StreamPlayer.Phase.ERROR) {
+        // The old picture stays, dimmed, under a clear "going there" so a seek never looks like a freeze.
+        Box(Modifier.matchParentSize().background(Color(0x99000000)))
+        Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
+            CircularProgressIndicator(Modifier.size(34.dp), color = Color.White, strokeWidth = 3.dp)
+            val sec = ((seeking / 1000) - ctl.dayStartSec()).toInt()
+            if (ctl.tab == "playback" && sec in 0 until DAY) Text(
+                "Seeking to ${clock12(sec, seconds = true)}", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(top = 10.dp),
+            )
+        }
+        return
+    }
     when (st.phase) {
         StreamPlayer.Phase.CONNECTING -> CircularProgressIndicator(modifier.size(34.dp), color = Color.White, strokeWidth = 3.dp)
         StreamPlayer.Phase.ERROR -> Text(st.error ?: "Stream error", color = Color.White, fontSize = 13.sp, modifier = modifier.background(Color(0xAA000000), RoundedCornerShape(8.dp)).padding(10.dp))

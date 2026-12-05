@@ -35,8 +35,14 @@ class MainActivity : ComponentActivity() {
         if (granted) model.reconnect()
     }
 
+    override fun onStop() {
+        super.onStop()
+        if (!isChangingConfigurations) model.onBackground()
+    }
+
     override fun onStart() {
         super.onStart()
+        model.onForeground()
         if (model.settings.mode == "direct" && Build.VERSION.SDK_INT >= 37 &&
             checkSelfPermission(LOCAL_NETWORK) != PackageManager.PERMISSION_GRANTED
         ) localNetwork.launch(LOCAL_NETWORK)

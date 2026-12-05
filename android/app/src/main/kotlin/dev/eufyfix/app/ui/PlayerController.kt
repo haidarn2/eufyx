@@ -259,7 +259,7 @@ class PlayerController(private val model: AppModel, val sn: String, private val 
         stopRealtime()
         mode = "cont"
         clip = null
-        player.play(speed) { sink -> model.backend.playback(sn, ms / 1000, sink, speed = speed, audio = !muted).also { if (hold) it.seek(ms, true) } }
+        player.play(speed, seekingTo = ms) { sink -> model.backend.playback(sn, ms / 1000, sink, speed = speed, audio = !muted).also { if (hold) it.seek(ms, true) } }
     }
 
     fun playClip(e: RecordedEvent) {

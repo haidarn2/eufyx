@@ -50,6 +50,9 @@ class Pacer {
             baseNs += late
             late = 0
         }
+        // The first picture after a start or seek is shown the moment it's decoded: the stream is already paced
+        // upstream, and that picture is what tells the user the seek worked. The jitter delay applies after it.
+        if (seen == 0) { seen = 1; warmMin = late; return arrivalNs }
         if (++seen <= WARMUP) {
             warmMin = if (seen == 1) late else minOf(warmMin, late)
             if (seen == WARMUP && warmMin > 0) baseNs += warmMin // anchor to the best-case path, not the first frame

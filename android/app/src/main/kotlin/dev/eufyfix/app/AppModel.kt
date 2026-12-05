@@ -59,15 +59,41 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     private val _home = MutableStateFlow(HomeState())
     val home: StateFlow<HomeState> = _home.asStateFlow()
     private var refreshJob: Job? = null
+    @Volatile private var foreground = true
+    private var activityAt = 0L
+    /** Cameras whose picture failed to load (network), retried when the app comes back. */
+    private val pictureFailed = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     init {
         startBackend()
         viewModelScope.launch {
             while (isActive) {
                 delay(120_000)
-                loadActivity()
+                if (foreground) loadActivity()
             }
         }
+    }
+
+    /** The app came to the front: reconnect early, retry pictures that failed, freshen a stale activity list. */
+    fun onForeground() {
+        android.util.Log.d("eufy-app", "foreground (was ${if (foreground) "foreground" else "background"})")
+        if (foreground) return
+        foreground = true
+        (backend as? dev.eufyfix.core.direct.DirectBackend)?.resume()
+        if (_auth.value?.let { it is AuthState.SignedIn } != false) {
+            viewModelScope.launch {
+                for (sn in pictureFailed.toList()) launch { loadPicture(sn) }
+                if (System.currentTimeMillis() - activityAt > 60_000) loadActivity()
+            }
+        }
+    }
+
+    /** The app went to the background: let go of the HomeBase connections. */
+    fun onBackground() {
+        android.util.Log.d("eufy-app", "background (backend ${backend.javaClass.simpleName})")
+        if (!foreground) return
+        foreground = false
+        (backend as? dev.eufyfix.core.direct.DirectBackend)?.pause()
     }
 
     fun reconnect() {
@@ -96,8 +122,12 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     private fun onAuth(st: AuthState) {
         _auth.value = st
         if (st is AuthState.SignedIn) {
-            runCatching { backend.close() }
-            backend = Backends.create(getApplication(), settings)
+            // A resumed session is already in the backend made at start; only a fresh sign-in needs a new one
+            // (two backends would mean two HomeBase connections).
+            if ((backend as? dev.eufyfix.core.direct.DirectBackend)?.loggedIn != true) {
+                runCatching { backend.close() }
+                backend = Backends.create(getApplication(), settings)
+            }
             refresh()
         }
     }
@@ -108,6 +138,10 @@ class AppModel(app: Application) : AndroidViewModel(app) {
 
     fun signOut() = viewModelScope.launch {
         runCatching { authApi?.signOut() }
+        // Drop the backend holding the old session, so the next sign-in starts clean.
+        runCatching { backend.close() }
+        backend = Backends.create(getApplication(), settings)
+        pictureFailed.clear()
         _auth.value = AuthState.SignedOut
         _home.value = HomeState()
     }
@@ -144,12 +178,21 @@ class AppModel(app: Application) : AndroidViewModel(app) {
 
     fun device(sn: String): Device? = _home.value.cameras.firstOrNull { it.sn == sn } ?: _home.value.others.firstOrNull { it.sn == sn }
 
-    suspend fun loadPicture(sn: String, live: Boolean = false) {
+    suspend fun loadPicture(sn: String, live: Boolean = false, retry: Boolean = true) {
         val pic = try {
             if (live) backend.snapshot(sn) else backend.latestPicture(sn)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
-            null
+            android.util.Log.w("eufy-app", "picture for ${sn.takeLast(4)} failed: ${e.message ?: e}")
+            if (!live) {
+                pictureFailed += sn
+                // One quick retry (a connection still coming up); after that, when the app comes back.
+                if (retry) { delay(4_000); if (foreground) return loadPicture(sn, retry = false) }
+            }
+            return
         }
+        if (!live) pictureFailed -= sn
         if (pic == null) {
             if (!live) _home.update { it.copy(noPicture = it.noPicture + sn) }
             return
@@ -166,6 +209,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         val day = LocalDate.now().toString()
         try {
             val all = coroutineScopeEvents(cams.map { it.sn }, day)
+            activityAt = System.currentTimeMillis()
             _home.update { it.copy(activity = all.sortedByDescending { e -> e.start }, activityError = null) }
         } catch (e: Exception) {
             _home.update { it.copy(activityError = e.message ?: e.toString()) }
@@ -185,7 +229,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
          * Decode a card picture at about card size. A stacked dual-lens picture (taller than wide) is cropped to
          * its top half, the wide lens, without decoding the rest.
          */
-        fun decodeCard(jpeg: ByteArray, targetWidth: Int = 720): Bitmap? {
+        fun decodeCard(jpeg: ByteArray, targetWidth: Int = 1080): Bitmap? {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, bounds)
             val w = bounds.outWidth
@@ -195,7 +239,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
             while (w / (sample * 2) >= targetWidth) sample *= 2
             val opts = BitmapFactory.Options().apply {
                 inSampleSize = sample
-                inPreferredConfig = Bitmap.Config.RGB_565 // half the memory; photos don't need alpha
+                inPreferredConfig = Bitmap.Config.ARGB_8888 // RGB_565 banded visibly on night pictures
             }
             return if (h > w * 0.9) {
                 val dec = if (Build.VERSION.SDK_INT >= 31) BitmapRegionDecoder.newInstance(jpeg, 0, jpeg.size) else @Suppress("DEPRECATION") BitmapRegionDecoder.newInstance(jpeg, 0, jpeg.size, false)

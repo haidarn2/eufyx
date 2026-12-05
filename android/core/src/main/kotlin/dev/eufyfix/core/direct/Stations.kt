@@ -128,6 +128,15 @@ internal class Stations(
         }
     }
 
+    /** Close every session but stay usable (the next call reconnects): the app went to the background. */
+    fun closeSessions(reason: String) {
+        for (s in control.values) s.close(reason)
+        control.clear()
+        for (s in spares.values) s.session.close(reason)
+        spares.clear()
+        lastFailure.clear()
+    }
+
     fun closeAll() {
         for (s in control.values) s.close("backend closed")
         control.clear()

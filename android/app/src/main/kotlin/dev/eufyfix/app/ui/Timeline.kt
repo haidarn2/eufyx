@@ -15,6 +15,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -47,6 +48,7 @@ import kotlin.math.min
 
 const val DAY = 86400
 const val MIN_SPAN = 300f
+private const val STILL_MS = 280L
 
 /**
  * One day of a camera's recordings, touch-first: the white playhead stays fixed in the centre and the day
@@ -79,15 +81,25 @@ fun Timeline(
     var targetAt by remember { mutableLongStateOf(0L) }
     var widthPx by remember { mutableFloatStateOf(1f) }
     var motion by remember { mutableStateOf<Job?>(null) }
+    var gestures by remember { mutableIntStateOf(0) }
 
     fun clamp(v: Float) = v.coerceIn(0f, maxSec)
 
-    fun settle() {
-        val s = center.toInt().coerceIn(0, DAY - 1)
+    var sentSec by remember { mutableStateOf<Int?>(null) } // the last seek sent during this gesture
+
+    /** Ask for `sec` (once per distinct second), and hold the timeline there until the picture arrives. */
+    fun send(sec: Float) {
+        val s = sec.toInt().coerceIn(0, DAY - 1)
         target = s
         targetAt = System.currentTimeMillis()
-        touching = false
+        if (sentSec?.let { abs(it - s) <= 1 } == true) return
+        sentSec = s
         seek(s)
+    }
+
+    fun settle() {
+        send(center)
+        touching = false
     }
 
     // Follow the picture, unless the user is moving the timeline or a seek hasn't landed yet.
@@ -108,14 +120,21 @@ fun Timeline(
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false)
                 motion?.cancel()
+                val gesture = ++gestures
                 touching = true
+                sentSec = null
                 val vt = VelocityTracker()
                 vt.addPosition(down.uptimeMillis, down.position)
                 var dragged = 0f
                 var moving = false
                 var pinched = false
                 do {
-                    val ev = awaitPointerEvent()
+                    // A finger resting on the timeline for a moment: start that seek now, before it lifts.
+                    val ev = withTimeoutOrNull(STILL_MS) { awaitPointerEvent() }
+                    if (ev == null) {
+                        if (moving && !pinched) send(center)
+                        continue
+                    }
                     val pressed = ev.changes.filter { it.pressed }
                     if (pressed.isEmpty()) break
                     if (pressed.size >= 2) {
@@ -139,22 +158,26 @@ fun Timeline(
                     pinched -> touching = false // zoom only; keep playing where we are
                     moving -> {
                         val v = -vt.calculateVelocity().x / widthPx * spanNow // seconds of timeline per second
-                        motion = scope.launch {
-                            if (abs(v) > spanNow * 0.15f) {
-                                animateDecay(center, v, FloatExponentialDecaySpec(frictionMultiplier = 2.2f)) { value, _ ->
+                        if (abs(v) > spanNow * 0.15f) {
+                            // A fling: seek to where it will stop right away, while it glides there.
+                            val decay = FloatExponentialDecaySpec(frictionMultiplier = 2.2f)
+                            send(clamp(decay.getTargetValue(center, v)))
+                            motion = scope.launch {
+                                animateDecay(center, v, decay) { value, _ ->
                                     val c = clamp(value)
                                     center = c
                                     if (c != value) throw kotlinx.coroutines.CancellationException("edge")
                                 }
-                            }
-                        }.also { j -> j.invokeOnCompletion { e -> if (e == null || e.message == "edge") settle() } }
+                            }.also { j -> j.invokeOnCompletion { if (gesture == gestures) touching = false } }
+                        } else settle()
                     }
                     else -> {
-                        // Tap: glide that moment to the playhead, then play it.
+                        // Tap: play that moment and glide it to the playhead.
                         val to = clamp(center + (down.position.x - widthPx / 2) / widthPx * spanNow)
+                        send(to) // the seek goes out now; the glide is just for the eye
                         motion = scope.launch {
                             animate(center, to, animationSpec = tween(220)) { v, _ -> center = v }
-                        }.also { j -> j.invokeOnCompletion { e -> if (e == null) settle() } }
+                        }.also { j -> j.invokeOnCompletion { if (gesture == gestures) touching = false } }
                     }
                 }
             }

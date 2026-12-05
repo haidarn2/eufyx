@@ -36,6 +36,8 @@ class StreamPlayer : MediaSink {
         val dropped: Long = 0,
         val decoder: String = "",
         val error: String? = null,
+        /** A seek (or a stream start at a time) is on its way: the stream timestamp it's going to. */
+        val seekingTo: Long? = null,
     )
 
     private val _state = MutableStateFlow(State())
@@ -62,6 +64,12 @@ class StreamPlayer : MediaSink {
                 gotFirst = true
                 _state.update { it.copy(phase = Phase.PLAYING, firstFrameMs = (now - startedNs) / 1_000_000, decoder = decoderName) }
             }
+            // The seek has landed once a picture near its target is on screen (not one from before it).
+            val target = _state.value.seekingTo
+            if (target != null && kotlin.math.abs(timestampMs - target) < 20_000) {
+                _state.update { it.copy(seekingTo = null, positionMs = timestampMs) }
+                lastUi = now
+            }
             if (now - lastUi > 250_000_000L) {
                 val outs = framesOut
                 val fps = if (lastOutNs > 0) (outs - lastOut) * 1e9 / (now - lastOutNs) else 0.0
@@ -71,7 +79,7 @@ class StreamPlayer : MediaSink {
                 _state.update { it.copy(positionMs = timestampMs, jitterMs = pacer.jitterMs.toInt(), fps = fps, dropped = dropped) }
             }
         }
-        override fun onError(message: String) = _state.update { it.copy(phase = Phase.ERROR, error = message) }
+        override fun onError(message: String) = _state.update { it.copy(phase = Phase.ERROR, error = message, seekingTo = null) }
     })
     private val decoderName: String get() = video.decoderName
     private val framesOut: Long get() = video.framesOut
@@ -88,14 +96,14 @@ class StreamPlayer : MediaSink {
         control.execute { handle?.let { h -> runCatching { op(h) } } }
     }
 
-    fun play(speed: Int = 1, open: (MediaSink) -> StreamHandle) {
+    fun play(speed: Int = 1, seekingTo: Long? = null, open: (MediaSink) -> StreamHandle) {
         stopStream()
         val gen = generation.get()
         this.speed = speed.toDouble()
         synchronized(pacer) { pacer.reset(this.speed) }
         gotFirst = false
         startedNs = System.nanoTime()
-        _state.value = State(phase = Phase.CONNECTING)
+        _state.value = State(phase = Phase.CONNECTING, seekingTo = seekingTo)
         runCatching {
             control.execute {
                 if (generation.get() != gen) return@execute
@@ -110,6 +118,7 @@ class StreamPlayer : MediaSink {
     }
 
     fun seek(timestampMs: Long, hold: Boolean = false) {
+        _state.update { it.copy(seekingTo = timestampMs) }
         pendingSeek.set(timestampMs to hold)
         runCatching {
             control.execute {
@@ -179,8 +188,8 @@ class StreamPlayer : MediaSink {
 
     override fun onEnd(error: Throwable?) {
         _state.update {
-            if (error != null) it.copy(phase = Phase.ERROR, error = error.message ?: error.toString())
-            else it.copy(phase = Phase.ENDED)
+            if (error != null) it.copy(phase = Phase.ERROR, error = error.message ?: error.toString(), seekingTo = null)
+            else it.copy(phase = Phase.ENDED, seekingTo = null)
         }
     }
 }
