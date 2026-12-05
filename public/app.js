@@ -1588,14 +1588,30 @@ const pb = {
 
   // ---- day + data -----------------------------------------------------------------------
 
+  /** Entering the Playback tab: today, playing from 12 AM (once the day's footage is known). */
   show() {
-    this.day ??= isoDay(new Date());
+    this.day = isoDay(new Date());
+    this.autoplay = true;
+    this.tl.setView(0, DAY, false);
     this.renderDay();
     this.loadDay();
     if (!this.raf) this.loop();
   },
 
+  /** Start the pending autoplay: today's first 24/7 footage from midnight, else today's first event. */
+  maybeAutoplay({ final = false } = {}) {
+    if (!this.autoplay || this.mode || !this.isToday() || $("#pb").hidden) return;
+    if (frames && this.ranges.length) {
+      this.autoplay = false;
+      this.seekTo((this.dayStart() + this.ranges[0][0]) * 1000);
+    } else if (final) {
+      this.autoplay = false;
+      if (this.events.length) this.playClip(this.events[0]);
+    }
+  },
+
   setDay(iso) {
+    this.autoplay = false;
     if (iso > isoDay(new Date())) return;
     this.day = iso;
     this.renderDay();
@@ -1628,6 +1644,7 @@ const pb = {
     this.renderList();
     this.updateCount();
     if (!quiet) this.msg("");
+    if (hit) this.maybeAutoplay({ final: !!hit.events.length || !!hit.ranges.length });
     if (hit && (!today || Date.now() - hit.at < 60_000)) return;
 
     const stale = () => seq !== this.loadSeq || sn !== this.sn || day !== this.day;
@@ -1647,6 +1664,7 @@ const pb = {
       if (stale()) return;
       this.ranges = entry.ranges;
       this.tl.setData({ ranges: this.ranges });
+      this.maybeAutoplay();
       this.updateCount();
     });
     const [ev, rg] = await Promise.allSettled([evP, rgP]);
@@ -1655,6 +1673,7 @@ const pb = {
     if (ev.status === "fulfilled" || rg.status === "fulfilled") this.cache.set(key, entry);
     if (ev.status === "rejected" && rg.status === "rejected") this.msg(`Couldn't load this day: ${ev.reason?.message ?? ev.reason}`);
     else if (!quiet && !this.events.length && !this.ranges.length) this.msg("Nothing recorded on this day.");
+    this.maybeAutoplay({ final: true });
   },
 
   updateCount() {
@@ -1765,6 +1784,7 @@ const pb = {
   // ---- playing ----------------------------------------------------------------------------
 
   clickAt(sec, ev) {
+    this.autoplay = false;
     const at = ev ? Math.max(0, ev.startSec - 2) : sec;
     if (frames && this.covered(ev ? ev.startSec : sec)) return this.seekTo((this.dayStart() + at) * 1000);
     if (ev) return this.playClip(ev);
@@ -1772,6 +1792,7 @@ const pb = {
   },
 
   playEvent(e) {
+    this.autoplay = false;
     if (frames && this.covered(e.startSec)) this.seekTo((this.dayStart() + Math.max(0, e.startSec - 2)) * 1000);
     else this.playClip(e);
   },
@@ -1808,6 +1829,7 @@ const pb = {
   },
 
   scrub(sec) {
+    this.autoplay = false;
     const ms = (this.dayStart() + sec) * 1000;
     clearTimeout(this.scrubTimer);
     if (this.mode === "clip" && this.clip && this.clip.dayStart === this.dayStart() && sec >= this.clip.startSec && sec <= this.clip.endSec) {
@@ -1878,6 +1900,7 @@ const pb = {
   // ---- transport --------------------------------------------------------------------------
 
   togglePlay() {
+    this.autoplay = false;
     if (this.mode === "cont") {
       if (frames.ended || frames.failed || frames.ws?.readyState !== WebSocket.OPEN) {
         const ms = this.posMs();
@@ -1951,6 +1974,7 @@ const pb = {
   },
 
   stop() {
+    this.autoplay = false;
     this.stopCont();
     this.stopClip();
     this.target = null;

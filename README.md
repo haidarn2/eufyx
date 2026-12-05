@@ -100,6 +100,7 @@ The player's **Playback** tab is a transport bar, a day timeline and the day's e
   Zoom presets are 24h / 6h / 1h / 10m. All times use a 12-hour clock.
 - **Transport**: play/pause (Space), back/forward 10 s (← / →, Shift for 1 min), speed 1× 2× 4× 8× 16×
   ([ / ]), sound (M). The clock shows the recorded time of the frame on screen.
+- Entering Playback opens **today and starts playing from 12 AM** (the first 24/7 footage after midnight; cameras without 24/7 play the first event). Clicking anything first takes over.
 - **Days**: ‹ › and the date button. Each day's data is cached, so going back to one is instant. Today
   refreshes every minute.
 - **Event chips** jump to each event. The chip of the event under the playhead lights up.
