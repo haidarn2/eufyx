@@ -185,6 +185,19 @@ class DirectBackend(
         resume()
     }
 
+    override fun linkStats(sn: String): dev.eufyfix.core.api.LinkStats {
+        val st = infos.firstOrNull { it.sn == sn }?.stationSn ?: sn
+        val ss = stations.sessionsOf(st)
+        return dev.eufyfix.core.api.LinkStats(
+            route = route(sn),
+            rttMs = ss.mapNotNull { it.rttMs }.minOrNull(),
+            sessions = ss.size,
+            datagrams = ss.sumOf { it.rxDatagrams },
+            bytes = ss.sumOf { it.rxBytes },
+            gaps = ss.sumOf { it.gapsSkipped },
+        )
+    }
+
     override fun route(sn: String): String? {
         val st = infos.firstOrNull { it.sn == sn }?.stationSn ?: sn
         return when (stations.path(st)) {

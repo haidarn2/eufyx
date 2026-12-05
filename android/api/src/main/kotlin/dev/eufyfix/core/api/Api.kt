@@ -75,6 +75,20 @@ data class RecordedEvent(
     val types: List<String>,
 )
 
+/** The HomeBase link for the stats panel: across the open P2P sessions to the camera's station. */
+data class LinkStats(
+    /** "local" | "remote" | "relay" | null */
+    val route: String?,
+    /** Last heartbeat round trip, ms (measured every 5 s). */
+    val rttMs: Int?,
+    val sessions: Int,
+    /** Datagrams / bytes received so far by those sessions. */
+    val datagrams: Long,
+    val bytes: Long,
+    /** Holes in the incoming sequence that had to be skipped (lost packets). */
+    val gaps: Long,
+)
+
 /** A stretch of 24/7 footage, unix seconds. */
 data class Range(val startSec: Long, val endSec: Long)
 
@@ -115,6 +129,9 @@ interface EufyBackend : AutoCloseable {
      * internet, directly), "relay" (over the internet through a eufy relay), or null when not connected / unknown.
      */
     fun route(sn: String): String? = null
+
+    /** Link numbers for the stats panel (null when the backend can't tell). */
+    fun linkStats(sn: String): LinkStats? = null
 
     /** One event's picture (the station keeps a snapshot in each event's folder); null if there's none. */
     suspend fun eventPicture(sn: String, eventId: String): Picture? = null

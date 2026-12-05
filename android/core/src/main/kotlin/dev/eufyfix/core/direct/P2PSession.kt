@@ -217,6 +217,7 @@ internal class P2PSession(
         }
         if (now >= nextPingNs) {
             nextPingNs = now + 5_000_000_000L
+            pingSentNs = now
             sendTo(p, P2PWire.frameMessage(P2PWire.PING, lastPongData))
         }
         // Retransmit our unacknowledged commands every 150 ms, for up to 3 s.
@@ -407,8 +408,22 @@ internal class P2PSession(
         }
     }
 
+    // ---- stats (written on the pump thread) ----
+    @Volatile var rxDatagrams = 0L
+        private set
+    @Volatile var rxBytes = 0L
+        private set
+    @Volatile var gapsSkipped = 0L
+        private set
+    /** Last heartbeat round trip (PING -> PONG), ms. */
+    @Volatile var rttMs: Int? = null
+        private set
+    @Volatile private var pingSentNs = 0L
+
     private fun onDatagram(b: ByteArray, len: Int, from: InetAddress, port: Int) {
         if (len < 4 || b[0] != 0xF1.toByte()) return
+        rxDatagrams++
+        rxBytes += len
         val type = b.u8(1)
         val p = peer
         if (DEBUG_P2P && p == null) log("[p2p $label] <<< ${from.hostAddress}:$port type=${"%02x".format(type)} len=$len")
@@ -418,7 +433,11 @@ internal class P2PSession(
             P2PWire.R_LOCAL_LOOKUP_RESP -> if (p == null) beginCheckCam(InetSocketAddress(from, port))
             P2PWire.R_CAM_ID -> if (p == null) onConnected(InetSocketAddress(from, port))
             P2PWire.R_PING -> sendTo(InetSocketAddress(from, port), P2PWire.frameMessage(P2PWire.PONG))
-            P2PWire.R_PONG -> lastPongData = if (len > 4) b.copyOfRange(4, len) else null
+            P2PWire.R_PONG -> {
+                lastPongData = if (len > 4) b.copyOfRange(4, len) else null
+                val sent = pingSentNs
+                if (fromPeer && sent != 0L) { rttMs = ((System.nanoTime() - sent) / 1_000_000).toInt(); pingSentNs = 0L }
+            }
             P2PWire.R_ACK -> onAck(b, len)
             P2PWire.R_DATA -> if (fromPeer) onData(b, len)
             P2PWire.R_END -> if (fromPeer) close("the station ended the session (END)")
@@ -462,6 +481,7 @@ internal class P2PSession(
         connectedAtMs = System.currentTimeMillis()
         log("[p2p $label] connected ($path) to ${if (path == "LAN") addr.address.hostAddress + ":" + addr.port else "a public address"} after ${System.currentTimeMillis() - createdAt} ms")
         sendCommand(Cmd.GATEWAYINFO)
+        pingSentNs = System.nanoTime()
         sendTo(addr, P2PWire.frameMessage(P2PWire.PING, lastPongData))
         nextPingNs = System.nanoTime() + 5_000_000_000L
         if (resolveCipher == null) level2Signal.complete(false)
@@ -526,6 +546,7 @@ internal class P2PSession(
     private fun abandonHole(dt: Int) {
         val held = reorder[dt]
         if (held.isEmpty()) return
+        gapsSkipped++
         pending[dt] = null
         if (dt == P2PWire.DT_VIDEO) videoGap()
         val last = lastSeq[dt]

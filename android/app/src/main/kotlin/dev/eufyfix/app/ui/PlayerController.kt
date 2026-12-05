@@ -20,7 +20,7 @@ import java.time.ZoneId
  * The player's logic, Live and Playback: which stream runs, the day being browsed, autoplay, seeking.
  * Compose state, so the screen recomposes from it.
  */
-class PlayerController(private val model: AppModel, val sn: String, private val scope: CoroutineScope) {
+class PlayerController(val model: AppModel, val sn: String, private val scope: CoroutineScope) {
     val player = StreamPlayer().apply { muted = model.settings.muted }
     val device get() = model.device(sn)
 

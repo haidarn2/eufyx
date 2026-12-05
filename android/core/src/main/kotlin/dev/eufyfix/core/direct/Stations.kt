@@ -24,6 +24,11 @@ internal class Stations(
 
     fun path(stationSn: String): String? = paths[stationSn]
 
+    /** Every open session (control, spare, media), for the stats panel. */
+    private val open = ConcurrentHashMap.newKeySet<P2PSession>()
+
+    fun sessionsOf(stationSn: String): List<P2PSession> = open.filter { it.stationSn == stationSn && it.isConnected }
+
     private fun noteConnected(sn: String, s: P2PSession) {
         s.path?.let { paths[sn] = it }
         s.closeListeners += { if (control[sn]?.isConnected != true && spares[sn]?.session?.isConnected != true) paths.remove(sn) }
@@ -47,7 +52,12 @@ internal class Stations(
         }
     }
 
-    fun newSession(addr: StationAddr, label: String): P2PSession = P2PSession(
+    fun newSession(addr: StationAddr, label: String): P2PSession = newSessionRaw(addr, label).also { s ->
+        open += s
+        s.closeListeners += { open.remove(s) }
+    }
+
+    private fun newSessionRaw(addr: StationAddr, label: String): P2PSession = P2PSession(
         stationSn = addr.sn,
         p2pDid = addr.p2pDid,
         localAddress = addr.lanIp,

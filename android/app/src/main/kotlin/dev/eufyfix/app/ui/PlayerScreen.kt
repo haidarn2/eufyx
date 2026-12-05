@@ -1,5 +1,7 @@
 package dev.eufyfix.app.ui
 
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.ui.graphics.graphicsLayer
 import android.app.Activity
@@ -109,6 +111,7 @@ fun PlayerScreen(
     // The header, the Live controls and the playback strip are always there (one layer over the picture); they
     // step aside only while two fingers are zooming/panning it.
     var pinching by remember { mutableStateOf(false) }
+    var stats by remember { mutableStateOf(false) }
     val poke = {}
 
     androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
@@ -137,7 +140,7 @@ fun PlayerScreen(
                                     Icon(Ic.back, "Back", tint = Color.White, modifier = Modifier.size(20.dp))
                                 }
                                 Text(ctl.device?.name ?: sn, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-                                RouteBadge(ctl.route, Modifier.padding(start = 8.dp))
+                                RouteBadge(ctl.route, Modifier.padding(start = 8.dp).clip(RoundedCornerShape(12.dp)).clickable { stats = !stats })
                             }
                             Spacer(Modifier.width(8.dp))
                         }
@@ -152,6 +155,10 @@ fun PlayerScreen(
                         MoreMenu(ctl, st, onAny = poke)
                     }
                 }
+                if (stats && chrome) StatsPanel(
+                    ctl, st,
+                    Modifier.align(Alignment.TopStart).windowInsetsPadding(WindowInsets.displayCutout).padding(start = 6.dp, top = 64.dp),
+                ) { stats = false }
                 ctl.message?.let {
                     Text(it, color = Color.White, fontSize = 13.sp, modifier = Modifier.align(Alignment.TopCenter).padding(top = 72.dp)
                         .background(Color(0x99000000), RoundedCornerShape(8.dp)).padding(horizontal = 10.dp, vertical = 6.dp))
@@ -246,6 +253,113 @@ private fun RouteBadge(route: String?, modifier: Modifier = Modifier, iconOnly: 
         if (!iconOnly) {
             Spacer(Modifier.width(5.dp))
             Text(label, color = tint, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+        }
+    }
+}
+
+/**
+ * Connection and stream numbers, live: how the HomeBase is reached, round trip, packets, and the stream's data
+ * rate, buffer and frame rate, with the last minute of each as a graph. Opened by tapping the connection badge.
+ */
+@Composable
+private fun StatsPanel(ctl: PlayerController, st: StreamPlayer.State, modifier: Modifier, onClose: () -> Unit) {
+    val n = 120 // samples kept: one per 0.5 s = the last minute
+    val rate = remember { FloatArray(n) } // kbit/s
+    val buffer = remember { FloatArray(n) } // ms
+    val fps = remember { FloatArray(n) }
+    var count by remember { mutableIntStateOf(0) } // samples taken (also triggers redraws)
+    var link by remember { mutableStateOf<dev.eufyfix.core.api.LinkStats?>(null) }
+    var kbps by remember { mutableFloatStateOf(0f) }
+    val latest by androidx.compose.runtime.rememberUpdatedState(st)
+    LaunchedEffect(Unit) {
+        // Data rate over a rolling 2 s (the stream comes in bursts: a big keyframe about every second).
+        val window = ArrayDeque<Pair<Long, Long>>() // (time ns, bytes so far)
+        window.addLast(System.nanoTime() to ctl.player.rxBytes.get())
+        while (true) {
+            delay(500)
+            val now = System.nanoTime()
+            val b = ctl.player.rxBytes.get()
+            window.addLast(now to b)
+            while (window.size > 5) window.removeFirst()
+            val (t0, b0) = window.first()
+            kbps = if (now > t0) ((b - b0) * 8f / 1000f) / ((now - t0) / 1e9f) else 0f
+            link = runCatching { ctl.model.backend.linkStats(ctl.sn) }.getOrNull()
+            val i = count % n
+            rate[i] = kbps; buffer[i] = latest.jitterMs.toFloat(); fps[i] = latest.fps.toFloat()
+            count++
+        }
+    }
+    val l = link
+    val route = l?.route ?: ctl.route
+    val (pathLabel, tint) = when (route) {
+        "local" -> "Local network (straight to the HomeBase)" to Color(0xFF39FF88)
+        "remote" -> "Internet, direct to the HomeBase" to Color(0xFF3DC8FF)
+        "relay" -> "Internet, through a eufy relay" to Color(0xFF3DC8FF)
+        else -> "Not connected" to Color(0xFF8A92A3)
+    }
+    Column(
+        modifier.width(320.dp).clip(RoundedCornerShape(16.dp)).background(Color(0xC0101318))
+            .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(16.dp)).padding(14.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Connection", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp, modifier = Modifier.weight(1f))
+            Box(Modifier.size(28.dp).clip(CircleShape).clickable(onClick = onClose), contentAlignment = Alignment.Center) {
+                Icon(Ic.close, "Close", tint = Color(0xB3FFFFFF), modifier = Modifier.size(16.dp))
+            }
+        }
+        Text(pathLabel, color = tint, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 2.dp, bottom = 8.dp))
+        fun mb(bytes: Long) = if (bytes >= 1_000_000) "%.1f MB".format(bytes / 1e6) else "%.0f KB".format(bytes / 1e3)
+        StatLine("Round trip", l?.rttMs?.let { "$it ms" } ?: "—")
+        StatLine("Packets", if (l == null) "—" else "${l.datagrams} · ${mb(l.bytes)}" + (if (l.gaps > 0) " · ${l.gaps} lost" else ""))
+        StatLine("Sessions", l?.sessions?.toString() ?: "—")
+        StatLine("Video", if (st.width > 0) "${st.width}×${st.height} · ${"%.0f".format(st.fps)} fps" else "—")
+        StatLine("Decoder", st.decoder.ifEmpty { "—" })
+        StatLine("First frame", if (st.firstFrameMs > 0) "${st.firstFrameMs} ms" else "—")
+        StatLine("Dropped frames", st.dropped.toString())
+        Spacer(Modifier.height(8.dp))
+        Graph("Data rate", if (kbps >= 1000) "%.1f Mbit/s".format(kbps / 1000) else "%.0f kbit/s".format(kbps), rate, count, Color(0xFF3DC8FF))
+        Graph("Buffer", "${st.jitterMs} ms", buffer, count, Color(0xFF39FF88))
+        Graph("Frame rate", "%.0f fps".format(st.fps), fps, count, Color(0xFFFFC145))
+    }
+}
+
+@Composable
+private fun StatLine(label: String, value: String) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 1.5.dp)) {
+        Text(label, color = Color(0x99FFFFFF), fontSize = 12.sp, modifier = Modifier.width(110.dp))
+        Text(value, color = Color.White, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+/** A sparkline of a ring buffer (`count` samples taken so far, newest at the right), scaled to its own peak. */
+@Composable
+private fun Graph(label: String, value: String, data: FloatArray, count: Int, color: Color) {
+    Column(Modifier.padding(top = 6.dp)) {
+        Row {
+            Text(label, color = Color(0x99FFFFFF), fontSize = 11.sp, modifier = Modifier.weight(1f))
+            Text(value, color = color, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+        }
+        androidx.compose.foundation.Canvas(Modifier.fillMaxWidth().height(36.dp).padding(top = 3.dp)) {
+            val n = data.size
+            val shown = minOf(count, n)
+            drawRect(Color(0x14FFFFFF))
+            if (shown < 2) return@Canvas
+            var peak = 0f
+            for (k in 0 until shown) peak = maxOf(peak, data[(count - shown + k) % n])
+            if (peak <= 0f) peak = 1f
+            val dx = size.width / (n - 1)
+            val path = androidx.compose.ui.graphics.Path()
+            val fill = androidx.compose.ui.graphics.Path()
+            for (k in 0 until shown) {
+                val v = data[(count - shown + k) % n]
+                val x = size.width - (shown - 1 - k) * dx
+                val y = size.height - (v / peak) * (size.height - 2f)
+                if (k == 0) { path.moveTo(x, y); fill.moveTo(x, size.height); fill.lineTo(x, y) } else { path.lineTo(x, y); fill.lineTo(x, y) }
+            }
+            fill.lineTo(size.width, size.height)
+            fill.close()
+            drawPath(fill, color.copy(alpha = 0.18f))
+            drawPath(path, color, style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.5.dp.toPx()))
         }
     }
 }

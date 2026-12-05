@@ -57,6 +57,8 @@ class StreamPlayer {
     @Volatile private var activeFeed: Feed? = null
     @Volatile private var pendingFeed: Feed? = null
     private val swapLock = Any()
+    /** Media bytes received by the stream on screen (for the stats panel's data rate). */
+    val rxBytes = java.util.concurrent.atomic.AtomicLong()
     private val control = Executors.newSingleThreadExecutor { r -> Thread(r, "stream-control").apply { isDaemon = true } }
     private val generation = AtomicInteger()
     private val pendingSeek = AtomicReference<Pair<Long, Boolean>?>(null)
@@ -254,11 +256,12 @@ class StreamPlayer {
             if (!active()) {
                 if (!keyframe || pendingFeed !== this || !promote(this)) return
             }
+            rxBytes.addAndGet(data.size.toLong())
             video(codec, keyframe, timestampMs, width, height, data)
         }
 
         override fun onAudio(timestampMs: Long, data: ByteArray, codec: AudioCodec) {
-            if (active()) audio.submit(codec, data)
+            if (active()) { rxBytes.addAndGet(data.size.toLong()); audio.submit(codec, data) }
         }
 
         override fun onFlush() {
