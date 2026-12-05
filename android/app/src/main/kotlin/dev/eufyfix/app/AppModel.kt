@@ -211,7 +211,25 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun signIn(email: String, password: String, country: String) = authStep { it.signIn(email, password, country) }
+    /**
+     * A fresh password sign-in. It starts from a new [EufyAuth], so nothing from an earlier attempt carries over (the
+     * login caches the server region it estimated from the country; a retry with another country must estimate
+     * again). Only the country is remembered, for the next sign-in; never the email or password.
+     */
+    fun signIn(email: String, password: String, country: String) {
+        if (_auth.value is AuthState.Working) return
+        settings.signInCountry = country
+        Backends.auth(getApplication())?.let { authApi = it }
+        authStep { it.signIn(email, password, country) }
+    }
+
+    /** Leave a captcha / verification-code step and go back to the email and password (drops the pending login). */
+    fun restartSignIn() {
+        if (_auth.value is AuthState.Working || _auth.value is AuthState.SignedIn) return
+        Backends.auth(getApplication())?.let { authApi = it }
+        _auth.value = AuthState.SignedOut
+    }
+
     fun captcha(answer: String) = authStep { it.captcha(answer) }
     fun verify(code: String) = authStep { it.verify(code) }
 
@@ -392,6 +410,11 @@ class Settings(context: Context) {
         set(v) = prefs.edit().putInt("pbSpeed", v).apply()
 
     /** The home screen's camera order (serial numbers), as arranged by dragging; empty = by name. */
+    /** The country picked at the last sign-in (ISO 3166-1 alpha-2), preferred over a detected one next time. */
+    var signInCountry: String?
+        get() = prefs.getString("signInCountry", null)
+        set(v) = prefs.edit().putString("signInCountry", v).apply()
+
     var cameraOrder: List<String>
         get() = prefs.getString("cameraOrder", "")?.split(',')?.filter { it.isNotBlank() } ?: emptyList()
         set(v) = prefs.edit().putString("cameraOrder", v.joinToString(",")).apply()
