@@ -152,6 +152,24 @@ not run (writes/moves are not executed by rule).
   `correctAim`. Preset goto/save (6032) deliberately absent. Moves: **untested**.
 - `setProperty("nightVision", 0|1|2)`: 1350/1277 `{channel, night_sion}` on envelope channel 0, mValue3 0 (SDK
   `nightVision.write`, ~6336), or 1013 int pair when the camera reports 2002. Other names throw. **untested**.
+- Station param table (StationTable.kt): the `1103` frame on channel 255 every session gets after the level-2 key
+  (answer to `STATION_TABLE_QUERY`): `params[{dev_type = channel, param_type, param_value}]` plain text,
+  `db_bypass_str[{channel, param_type, param_value}]` base64 (twice for 9269/2730 …). Kept per station by
+  `Stations.tables`; re-asked with the same read-only query for a fresh read. **HW** read (824 params + ~100
+  bypass on the HomeBase 3).
+- Camera settings (DeviceSpecs.kt / DeviceSettings.kt), from eufy's T8172/T8160/T8600 plugins, HomeBase branch:
+  motion 1700/6040 `{status}` (S4, Garage) or direct 1011 (T8160); sensitivity direct 1210 1–7 (S4 also uploads
+  6070; T8160) or 1350/1276 `{channel, sensitivity}` (Garage); detection types 1350/1298 `{ai_detect_type,
+  channel}` on envelope channel 0; clip length / retrigger / end clip early direct 1249 / 1250 / 1251 (inverted);
+  pre-record 1350/6257 `{value}`; audio 1350/1288 `{record_mute, channel}` (inverted); 24/7 1700/6010 `{enable}`
+  (S4); status light direct 1045; notifications 1350/6027 `{onoff}` bitmask (S4) or `{value}` (Garage); snooze
+  bare JSON 1271 `{account_id, snooze_time s, startTime, chime_onoff:0, homebase_onoff:0, motion_notify_onoff:1}`,
+  cancel `{account_id, snooze_time:0}`, cloud 1271 = base64 `{"snooze_time":N}`. "Direct" = the level-2
+  `[channel][value][account_id]` body under that command id (as 1035). Each waits for the station's result code
+  (4 bytes or padded 132); no answer counts only if a fresh table shows the value. Then the plugin's `update`
+  param is uploaded (storeSettingsInCloud). Reads **HW**; writes **untested**.
+- Wi-Fi signal test (S4): bare 1405 on the camera channel → `1351 {cmd:1405, payload:{value}}` at once and again
+  ~11 s later (the measurement). **HW**.
 - `snapshot()` returns null: the SDK makes one by decoding a live keyframe with ffmpeg, which a pure JVM module
   can't; the app can take a live keyframe and decode it with MediaCodec.
 

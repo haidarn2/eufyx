@@ -412,10 +412,25 @@ class DirectBackend(
             try {
                 val i = info(sn)
                 val p = Control.cloudParam(name, value, i.model, i.attached, i.raw["device_type"].int, i.params.keys) ?: return@launch
+                storeParamsInCloud(sn, name, listOf(p))
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log("[control ${sn.takeLast(4)}] $name not stored in the cloud: ${e.message}")
+            }
+        }
+    }
+
+    /** [storeInCloud] for params already worked out (the camera settings' writes, [DeviceSettings.Plan.cloud]). */
+    private fun storeParamsInCloud(sn: String, name: String, params: List<EufyCloud.CloudParam>) {
+        if (!storeSettingsInCloud || params.isEmpty()) return
+        scope.launch {
+            try {
+                val i = info(sn)
                 for (attempt in 0..1) {
                     try {
-                        cloud.uploadDevsParams(sn, i.stationSn, listOf(p))
-                        log("[control ${sn.takeLast(4)}] $name stored in the cloud (param ${p.type})")
+                        cloud.uploadDevsParams(sn, i.stationSn, params)
+                        log("[control ${sn.takeLast(4)}] $name stored in the cloud (param ${params.joinToString(",") { it.type.toString() }})")
                         return@launch
                     } catch (e: kotlinx.coroutines.CancellationException) {
                         throw e
@@ -431,6 +446,21 @@ class DirectBackend(
             }
         }
     }
+
+    override suspend fun cameraSettings(sn: String, fresh: Boolean): dev.eufyfix.core.api.CameraSettings? = io { DeviceSettings.read(this, sn, fresh) }
+
+    override suspend fun setCameraSetting(sn: String, key: String, value: Int) = io {
+        val plan = DeviceSettings.set(this, sn, key, value)
+        storeParamsInCloud(sn, key, plan.cloud)
+    }
+
+    override suspend fun snooze(sn: String, minutes: Int): dev.eufyfix.core.api.Snooze? = io {
+        val (plan, snooze) = DeviceSettings.snooze(this, sn, minutes)
+        storeParamsInCloud(sn, "snooze", plan.cloud)
+        snooze
+    }
+
+    override suspend fun wifiSignalTest(sn: String, first: (Int) -> Unit): Int = io { DeviceSettings.signalTest(this, sn, first) }
 
     override suspend fun setProperty(sn: String, name: String, value: Any) = io {
         Control.setProperty(this, sn, name, value)

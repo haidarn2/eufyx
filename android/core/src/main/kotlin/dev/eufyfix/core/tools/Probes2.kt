@@ -88,6 +88,7 @@ internal object Probes2 {
             "pb" -> pb(store, args[1], args[2].toLong(), args[3])
             "listen" -> listen(store, args[1], args.getOrNull(2)?.toLong() ?: 12)
             "stparams" -> stParams(store, args[1], args.getOrNull(2)?.split(",")?.map { it.toInt() }?.toSet())
+            "settings", "signal" -> SettingsProbe.run(store, args)
             "ask" -> ask(store, args[1], args[2].toInt(), args.getOrNull(3) ?: "cam", args.getOrNull(4) ?: "set", args.getOrNull(5) ?: "shape")
             else -> println("p2: params <sn…> | cloudparams <sn> | lens <sn> <variants.json> [ms] | liveok <sn> [runs] [ms] | sei <sn> [ms] | snap <sn> <cond.json…> | snapimg <sn> <file> | pb <sn> <beginSec> <script> | listen <sn> [minutes] | stparams <sn> [ids] | ask <sn> <1194|1195|1405|1433> [cam|hb|<ch>] [set|set3|setnull|void|int] [shape|values]")
         }

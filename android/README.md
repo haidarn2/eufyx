@@ -84,6 +84,14 @@ Emulator: `emulator -avd eufyfix` (Pixel 7, Android 16, hardware-accelerated via
   clip as MP4 (Movies/eufyX, MediaMuxer, no re-encoding), the live grid (up to 4 cameras) and
   picture-in-picture. The default-angle and cruise-route commands come from eufy's plugins and are unverified
   on the S4.
+- **Camera settings (camera page), 2026-12-06:** Detection (motion on/off, sensitivity, detection types),
+  Recording (clip length, retrigger interval, end clip early, pre-record, audio recording, S4 24/7), Indicators
+  (status light) and Notifications (S4 per-type switches, Garage switch, snooze with "Snoozed until", also from
+  the bell on each home card), plus the S4's Wi-Fi signal test. Values come from the HomeBase's param table (the
+  1103 frame on every session; `StationTable.kt`), else the cloud copy; per-model wires in `DeviceSpecs.kt`.
+  Reading and the signal test were checked against the real HomeBase (`research p2 settings|signal <sn>`);
+  **every write (settings, snooze, the cloud upload) is built and unit-tested but not yet sent to the
+  hardware.** The app's own per-type notification filters (Settings) still apply on top.
 - **App in Direct mode on the emulator:** the cloud part works. P2P is blocked because the HomeBase answers
   from a different port than the one we sent to, and Windows Firewall has no inbound rule for the emulator
   (qemu). A phone on the same Wi-Fi isn't affected. Otherwise allow the emulator's

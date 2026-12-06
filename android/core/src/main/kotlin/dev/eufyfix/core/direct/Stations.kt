@@ -73,8 +73,12 @@ internal class Stations(
         }
     }
 
+    /** The param table each station pushes on every session (1103 on channel 255), kept per station. */
+    val tables = StationTables()
+
     fun newSession(addr: StationAddr, label: String): P2PSession = newSessionRaw(addr, label).also { s ->
         open += s
+        s.frameListeners += tables.listener(addr.sn)
         genOf[s] = generation
         s.closeListeners += { open.remove(s); genOf.remove(s) }
     }

@@ -307,6 +307,20 @@ interface EufyBackend : AutoCloseable {
      * a camera on/off, where [Device.canSwitchPower]).
      */
     suspend fun setProperty(sn: String, name: String, value: Any)
+
+    // Camera settings and notifications (CameraSettings.kt). Writes run only on the user's change on the camera page.
+
+    /** The camera's settings page; `fresh` asks the HomeBase for its param table again first. Null: not offered. */
+    suspend fun cameraSettings(sn: String, fresh: Boolean = false): CameraSettings? = null
+
+    /** Change one [CameraSetting] (by key) and wait until the station confirms it. */
+    suspend fun setCameraSetting(sn: String, key: String, value: Int): Unit = throw UnsupportedOperationException("settings can't be changed here")
+
+    /** Snooze the camera's notifications for [minutes] (0 = cancel the snooze); returns the snooze now in force. */
+    suspend fun snooze(sn: String, minutes: Int): Snooze? = throw UnsupportedOperationException("snooze isn't available")
+
+    /** Wi-Fi signal test (read-only): the camera's measured signal in dBm, after ~11 s; `first` gets the quick answer. */
+    suspend fun wifiSignalTest(sn: String, first: (Int) -> Unit = {}): Int = throw UnsupportedOperationException("the signal test isn't available")
 }
 
 // ---- Sign-in (the native backend; the server backend signs in on the PC) ----------------------------
