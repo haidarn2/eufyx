@@ -59,6 +59,8 @@ fun VideoSurface(
     /** Filled with the wide lens's rectangle on screen (this view's pixels), or null when it isn't shown. */
     wideRect: androidx.compose.runtime.MutableState<androidx.compose.ui.geometry.Rect?>? = null,
     onLongPress: (androidx.compose.ui.geometry.Offset) -> Unit = {},
+    /** Filled with where the picture is on screen (this view's pixels, cut to the view). */
+    pictureRect: androidx.compose.runtime.MutableState<androidx.compose.ui.geometry.Rect?>? = null,
 ) {
     val dual = videoW > 0 && videoH > videoW * 0.9f
     val shownH = if (dual && lens != "both") videoH / 2f else videoH.toFloat()
@@ -129,6 +131,10 @@ fun VideoSurface(
                 crop[2] = 1f - (l0 + a1 * (l1 - l0)); crop[3] = 1f - (l0 + a0 * (l1 - l0))
                 rect[0] = vx0; rect[1] = vy0; rect[2] = vx1 - vx0; rect[3] = vy1 - vy0
             }
+        }
+        if (pictureRect != null) {
+            val pr = androidx.compose.ui.geometry.Rect(maxOf(px, 0f), maxOf(py, 0f), minOf(px + pw, maxW), minOf(py + ph, maxH))
+            androidx.compose.runtime.SideEffect { if (pictureRect.value != pr) pictureRect.value = pr }
         }
         if (wideRect != null) {
             val wr = when {

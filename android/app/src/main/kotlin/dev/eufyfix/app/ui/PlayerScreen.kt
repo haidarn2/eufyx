@@ -122,6 +122,7 @@ fun PlayerScreen(
 
     val crosshairAt = remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
     val wideRect = remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
+    val pictureRect = remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
     val aimPos = remember(sn) { mutableStateOf(androidx.compose.ui.geometry.Offset(0.5f, 0.5f)) }
     val haptics = androidx.compose.ui.platform.LocalHapticFeedback.current
     androidx.compose.runtime.CompositionLocalProvider(LocalCrosshair provides crosshairAt) {
@@ -155,6 +156,7 @@ fun PlayerScreen(
                     VideoSurface(
                         ctl.player, st.width, st.height, ctl.lens, Modifier.fillMaxSize(), onTwoFinger = { pinching = it },
                         wideRect = wideRect,
+                        pictureRect = pictureRect,
                         onLongPress = { p ->
                             // Long-press on the wide lens: put the crosshair there and aim.
                             val r = wideRect.value
@@ -284,7 +286,14 @@ fun PlayerScreen(
                     // button so it doesn't sit over a third of the view.
                     val roomy = boxW >= 600.dp && boxH >= 520.dp
                     var ptzOpen by rememberSaveable(roomy) { mutableStateOf(roomy) }
-                    Box(Modifier.align(Alignment.BottomEnd).windowInsetsPadding(WindowInsets.displayCutout).padding(14.dp).fadeUnderCrosshair()) {
+                    // Its right edge just inside the picture's (not the screen's: unfolded, the picture is narrower).
+                    val density = androidx.compose.ui.platform.LocalDensity.current
+                    val pr = pictureRect.value
+                    val gapRight = with(density) { pr?.let { (boxW.toPx() - it.right).coerceAtLeast(0f).toDp() } ?: 0.dp }
+                    Box(
+                        Modifier.align(Alignment.BottomEnd).windowInsetsPadding(WindowInsets.displayCutout)
+                            .padding(end = gapRight + 10.dp, bottom = 14.dp).fadeUnderCrosshair(),
+                    ) {
                         androidx.compose.animation.AnimatedContent(
                             ptzOpen, label = "ptz",
                             transitionSpec = {
@@ -293,14 +302,17 @@ fun PlayerScreen(
                             },
                             contentAlignment = Alignment.BottomEnd,
                         ) { open ->
-                            if (open) Box(Modifier.background(Color(0x99000000), RoundedCornerShape(14.dp)).padding(horizontal = 10.dp)) {
+                            if (open) Box(
+                                Modifier.clip(RoundedCornerShape(16.dp)).background(Color(0x40000000))
+                                    .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(16.dp)).padding(horizontal = 10.dp),
+                            ) {
                                 PtzPad(ctl)
                                 Box(
                                     Modifier.align(Alignment.TopEnd).padding(top = 4.dp).size(32.dp).clip(CircleShape).clickable { ptzOpen = false },
                                     contentAlignment = Alignment.Center,
                                 ) { Icon(Ic.close, "Hide pan and tilt", tint = Color(0xB3FFFFFF), modifier = Modifier.size(14.dp)) }
                             } else Box(
-                                Modifier.size(52.dp).clip(CircleShape).background(Color(0x99000000)).border(1.dp, Color(0x33FFFFFF), CircleShape)
+                                Modifier.size(52.dp).clip(CircleShape).background(Color(0x40000000)).border(1.dp, Color(0x33FFFFFF), CircleShape)
                                     .clickable { ptzOpen = true },
                                 contentAlignment = Alignment.Center,
                             ) { Icon(Ic.joystick, "Pan and tilt", tint = Color.White, modifier = Modifier.size(26.dp)) }
@@ -777,7 +789,7 @@ private fun PtzPad(ctl: PlayerController) {
         }
         Spacer(Modifier.width(20.dp))
         Column {
-            Text("Presets · hold to save", color = C.muted, fontSize = 12.sp)
+            Text("Presets · hold to save", color = Color(0xE6FFFFFF), fontSize = 12.sp, fontWeight = FontWeight.Medium)
             Row(Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 for (i in 0..3) PresetChip(ctl, i)
             }
