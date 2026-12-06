@@ -179,6 +179,27 @@ internal object Control {
     suspend fun presets(b: DirectBackend, sn: String): List<JsonElement> =
         controlQuery(b, sn, PTZ_PRESET_QUERY, mapOf("value" to 0))["points"].arr ?: emptyList()
 
+    /**
+     * Move to preset [preset] (null: the home one) and set the zoom it was saved with; returns that zoom (1–8). The
+     * preview (6035) only turns the lens, the zoom stays where it was, so a preset saved at 1× still showed 3× after
+     * zooming in. Never 6032 "goto" (overwrites the slot on the S4).
+     */
+    suspend fun goToPreset(b: DirectBackend, sn: String, preset: Int?): Int {
+        val dev = b.info(sn).device
+        if (!dev.hasPtz) throw UnsupportedOperationException("$sn has no pan/tilt")
+        require(preset == null || preset in 0..15) { "preset must be 0–15" }
+        val points = presets(b, sn)
+        fun flag(p: JsonElement, k: String) = (p[k].int ?: (if (p[k].bool == true) 1 else 0)) != 0
+        fun idOf(p: JsonElement) = (p["index"] ?: p["id"] ?: p["value"]).int
+        val enabled = points.filter { flag(it, "enable") }
+        val point = if (preset == null) enabled.firstOrNull { flag(it, "isdefault") } ?: enabled.firstOrNull() else points.firstOrNull { idOf(it) == preset }
+        val id = preset ?: point?.let(::idOf) ?: throw IllegalStateException("no home preset saved")
+        val zoom = (point?.get("zoom").int ?: 1).coerceIn(1, 8)
+        control1700(b, sn, PTZ_PRESET_PREVIEW, mapOf("value" to id))
+        setPayload(b, sn, PTZ_ZOOM, linkedMapOf("x" to 0, "y" to 0, "w" to 0, "h" to 0, "offset" to false, "orgZoom" to 0, "dstZoom" to zoom))
+        return zoom
+    }
+
     suspend fun ptz(b: DirectBackend, sn: String, op: PtzOp) {
         val dev = b.info(sn).device
         if (!dev.hasPtz) throw UnsupportedOperationException("$sn has no pan/tilt")
@@ -191,18 +212,8 @@ internal object Control {
                 require(op.level in 1..16) { "zoom must be 1–16" }
                 setPayload(b, sn, PTZ_ZOOM, linkedMapOf("x" to 0, "y" to 0, "w" to 0, "h" to 0, "offset" to false, "orgZoom" to 0, "dstZoom" to op.level))
             }
-            is PtzOp.Preview -> {
-                require(op.preset in 0..15) { "preset must be 0–15" }
-                control1700(b, sn, PTZ_PRESET_PREVIEW, mapOf("value" to op.preset))
-            }
-            PtzOp.Home -> {
-                val points = presets(b, sn)
-                fun idOf(p: JsonElement) = (p["index"] ?: p["id"] ?: p["value"]).int
-                val enabled = points.filter { (it["enable"].int ?: (if (it["enable"].bool == true) 1 else 0)) != 0 }
-                val home = enabled.firstOrNull { (it["isdefault"].int ?: (if (it["isdefault"].bool == true) 1 else 0)) != 0 } ?: enabled.firstOrNull()
-                val id = home?.let(::idOf) ?: throw IllegalStateException("no home preset saved")
-                control1700(b, sn, PTZ_PRESET_PREVIEW, mapOf("value" to id))
-            }
+            is PtzOp.Preview -> goToPreset(b, sn, op.preset)
+            PtzOp.Home -> goToPreset(b, sn, null)
             is PtzOp.SavePreset -> {
                 // As the eufy app saves one (SDK `presetSave`): the slot's thumbnail first, then the save frame.
                 require(op.preset in 0..15) { "preset must be 0–15" }

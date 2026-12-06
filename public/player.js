@@ -1946,8 +1946,11 @@ class PtzPanel {
   async preview(id) {
     const p = this.presets.find((x) => x.id === id);
     if (this.presets.length && !p?.enable) return this.msg(`Preset ${id + 1} is empty. Press and hold it to save this view there.`);
-    await this.act({ op: "preset", verb: "preview", id }, `Moving to preset ${id + 1}…`).catch(() => {});
-    const z = Number(p?.zoom) || 1;
+    clearTimeout(this.zoomTimer);
+    const moved = await this.act({ op: "preset", verb: "preview", id }, `Moving to preset ${id + 1}…`).then(() => true, () => false);
+    // The preview only turns the lens; the zoom stays where it was. Set the one the preset was saved with.
+    const z = Math.max(1, Math.min(8, Number(p?.zoom) || 1));
+    if (moved) await this.act({ op: "zoom", value: z }).catch(() => {});
     this.zoomValue = z;
     prefs.set(`ptz-zoom:${this.sn}`, z);
     this.syncZoom();

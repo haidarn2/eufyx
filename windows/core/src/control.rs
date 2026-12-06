@@ -168,6 +168,30 @@ pub(crate) async fn presets(core: &Arc<Core>, sn: &str) -> Result<Vec<Value>, Er
     Ok(j::arr(control_query(core, sn, PTZ_PRESET_QUERY, j::json!({"value": 0})).await?.get("points")).cloned().unwrap_or_default())
 }
 
+/// Move to preset `preset` (None: the home one) and set the zoom it was saved with; returns that zoom (1–8). The
+/// preview (6035) only turns the lens and the zoom stays where it was, so a preset saved at 1× still showed 3× after
+/// zooming in. Never 6032 "goto" (overwrites the slot on the S4).
+pub(crate) async fn go_to_preset(core: &Arc<Core>, sn: &str, preset: Option<i32>) -> Result<i32, Error> {
+    let dev = core.info(sn).await?.device;
+    if !dev.has_ptz() { return Err(Error::Other(format!("{} has no pan/tilt", dev.name))); }
+    if let Some(p) = preset {
+        if !(0..=15).contains(&p) { return Err(Error::Other("preset must be 0–15".into())); }
+    }
+    let points = presets(core, sn).await?;
+    let flag = |p: &Value, k: &str| j::i(p.get(k)).unwrap_or(if j::b(p.get(k)) == Some(true) { 1 } else { 0 }) != 0;
+    let id_of = |p: &Value| j::i(p.get("index").or(p.get("id")).or(p.get("value"))).map(|v| v as i32);
+    let enabled: Vec<&Value> = points.iter().filter(|p| flag(p, "enable")).collect();
+    let point = match preset {
+        None => enabled.iter().find(|p| flag(p, "isdefault")).or(enabled.first()).copied(),
+        Some(want) => points.iter().find(|p| id_of(p) == Some(want)),
+    };
+    let id = preset.or_else(|| point.and_then(id_of)).ok_or_else(|| Error::Other("no home preset saved".into()))?;
+    let zoom = (point.and_then(|p| j::i(p.get("zoom"))).unwrap_or(1) as i32).clamp(1, 8);
+    control1700(core, sn, PTZ_PRESET_PREVIEW, j::json!({"value": id})).await?;
+    set_payload(core, sn, PTZ_ZOOM, j::json!({"x": 0, "y": 0, "w": 0, "h": 0, "offset": false, "orgZoom": 0, "dstZoom": zoom}), 0, None).await?;
+    Ok(zoom)
+}
+
 pub(crate) async fn ptz(core: &Arc<Core>, sn: &str, op: PtzOp) -> Result<(), Error> {
     let dev = core.info(sn).await?.device;
     if !dev.has_ptz() { return Err(Error::Other(format!("{} has no pan/tilt", dev.name))); }
@@ -180,18 +204,8 @@ pub(crate) async fn ptz(core: &Arc<Core>, sn: &str, op: PtzOp) -> Result<(), Err
             if !(1..=16).contains(&level) { return Err(Error::Other("zoom must be 1–16".into())); }
             set_payload(core, sn, PTZ_ZOOM, j::json!({"x": 0, "y": 0, "w": 0, "h": 0, "offset": false, "orgZoom": 0, "dstZoom": level}), 0, None).await
         }
-        PtzOp::Preview(preset) => {
-            if !(0..=15).contains(&preset) { return Err(Error::Other("preset must be 0–15".into())); }
-            control1700(core, sn, PTZ_PRESET_PREVIEW, j::json!({"value": preset})).await
-        }
-        PtzOp::Home => {
-            let points = presets(core, sn).await?;
-            let flag = |p: &Value, k: &str| j::i(p.get(k)).unwrap_or(if j::b(p.get(k)) == Some(true) { 1 } else { 0 }) != 0;
-            let enabled: Vec<&Value> = points.iter().filter(|p| flag(p, "enable")).collect();
-            let home = enabled.iter().find(|p| flag(p, "isdefault")).or(enabled.first()).copied();
-            let id = home.and_then(|p| j::i(p.get("index").or(p.get("id")).or(p.get("value")))).ok_or_else(|| Error::Other("no home preset saved".into()))?;
-            control1700(core, sn, PTZ_PRESET_PREVIEW, j::json!({"value": id})).await
-        }
+        PtzOp::Preview(preset) => go_to_preset(core, sn, Some(preset)).await.map(|_| ()),
+        PtzOp::Home => go_to_preset(core, sn, None).await.map(|_| ()),
         PtzOp::SavePreset(preset) => {
             // As the eufy app saves one (SDK `presetSave`): the slot's thumbnail first, then the save frame.
             if !(0..=15).contains(&preset) { return Err(Error::Other("preset must be 0–15".into())); }

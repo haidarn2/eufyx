@@ -351,6 +351,13 @@ impl Backend {
         self.run(async move { Ok(control::presets(&c, &sn).await?.into_iter().map(|v| v.to_string()).collect()) }).await
     }
 
+    /// Move to preset `preset` (None: home) at the zoom it was saved with; returns that zoom (1–8). (Addition to the
+    /// contract.)
+    pub async fn go_to_preset(&self, sn: &str, preset: Option<i32>) -> Result<i32> {
+        let (c, sn) = (self.core.clone(), sn.to_string());
+        self.run(async move { control::go_to_preset(&c, &sn, preset).await }).await
+    }
+
     /// Change a device setting and wait until the station confirms it: `nightVision` (Int), `enabled` (Bool).
     pub async fn set_property(&self, sn: &str, name: &str, value: PropValue) -> Result<()> {
         let (c, sn, name) = (self.core.clone(), sn.to_string(), name.to_string());

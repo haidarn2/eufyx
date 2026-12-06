@@ -1101,7 +1101,7 @@ private fun PtzPad(ctl: PlayerController) {
             PadButton(Ic.up, "Tilt up") { ctl.ptz(PtzOp.Move("up")) }
             Row {
                 PadButton(Ic.left, "Pan left") { ctl.ptz(PtzOp.Move("left")) }
-                PadButton(Ic.home, "Home") { ctl.ptz(PtzOp.Home) }
+                PadButton(Ic.home, "Home") { ctl.goToPreset(null) }
                 PadButton(Ic.right, "Pan right") { ctl.ptz(PtzOp.Move("right")) }
             }
             PadButton(Ic.down, "Tilt down") { ctl.ptz(PtzOp.Move("down")) }
@@ -1130,7 +1130,7 @@ private fun PresetChip(ctl: PlayerController, i: Int) {
     Box(
         Modifier.size(40.dp).clip(RoundedCornerShape(9.dp)).background(bg)
             .combinedClickable(
-                onClick = { ctl.ptz(PtzOp.Preview(i)) },
+                onClick = { ctl.goToPreset(i) },
                 onLongClick = {
                     haptics.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
                     state = 1

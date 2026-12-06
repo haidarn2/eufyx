@@ -248,6 +248,9 @@ interface EufyBackend : AutoCloseable {
 
     suspend fun ptz(sn: String, op: PtzOp)
 
+    /** Move to preset `preset` (null: home) at the zoom it was saved with; returns that zoom (1–8). */
+    suspend fun goToPreset(sn: String, preset: Int?): Int { ptz(sn, preset?.let { PtzOp.Preview(it) } ?: PtzOp.Home); return 1 }
+
     /**
      * Change a device setting and wait until the station confirms it. `nightVision` (Int), `enabled` (Boolean: switch
      * a camera on/off, where [Device.canSwitchPower]).

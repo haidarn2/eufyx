@@ -566,7 +566,7 @@ impl PlayerScreen {
                 ui.painter().rect_filled(r, 10, if resp.hovered() { Color32::from_rgb(0x2A, 0x2F, 0x3A) } else { PANEL2 });
                 icons::paint_at(ui.painter(), icon, r.center(), 20.0, TEXT);
                 if resp.clicked() {
-                    self.ctl.ptz(match op { Some(d) => PtzOp::Move(d.into()), None => PtzOp::Home });
+                    match op { Some(d) => self.ctl.ptz(PtzOp::Move(d.into())), None => self.ctl.go_to_preset(None) }
                 }
             }
             // Presets: click to go there (preview: never overwriting it), hold to save into it.
@@ -593,7 +593,7 @@ impl PlayerScreen {
                 } else if let Some((_, t)) = holding {
                     // Released before the hold: a click (go there).
                     if t <= Instant::now() && t.elapsed() < Duration::from_millis(600) && resp.hovered() {
-                        self.ctl.ptz(PtzOp::Preview(i));
+                        self.ctl.go_to_preset(Some(i));
                     }
                     self.preset_press = None;
                 }

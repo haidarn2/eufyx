@@ -54,6 +54,8 @@ enum PMsg {
     Switch { seq: u64, ok: bool },
     Message(String),
     PresetSaved { slot: i32, ok: bool },
+    /// A preset was reached at this zoom (its saved one).
+    PresetZoom(i32),
     NightVisionFailed { prev: Option<i64>, err: String },
 }
 
@@ -545,6 +547,18 @@ impl Controller {
         self.ptz_zoom = z;
         m.settings.set_ptz_zoom(&self.sn, z);
         self.zoom_send = Some((z, Instant::now() + Duration::from_millis(150)));
+    }
+
+    /// A preset (None: home): the camera moves there and takes the zoom it was saved with; the zoom rail follows.
+    pub fn go_to_preset(&mut self, preset: Option<i32>) {
+        self.zoom_send = None;
+        let (b, sn, tx) = (self.backend.clone(), self.sn.clone(), self.tx.clone());
+        rt::spawn(async move {
+            match b.go_to_preset(&sn, preset).await {
+                Ok(z) => tx.send(PMsg::PresetZoom(z)),
+                Err(e) => tx.send(PMsg::Message(format!("PTZ: {e}"))),
+            }
+        });
     }
 
     pub fn ptz(&mut self, op: PtzOp) {
@@ -1142,6 +1156,10 @@ impl Controller {
                 PMsg::Message(s) => {
                     self.waiting_for_event = false;
                     self.message = Some(s)
+                }
+                PMsg::PresetZoom(z) => {
+                    self.ptz_zoom = z.clamp(1, 8);
+                    m.settings.set_ptz_zoom(&self.sn, self.ptz_zoom);
                 }
                 PMsg::PresetSaved { slot, ok } => {
                     self.preset_state.insert(slot, (if ok { 1 } else { 2 }, Instant::now()));

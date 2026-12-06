@@ -509,6 +509,18 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         }
     }
 
+    /** A preset (null: home): the camera moves there and takes the zoom it was saved with, and the zoom rail shows it. */
+    fun goToPreset(preset: Int?) {
+        zoomSend?.cancel()
+        scope.launch {
+            try {
+                val z = model.backend.goToPreset(sn, preset).coerceIn(1, 8)
+                ptzZoom = z
+                model.settings.setPtzZoom(sn, z)
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { message = "PTZ: ${e.message}" }
+        }
+    }
+
     fun ptz(op: PtzOp) = scope.launch {
         try { model.backend.ptz(sn, op) } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { message = "PTZ: ${e.message}" }
     }

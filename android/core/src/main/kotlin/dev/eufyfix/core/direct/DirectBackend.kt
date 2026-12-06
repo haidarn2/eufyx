@@ -389,6 +389,8 @@ class DirectBackend(
 
     override suspend fun ptz(sn: String, op: PtzOp) = io { Control.ptz(this, sn, op) }
 
+    override suspend fun goToPreset(sn: String, preset: Int?): Int = io { Control.goToPreset(this, sn, preset) }
+
     /**
      * Store a setting the station just accepted in eufy's cloud copy too, as the eufy app does (see
      * [EufyCloud.uploadDevsParams]); otherwise a camera restart brings the old value back. In the background: a
