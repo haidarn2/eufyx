@@ -387,6 +387,7 @@ private fun StatsPanel(ctl: PlayerController, st: StreamPlayer.State, modifier: 
     val rate = remember { FloatArray(n) } // kbit/s
     val buffer = remember { FloatArray(n) } // ms
     val fps = remember { FloatArray(n) }
+    val audioQ = remember { FloatArray(n) } // ms of sound queued
     var count by remember { mutableIntStateOf(0) } // samples taken (also triggers redraws)
     var link by remember { mutableStateOf<dev.eufyfix.core.api.LinkStats?>(null) }
     var kbps by remember { mutableFloatStateOf(0f) }
@@ -406,6 +407,7 @@ private fun StatsPanel(ctl: PlayerController, st: StreamPlayer.State, modifier: 
             link = runCatching { ctl.model.backend.linkStats(ctl.sn) }.getOrNull()
             val i = count % n
             rate[i] = kbps; buffer[i] = latest.jitterMs.toFloat(); fps[i] = latest.fps.toFloat()
+            audioQ[i] = (ctl.player.audioStats?.queueMs ?: 0).toFloat()
             count++
         }
     }
@@ -451,6 +453,27 @@ private fun StatsPanel(ctl: PlayerController, st: StreamPlayer.State, modifier: 
         Graph("Data rate", if (kbps >= 1000) "%.1f Mbit/s".format(kbps / 1000) else "%.0f kbit/s".format(kbps), rate, count, Color(0xFF3DC8FF))
         Graph("Buffer", "${st.jitterMs} ms", buffer, count, Color(0xFF39FF88))
         Graph("Frame rate", "%.0f fps".format(st.fps), fps, count, Color(0xFFFFC145))
+        val au = ctl.player.audioStats
+        if (au != null) {
+            Text("Audio", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp, modifier = Modifier.padding(top = 10.dp, bottom = 2.dp))
+            val codecName = when {
+                au.codec == "eld" -> "AAC-ELD"
+                au.codec.count { it == '/' } == 2 -> "AAC"
+                else -> au.codec.uppercase()
+            }
+            StatLine("Format", "$codecName · ${au.rate / 1000.0} kHz · ${if (au.channels >= 2) "stereo" else "mono"}${if (au.muted) " · muted" else ""}")
+            StatLine("Queue", "${au.queueMs} ms (aim ${au.levelMs} ms)" + if (au.speed != 1f) " · playing at ${"%.0f".format(au.speed * 100)}%" else "")
+            StatLine(
+                "Glitches",
+                if (au.underruns == 0 && au.dropped == 0L && au.rebuffers == 0L) "none"
+                else listOfNotNull(
+                    if (au.underruns > 0) "${au.underruns} ran dry" else null,
+                    if (au.rebuffers > 0) "${au.rebuffers} restarts" else null,
+                    if (au.dropped > 0) "${au.dropped} frames dropped" else null,
+                ).joinToString(" · "),
+            )
+            Graph("Sound queued", "${au.queueMs} ms", audioQ, count, Color(0xFFB98CFF))
+        }
     }
 }
 
@@ -458,7 +481,7 @@ private fun StatsPanel(ctl: PlayerController, st: StreamPlayer.State, modifier: 
 private fun StatLine(label: String, value: String) {
     Row(Modifier.fillMaxWidth().padding(vertical = 1.5.dp)) {
         Text(label, color = Color(0x99FFFFFF), fontSize = 12.sp, modifier = Modifier.width(110.dp))
-        Text(value, color = Color.White, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(value, color = Color.White, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
     }
 }
 

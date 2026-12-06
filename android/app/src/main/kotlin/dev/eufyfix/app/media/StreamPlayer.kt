@@ -108,6 +108,9 @@ class StreamPlayer {
     private val framesOut: Long get() = video.framesOut
     private val dropped: Long get() = video.dropped
 
+    /** The sound's queue, rate and glitches (for the stats panel); null before any sound. */
+    val audioStats: AudioPlayer.Stats? get() = audio.stats
+
     var muted: Boolean
         get() = audio.muted
         set(v) { audio.muted = v }

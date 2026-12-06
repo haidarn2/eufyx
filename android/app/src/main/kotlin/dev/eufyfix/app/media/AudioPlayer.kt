@@ -186,34 +186,71 @@ class AudioPlayer {
             Log.d("eufy-app", "audio: ${statFrames} frames, ${statDropped} dropped, ${ur - statUnderruns} underruns, queue ${"%.0f".format(statMinQ)}–${"%.0f".format(statMaxQ)} ms, target ${"%.0f".format(targetDelayMs)} ms")
             statUnderruns = ur; statFrames = 0; statDropped = 0; statMinQ = Double.MAX_VALUE; statMaxQ = 0.0; statAt = now
         }
-        // Sound arrives in bursts (held up behind the video's big keyframes): the queue swings by ~250 ms in normal
-        // running. Absorb that; only trim when the delay stays high (a whole window never dipping), one frame at a
-        // time, and hard-drop only past a generous cap.
-        // Follows the picture's delay, within limits: enough for the bursts, never the 1–2 s the picture's buffer can
-        // reach for a while after a start.
+        // Sound arrives in bursts (held up behind the video's big keyframes, or after a Wi-Fi hiccup): the queue swings
+        // by a few hundred ms. Rather than drop frames (audible), steer the queue with the playback rate, pitch kept:
+        // a little faster while it runs long, a little slower while it runs short. Only a runaway queue drops.
+        // The level follows the picture's delay, within limits (never the 1-2 s the picture's buffer reaches for a
+        // while after a start).
         val floor = targetDelayMs.coerceIn(MIN_AUDIO_MS, MAX_AUDIO_MS)
-        if (now - windowAt >= 4_000) { lastWindowMin = windowMin; windowMin = Double.MAX_VALUE; windowAt = now }
-        windowMin = minOf(windowMin, queuedMs)
-        val persistent = lastWindowMin > floor + 150 && windowMin > floor + 150
-        if (queuedMs > floor + 500 || (persistent && now - lastTrimAt > 400)) {
-            if (queuedMs <= floor + 500) lastTrimAt = now
-            statDropped++
+        // The first seconds bring a backlog of stale sound (the camera's buffer, several seconds of it): skip
+        // what's past the level then; later, only a runaway queue drops (rate steering handles the rest).
+        val settled = now - trackStartedAt > 5_000
+        if (queuedMs > floor + (if (settled) 1_000 else 200)) {
+            statDropped++; dropped++
+            publish(queuedMs, floor)
             return
         }
-        // Ran dry (a longer gap than the buffer covers): rebuffer with a little silence instead of stuttering on.
+        val want = when {
+            queuedMs > floor + 550 -> 1.10f
+            queuedMs > floor + 300 -> 1.06f
+            queuedMs > floor + 140 -> 1.03f
+            queuedMs < floor * 0.4 -> 0.96f
+            // back to normal once it's near the level again (hysteresis: no flapping)
+            speed > 1f && queuedMs < floor + 60 -> 1f
+            speed < 1f && queuedMs > floor * 0.8 -> 1f
+            else -> speed
+        }
+        if (want != speed) {
+            speed = want
+            runCatching { t.playbackParams = android.media.PlaybackParams().setSpeed(want).setPitch(1f) }
+                .onFailure { Log.w("eufy-app", "audio: can't play at ${want}x: ${it.message}") }
+        }
+        // Ran dry (a gap longer than the queue covers): start again from a short cushion instead of stuttering on.
         if (queuedMs < 5 && written > 0) {
-            val gap = ShortArray(((floor / 1000.0) * rate).toInt() * channels)
+            rebuffers++
+            val gap = ShortArray(((floor / 2000.0) * rate).toInt() * channels)
             val g = t.write(gap, 0, gap.size, AudioTrack.WRITE_NON_BLOCKING)
             if (g > 0) written += g / channels
         }
         val n = t.write(pcm, 0, pcm.size, AudioTrack.WRITE_NON_BLOCKING)
         if (n > 0) written += n / channels
+        frames++
+        publish(queuedMs, floor)
     }
 
-    private var windowAt = 0L
-    private var windowMin = Double.MAX_VALUE
-    private var lastWindowMin = 0.0
-    private var lastTrimAt = 0L
+    // ---- what the stats panel shows (written on the audio thread) ----
+    private var speed = 1f
+    private var trackStartedAt = 0L
+    private var frames = 0L
+    private var dropped = 0L
+    private var rebuffers = 0L
+
+    /** Audio as the connection panel shows it. */
+    data class Stats(
+        val codec: String, val rate: Int, val channels: Int, val queueMs: Int, val levelMs: Int, val speed: Float,
+        val frames: Long, val dropped: Long, val underruns: Int, val rebuffers: Long, val muted: Boolean,
+    )
+
+    @Volatile var stats: Stats? = null
+        private set
+
+    private fun publish(queuedMs: Double, floor: Double) {
+        val t = track ?: return
+        stats = Stats(
+            codecKey.ifEmpty { "pcm" }, trackRate, trackChannels, queuedMs.toInt(), floor.toInt(), speed,
+            frames, dropped, t.underrunCount, rebuffers, muted,
+        )
+    }
 
     private fun ensureTrack(rate: Int, channels: Int): AudioTrack {
         track?.let { if (trackRate == rate && trackChannels == channels) return it }
@@ -223,8 +260,10 @@ class AudioPlayer {
         val t = AudioTrack.Builder()
             .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MOVIE).build())
             .setAudioFormat(AudioFormat.Builder().setSampleRate(rate).setChannelMask(mask).setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
-            .setBufferSizeInBytes(maxOf(min, rate * channels * 2 * 3 / 2)) // room for ~1.5 s; we keep far less queued
-            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+            .setBufferSizeInBytes(maxOf(min, rate * channels * 2 * 3)) // room for 3 s: a write past the end is lost
+            // Not the low-latency (fast mixer) path: we keep a few hundred ms queued anyway, and only a normal track
+            // can change its playback rate (how the queue is steered without dropping sound).
+            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_NONE)
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
         // A streaming track only starts once its whole buffer is full unless told otherwise: with a 1–2 s buffer
@@ -237,6 +276,8 @@ class AudioPlayer {
         t.write(lead, 0, lead.size, AudioTrack.WRITE_NON_BLOCKING)
         written = (lead.size / channels).toLong()
         t.play()
+        trackStartedAt = android.os.SystemClock.elapsedRealtime()
+        speed = 1f
         track = t
         trackRate = rate
         trackChannels = channels
@@ -246,8 +287,8 @@ class AudioPlayer {
     companion object {
         private const val TAG = "AudioPlayer"
         /** The least sound kept queued: covers the gaps between bursts. */
-        private const val MIN_AUDIO_MS = 200.0
-        private const val MAX_AUDIO_MS = 500.0
+        private const val MIN_AUDIO_MS = 300.0
+        private const val MAX_AUDIO_MS = 600.0
         private val SAMPLE_RATES = intArrayOf(96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350)
 
         private val ALAW = ShortArray(256) { i ->
