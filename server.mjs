@@ -21,6 +21,7 @@ import { codecsFromInit, allowInBandParameterSets } from "./lib/mp4-codecs.mjs";
 import { videoOnlyInit, videoOnlyFragment } from "./lib/fmp4-video-only.mjs";
 import { Playback } from "./lib/playback.mjs";
 import { streamContinuous, continuousRanges } from "./lib/continuous.mjs";
+import { installLensHook, applyLens, lensOf, isLensCamera, LENSES } from "./lib/lens.mjs";
 
 const ROOT = import.meta.dirname;
 const PUBLIC = path.join(ROOT, "public");
@@ -34,6 +35,9 @@ const logger = new ConsoleLogger(process.env.EUFY_LOG || "warn");
 const playback = new Playback(() => requireClient(), path.join(ROOT, ".playback-cache"), console, {
   stationOf: async (sn) => (await deviceRecord(sn)).stationSn,
 });
+// The S4's live start names its lens (see lib/lens.mjs): without it the camera keeps whichever lens it was last
+// asked for, and every view here expects both.
+installLensHook(console);
 
 // ---------------------------------------------------------------------------------------------
 // eufy client + login state machine
@@ -530,6 +534,8 @@ async function snapshot(sn, live) {
   // Cameras page refreshes its pictures.
   if (!live) throw httpError(404, "no stored snapshot on this camera");
   if (!cam.snapshotLive) throw httpError(404, "live snapshot not supported");
+  const rec = await deviceRecord(sn);
+  applyLens(rec, lensOf(rec)); // an S4 start names its lens (the current one, else both)
   const r = await cam.snapshotLive({ timeoutMs: 15000 });
   return r.jpeg;
 }
@@ -538,12 +544,13 @@ async function snapshot(sn, live) {
 // Live video: one WebSocket per viewer, fMP4 fragments as binary messages
 // ---------------------------------------------------------------------------------------------
 
-async function streamLive(ws, sn, { rawInit = false, keepAudio = false } = {}) {
+async function streamLive(ws, sn, { rawInit = false, keepAudio = false, lens = "both" } = {}) {
   const client = requireClient();
   const dev = await device(sn);
   if (ws.readyState !== ws.OPEN) return; // closed while the device was fetched: don't start a stream for nobody
   const cam = dev.camera?.();
   if (!cam?.recordFragments) throw new Error("this device has no live stream");
+  applyLens(await deviceRecord(sn), lens);
 
   const rec = cam.recordFragments({ fragmentSeconds: 0.5 });
   let closed = false;
@@ -603,12 +610,32 @@ function frameMessage(kind, flags, audioCodec, sourceTimestamp, data, wallMs = D
   return Buffer.concat([head, data]);
 }
 
-async function streamFrames(ws, sn) {
+async function streamFrames(ws, sn, { lens = "both" } = {}) {
   const client = requireClient();
   const dev = await device(sn);
   if (ws.readyState !== ws.OPEN) return; // closed while the device was fetched
   const cam = dev.camera?.();
   if (!cam?.live) throw new Error("this device has no live stream");
+  const rec = await deviceRecord(sn);
+  const lensCam = isLensCamera(rec);
+  applyLens(rec, lens);
+  // Both lenses on the S4: the start brings whichever single lens the camera was last left on, and the 6202 that
+  // follows the first frame turns it into the stacked picture ~0.35 s later. Hold the single-lens frames back until
+  // 2.5 s after the first frame (stacked ones pass meanwhile), so the picture doesn't jump from one layout to the
+  // other. (A viewer joining a stream already showing both gets its stacked keyframe at once.)
+  const holdForBoth = () => (lensCam && lensOf(rec) === "both" ? { until: null } : null);
+  let hold = holdForBoth();
+  // A lens change from the page while the stream runs: switched in place on the camera's stream.
+  ws.on("message", (m) => {
+    let j;
+    try {
+      j = JSON.parse(String(m));
+    } catch {
+      return;
+    }
+    if (j?.type !== "lens" || !lensCam || !LENSES.includes(j.lens)) return;
+    if (applyLens(rec, j.lens) !== "unchanged") hold = holdForBoth();
+  });
 
   const abort = new AbortController();
   let closed = false;
@@ -647,8 +674,31 @@ async function streamFrames(ws, sn) {
   };
 
   let first = true;
-  stream.on("video-config", (cfg) => send(ws, { type: "config", ...cfg }));
+  // The geometry comes from each keyframe's SPS (the SDK announces it ahead of the frame that carries it); it's
+  // passed on just before the first frame sent in it, so a held-back frame's size never reaches the page.
+  let cfg = null;
+  let sentCfg = "";
+  stream.on("video-config", (c) => (cfg = c));
   stream.on("video", (frame) => {
+    if (hold) {
+      // Within the window only stacked frames pass (a stale stacked keyframe can come ahead of the single-lens
+      // ones still running); after it, anything does. Each time frames were dropped, a keyframe comes first.
+      const now = Date.now();
+      hold.until ??= now + 2500;
+      const stacked = !!cfg && cfg.height > cfg.width * 0.9;
+      if (now < hold.until && !stacked) {
+        hold.needKey = true;
+        return;
+      }
+      if (hold.needKey !== false && !frame.keyframe) return;
+      hold.needKey = false;
+      if (now >= hold.until) hold = null;
+    }
+    const ck = cfg ? `${cfg.codec}/${cfg.width}x${cfg.height}` : "";
+    if (cfg && ck !== sentCfg) {
+      sentCfg = ck;
+      send(ws, { type: "config", ...cfg });
+    }
     if (first) {
       first = false;
       send(ws, { type: "first-frame", startupMs: Date.now() - t0 });
@@ -1046,12 +1096,15 @@ server.on("upgrade", (req, socket, head) => {
       });
       return;
     }
+    // S4 lens: both | wide | ptz | pip (wide main) | pipptz (PTZ main); other cameras ignore it.
+    const lens = LENSES.includes(url.searchParams.get("lens")) ? url.searchParams.get("lens") : "both";
     const run =
       url.searchParams.get("mode") === "frames"
-        ? streamFrames(ws, sn)
+        ? streamFrames(ws, sn, { lens })
         : streamLive(ws, sn, {
             rawInit: url.searchParams.get("raw") === "1",
             keepAudio: url.searchParams.get("audio") === "1",
+            lens,
           });
     run.catch((e) => {
       logger.warn(`[live ${sn}]`, errMsg(e));

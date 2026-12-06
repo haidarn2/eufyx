@@ -16,7 +16,19 @@ import { Timeline, pendingMessage } from "./timeline.js";
 /** A gap after the last saved 24/7 footage longer than this is a gap in the recording, not footage still being saved. */
 const PENDING_MAX_S = 15 * 60;
 const SPEEDS = [1, 2, 4, 8, 16];
+/** The crop of a stacked dual-lens frame (wide on top, PTZ below) for each lens shown. */
 const VIEW_BOX = { both: "none", wide: "inset(0 0 50% 0)", ptz: "inset(50% 0 0 0)" };
+/**
+ * The S4's lens choices. Live they're asked of the camera (one lens, picture-in-picture or both: see lib/lens.mjs);
+ * a recording is always both lenses stacked, cropped here (picture-in-picture shows both).
+ */
+const LENSES = ["both", "wide", "ptz", "pip", "pipptz"];
+/** Picture-in-picture with the wide lens main: the PTZ inset's box, fractions of the frame (the start's pip_cord). */
+const PIP_INSET = { x0: 0.65, y0: 0.65 };
+/** Ranges are polled this often near the live edge (the HomeBase pushes no updates; a query costs it ~300 ms). */
+const RANGE_POLL_MS = 30_000;
+/** "Near the live edge": the playhead within this of the last saved footage or of now. */
+const NEAR_EDGE_S = 600;
 const NV_OPTIONS = [[1, "Infrared"], [2, "Spotlight"], [0, "Off"]]; // the eufy app's names and order
 const NV_LABELS = { 0: "Off", 1: "Infrared", 2: "Spotlight", 3: "Infrared (always on)" };
 
@@ -135,7 +147,7 @@ export class Player {
     this.speed = SPEEDS.includes(Number(prefs.get("pb-speed", 1))) ? Number(prefs.get("pb-speed", 1)) : 1;
     this.muted = !!prefs.get("muted", false);
     this.lens = prefs.get(`view.${sn}`, "both");
-    if (!VIEW_BOX[this.lens]) this.lens = "both";
+    if (!LENSES.includes(this.lens)) this.lens = "both";
     // ("liveMode", not the old "mode" key: a value left over from the old page kept everyone in the soundless mode.)
     this.liveMode = lowLatencySupported && prefs.get("liveMode", "low-latency") !== "compatible" ? "low-latency" : "compatible";
     this.clipEnd = ["next", "loop", "stop"].includes(prefs.get("clip-end", "next")) ? prefs.get("clip-end", "next") : "next";
@@ -145,7 +157,6 @@ export class Player {
     this.build();
     this.frames = lowLatencySupported ? new FramePlayer(this.el.canvas) : null;
     this.mse = new LivePlayer(this.el.liveVideo);
-    if (this.frames) this.frames.view = this.lens;
     this.applyLens();
     this.bindMedia();
 
@@ -291,6 +302,7 @@ export class Player {
       f.onPosition = f.onFlush = f.onEnded = null;
       f.onFirstFrame = () => this.picture("live");
       f.onError = (msg) => this.liveRefused(msg);
+      f.liveLens = this.lens;
       f.start(this.sn);
       if (!this.muted) f.setMuted(false);
     } else {
@@ -298,8 +310,13 @@ export class Player {
       this.mse.onFirstFrame = () => this.picture("live");
       this.mse.onError = (msg) => this.liveRefused(msg);
       this.el.liveVideo.muted = this.muted;
-      this.mse.start(this.sn);
+      this.mse.start(this.sn, this.lens);
     }
+  }
+
+  /** A dual-lens camera (the S4): its lens can be chosen. */
+  get dualCam() {
+    return /^T8172/i.test(String(this.device?.model ?? "")) || this.isDual();
   }
 
   /** Live failed because the camera is switched off: show its recordings instead. */
@@ -425,6 +442,7 @@ export class Player {
     const hit = dayCache.get(key);
     const src = hit ?? prefill;
     this.ranges = src?.ranges ?? [];
+    this.rangesAt = hit?.at ?? 0; // how old they are (the live-edge poll reads them again when they're old)
     this.events = src?.events ?? [];
     if (!keepAdjacent) this.prevDay = this.nextDay = null;
     const done = () => {
@@ -440,6 +458,7 @@ export class Player {
       if (stale()) return;
       if (rg.status === "fulfilled") {
         this.ranges = rg.value;
+        this.rangesAt = Date.now();
         if (rg.value.length) learnContinuous(this.sn, true);
       }
       if (ev.status === "fulfilled") this.events = ev.value;
@@ -834,15 +853,40 @@ export class Player {
   }
 
   chooseLens(v) {
-    this.lens = VIEW_BOX[v] ? v : "both";
+    const prev = this.lens;
+    this.lens = LENSES.includes(v) ? v : "both";
     prefs.set(`view.${this.sn}`, this.lens);
     this.zoom.reset();
     this.applyLens();
+    if (this.lens === prev || this.tab !== "live" || !/^T8172/i.test(String(this.device?.model ?? ""))) return;
+    // Live on the S4: the camera is asked for the new lens on the running stream (switched in place: the picture
+    // on screen stays until the new one's first keyframe).
+    if (this.liveMode === "low-latency") this.frames.setLens(this.lens);
+    else if (this.onScreen === "live" || this.pending === "live") this.mse.start(this.sn, this.lens);
   }
+
+  /**
+   * The crop for a stacked frame (both lenses, one above the other): the lens chosen, or both for picture-in-picture
+   * (a recording, or a live start that still sends the stacked picture). A single-lens frame is shown whole.
+   */
+  cropView() {
+    return this.lens === "wide" || this.lens === "ptz" ? this.lens : "both";
+  }
+
   applyLens() {
-    if (this.frames) this.frames.view = this.lens;
-    this.el.liveVideo.style.objectViewBox = VIEW_BOX[this.lens];
-    this.el.clipVideo.style.objectViewBox = VIEW_BOX[this.lens];
+    if (this.frames) this.frames.view = this.cropView();
+    this.syncVideoCrop();
+  }
+
+  /** The video elements crop only a stacked frame (geometry decides, not the lens asked for). */
+  syncVideoCrop() {
+    for (const v of [this.el.liveVideo, this.el.clipVideo]) {
+      const box = v.videoWidth > 0 && v.videoHeight > v.videoWidth * 0.9 ? VIEW_BOX[this.cropView()] : "none";
+      if (v._box !== box) {
+        v._box = box;
+        v.style.objectViewBox = box;
+      }
+    }
   }
 
   chooseLiveMode(m) {
@@ -882,7 +926,9 @@ export class Player {
   watch() {
     // 24/7 playback that caught up with the end of what's saved: carry on into a newly saved file, or go live.
     this.catchTimer = setInterval(() => this.catchUp(), 500);
-    // Today: the saved ranges every 15 s, the events every minute; past midnight, live moves on to the new day.
+    // Today: the saved ranges every 30 s while the view is near the live edge (none further back: the HomeBase pushes
+    // no updates and each query costs it ~300 ms; coming back near the edge with older ranges reads them at once),
+    // the events every minute; past midnight, live moves on to the new day.
     let tick = 0;
     this.todayInterval = setInterval(async () => {
       tick++;
@@ -890,15 +936,15 @@ export class Player {
       if (this.tab === "live" && this.day !== todayIso()) return this.showToday();
       if (!this.isToday()) return;
       const d = this.day;
-      if (this.continuous || this.ranges.length) await this.refreshRanges();
-      if (tick % 4 === 0) {
+      if ((this.continuous || this.ranges.length) && this.nearLiveEdge() && Date.now() - (this.rangesAt ?? 0) >= RANGE_POLL_MS) await this.refreshRanges();
+      if (tick % 12 === 0) {
         const ev = await this.eventsOf(d).catch(() => null);
         if (ev && this.day === d && !this.loading && JSON.stringify(ev.map((e) => e.id)) !== JSON.stringify(this.events.map((e) => e.id))) {
           this.events = ev;
           dayCache.set(`${this.sn}|${d}`, { events: ev, ranges: this.ranges, at: Date.now() });
         }
       }
-    }, 15_000);
+    }, 5_000);
     // The tab in the background: stop streaming (battery, camera wake-ups, Wi-Fi) after a grace period.
     const vis = () => {
       clearTimeout(this.bgTimer);
@@ -940,8 +986,19 @@ export class Player {
     }
   }
 
+  /** Today, live or with the playhead within NEAR_EDGE_S of the last saved footage or of now. */
+  nearLiveEdge() {
+    if (!this.isToday()) return false;
+    if (this.tab === "live") return true;
+    const head = this.headSec();
+    if (head == null) return false;
+    const end = this.ranges.at(-1)?.[1];
+    return head >= this.nowSec() - NEAR_EDGE_S || (end != null && head >= end - NEAR_EDGE_S);
+  }
+
   async refreshRanges() {
     if (!this.isToday() || this.loading || !this.frames) return;
+    this.rangesAt = Date.now();
     const d = this.day;
     const from = this.dayStart(d);
     let r;
@@ -1451,9 +1508,11 @@ export class Player {
   /** Where the picture sits in the stage (contain): the pad and the hint keep inside its corner. */
   syncPictureBox() {
     const el = this.el;
+    this.syncVideoCrop();
     const m = this.zoom.visible();
     const iw = m.tagName === "CANVAS" ? m.width : m.videoWidth;
-    const ih = m.tagName === "CANVAS" ? m.height : m.videoHeight / (m === el.canvas || this.lens === "both" ? 1 : 2);
+    const stacked = m.tagName !== "CANVAS" && m.videoHeight > m.videoWidth * 0.9;
+    const ih = m.tagName === "CANVAS" ? m.height : m.videoHeight / (stacked && this.cropView() !== "both" ? 2 : 1);
     const w = el.stage.clientWidth;
     const hh = el.stage.clientHeight;
     let r = 0;
@@ -1571,7 +1630,7 @@ export class Player {
     this.menuAt = performance.now();
     const keepScroll = m.scrollTop;
     const d = this.device;
-    const dual = this.isDual();
+    const dual = this.dualCam;
     const seg = (opts, cur, onPick) =>
       h("div.seg", { role: "radiogroup" }, opts.map(([v, label]) => h("button", { type: "button", class: String(v) === String(cur) ? "on" : "", role: "radio", "aria-checked": String(String(v) === String(cur)), onclick: () => {
         onPick(v);
@@ -1579,7 +1638,12 @@ export class Player {
       } }, label)));
     const row = (label, content) => h("div.menu-row", h("div.menu-label", label), content);
     const kids = [];
-    if (dual) kids.push(row("Lens", seg([["both", "Both"], ["wide", "Wide"], ["ptz", "PTZ"]], this.lens, (v) => this.chooseLens(v))));
+    if (dual && this.tab === "live") {
+      // Live: asked of the camera. Picture-in-picture: one lens full, the other in a corner (main lens below).
+      const pip = this.lens === "pip" || this.lens === "pipptz";
+      kids.push(row("Lens", seg([["both", "Both"], ["wide", "Wide"], ["ptz", "PTZ"], ["pip", "PiP"]], pip ? "pip" : this.lens, (v) => this.chooseLens(v === "pip" && pip ? this.lens : v))));
+      if (pip) kids.push(row("PiP main", seg([["pip", "Wide"], ["pipptz", "PTZ"]], this.lens, (v) => this.chooseLens(v))));
+    } else if (dual) kids.push(row("Lens", seg([["both", "Both"], ["wide", "Wide"], ["ptz", "PTZ"]], this.cropView(), (v) => this.chooseLens(v))));
     if (this.tab === "playback" && this.timelineView && this.mode !== "clip") kids.push(row("Speed", seg(SPEEDS.map((s) => [s, `${s}×`]), this.speed, (v) => this.changeSpeed(Number(v)))));
     if (!this.timelineView) kids.push(row("When a clip ends", seg([["next", "Next"], ["loop", "Loop"], ["stop", "Stop"]], this.clipEnd, (v) => this.chooseClipEnd(v))));
     if (this.tab === "live" && dual && hasPtz(d)) {
@@ -1604,6 +1668,12 @@ export class Player {
     kids.push(h("div.menu-foot", `${plural(this.events.length, "event")} ${dayLabel(this.day).toLowerCase() === "today" ? "today" : `on ${dayLabel(this.day)}`}${cov ? ` · 24/7 ${(cov / 3600).toFixed(1)} h` : ""}`));
     m.replaceChildren(...kids);
     m.scrollTop = keepScroll;
+  }
+
+  /** The PTZ lens is in the picture: a stacked frame not cropped to the wide lens, or a live PTZ / PiP stream. */
+  ptzOnScreen() {
+    if (this.isDual()) return this.cropView() !== "wide";
+    return this.tab === "live" && ["ptz", "pip", "pipptz"].includes(this.lens);
   }
 
   isDual() {
@@ -1874,7 +1944,7 @@ class PtzPanel {
 
   sync(show) {
     setHidden(this.wrap, !show);
-    setHidden(this.p.el.pzRail, !(show && this.state && this.state.zoom !== false && this.p.lens !== "wide"));
+    setHidden(this.p.el.pzRail, !(show && this.state && this.state.zoom !== false && this.p.ptzOnScreen()));
     if (!show && this.isOpen) this.stopRepeat();
   }
 
@@ -2247,27 +2317,33 @@ class Aim {
 
   enabled() {
     const p = this.p;
-    return p.tab === "live" && hasPtz(p.device) && p.ptz?.aimOk && p.crosshair !== "OFF" && p.lens !== "ptz" && !!this.wideRect();
+    return p.tab === "live" && hasPtz(p.device) && p.ptz?.aimOk && p.crosshair !== "OFF" && !!this.wideRect();
   }
 
-  // The wide lens's on-screen rectangle, relative to the stage, or null when it isn't on screen.
+  /**
+   * The wide lens's on-screen rectangle, relative to the stage, or null when it isn't on screen as a whole picture.
+   * A stacked frame (both lenses): its top half, or all of it cropped to the wide lens. A single-lens live stream:
+   * the whole picture for the wide lens and for picture-in-picture with the wide lens main (the PTZ inset in its
+   * corner is refused by toWide); none for the PTZ lens, PTZ-main picture-in-picture, or "both" before the stacked
+   * picture has arrived (which lens it is isn't known then).
+   */
   wideRect() {
+    const p = this.p;
     const el = this.media();
-    const view = this.p.lens;
-    if (view === "ptz") return null;
+    const stacked = p.isDual();
+    const view = stacked ? p.cropView() : p.lens;
+    if (stacked ? view === "ptz" : view !== "wide" && view !== "pip") return null;
     let iw;
     let ih;
     if (el.tagName === "CANVAS") {
       iw = el.width;
       ih = el.height; // already cropped to the chosen lens
-      if (!this.p.frames?.frameW) return null;
+      if (!p.frames?.frameW) return null;
     } else {
       iw = el.videoWidth;
-      ih = el.videoHeight / (view === "both" ? 1 : 2);
+      ih = el.videoHeight / (stacked && view !== "both" ? 2 : 1);
     }
     if (!iw || !ih) return null;
-    const dual = view !== "both" || ih > iw * 0.9; // stacked frame (both lenses)
-    if (!dual) return null;
     // From the layout box and the zoom's own numbers, not getBoundingClientRect(): mid-way through a zoom
     // animation the DOM still reports the old box, and the crosshair would lag behind the picture.
     const zm = this.p.zoom;
@@ -2319,12 +2395,18 @@ class Aim {
     if (clamp) {
       x = Math.min(1, Math.max(0, x));
       y = Math.min(1, Math.max(0, y));
-    } else if (x < 0 || x > 1 || y < 0 || y > 1) return null;
+    } else if (x < 0 || x > 1 || y < 0 || y > 1 || this.inInset(x, y)) return null;
     return { x, y };
+  }
+
+  /** Picture-in-picture, wide main: (x, y) falls on the PTZ inset, not on the wide lens. */
+  inInset(x, y) {
+    return this.p.lens === "pip" && !this.p.isDual() && x >= PIP_INSET.x0 && y >= PIP_INSET.y0;
   }
 
   async go() {
     const { x, y } = this.pos;
+    if (this.inInset(x, y)) return this.p.showHint("That's the PTZ inset: aim at the wide picture around it");
     const pulse = this.el.querySelector(".aim-pulse");
     pulse?.classList.remove("go");
     void pulse?.offsetWidth;
