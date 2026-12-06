@@ -48,7 +48,7 @@ enum class CrosshairStyle(val label: String) {
     RING("Ring"), BRACKETS("Brackets"), CROSS("Cross"), RETICLE("Scope"), OFF("Off");
 
     companion object {
-        fun of(name: String?) = entries.firstOrNull { it.name == name } ?: RING
+        fun of(name: String?) = entries.firstOrNull { it.name == name } ?: BRACKETS
     }
 }
 

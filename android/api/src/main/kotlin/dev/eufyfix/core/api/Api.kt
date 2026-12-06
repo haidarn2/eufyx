@@ -229,6 +229,12 @@ interface EufyBackend : AutoCloseable {
     /** A station's cloud record and params for the HomeBase page (null when the backend can't tell). Read-only. */
     suspend fun stationDetails(sn: String): StationDetails? = null
 
+    /** A camera's (or any device's) own cloud record and params, for its details page; secrets left out. */
+    suspend fun deviceDetails(sn: String): StationDetails? = null
+
+    /** Rename a camera (the HomeBase passes the new name on to eufy's cloud). */
+    suspend fun renameDevice(sn: String, name: String): Unit = throw UnsupportedOperationException("renaming isn't available")
+
     /** A station's storage (eMMC / hard drive), asked over P2P (`fresh`: skip the 30 s cache). Read-only; null when not supported. */
     suspend fun storageInfo(sn: String, fresh: Boolean = false): StorageInfo? = null
 

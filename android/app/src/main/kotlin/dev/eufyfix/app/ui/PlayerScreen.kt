@@ -836,13 +836,6 @@ private fun MoreMenu(ctl: PlayerController, st: StreamPlayer.State, onAny: () ->
                 if (!ctl.timelineView) MenuRow("When a clip ends") {
                     Segmented(listOf("next" to "Next", "loop" to "Loop", "stop" to "Stop"), ctl.clipEnd, small = true) { ctl.chooseClipEnd(it); onAny() }
                 }
-                MenuRow("Timeline") {
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        for ((span, label) in listOf(86400f to "24h", 21600f to "6h", 3600f to "1h", 600f to "10m", 60f to "1m")) {
-                            Chip(label, kotlin.math.abs(ctl.span - span) < 1f, small = true) { ctl.span = span; onAny() }
-                        }
-                    }
-                }
                 if (ctl.tab == "live" && dual && ctl.device?.hasPtz == true) MenuRow("Aim crosshair") {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         for (s in CrosshairStyle.entries) CrosshairSwatch(s, ctl.crosshair == s) { ctl.chooseCrosshair(s); onAny() }

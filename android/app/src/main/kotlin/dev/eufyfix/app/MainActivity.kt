@@ -25,6 +25,8 @@ private sealed interface Screen {
     /** `back`: where closing the player returns (home, or the HomeBase page it was opened from). `at`: start playback there (unix s). */
     data class Player(val sn: String, val tab: String, val event: RecordedEvent?, val at: Long? = null, val back: Screen = Home, val record: String? = null) : Screen
     data class HomeBase(val sn: String) : Screen
+    /** A camera's page: everything known about it, and renaming it. */
+    data class Camera(val sn: String) : Screen
 }
 
 class MainActivity : ComponentActivity() {
@@ -124,6 +126,7 @@ class MainActivity : ComponentActivity() {
                             onOpen = { sn, t, ev ->
                                 when (t) {
                                     "homebase" -> screen = Screen.HomeBase(sn)
+                                    "details" -> screen = Screen.Camera(sn)
                                     // A card's Events button: the Events page, today, this camera only.
                                     "events" -> {
                                         model.eventsCamera = sn
@@ -152,6 +155,24 @@ class MainActivity : ComponentActivity() {
                             // Opened again later, it starts from the top.
                             onClose = { saved.removeState("homebase:${s.sn}"); screen = Screen.Home },
                             onOpenCamera = { cam, t -> screen = Screen.Player(cam, t, null, back = s) },
+                        )
+                    }
+                    is Screen.Camera -> saved.SaveableStateProvider("camera:${s.sn}") {
+                        dev.eufyfix.app.ui.CameraScreen(
+                            model, s.sn,
+                            onClose = { saved.removeState("camera:${s.sn}"); screen = Screen.Home },
+                            onOpen = { t ->
+                                when (t) {
+                                    "homebase" -> s.sn.let { cam -> model.home.value.cameras.firstOrNull { it.sn == cam }?.stationSn }?.let { screen = Screen.HomeBase(it) }
+                                    "events" -> {
+                                        model.eventsCamera = s.sn
+                                        model.loadEvents(java.time.LocalDate.now())
+                                        tab = "events"
+                                        screen = Screen.Home
+                                    }
+                                    else -> screen = Screen.Player(s.sn, t, null, back = s)
+                                }
+                            },
                         )
                     }
                 }

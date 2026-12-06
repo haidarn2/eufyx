@@ -676,7 +676,7 @@ internal class P2PSession(
         if (f.commandId == Cmd.VIDEO_FRAME || f.commandId == Cmd.AUDIO_FRAME || f.json != null) return null
         val padded = ((f.commandId == Cmd.SET_PAYLOAD || f.commandId == Cmd.CONTROL_PAYLOAD) && f.signCode == 0 && f.data.size == 132) ||
             // The camera on/off frame (1035) is answered the same way: the result code padded to 132 bytes.
-            (f.commandId == 1035 && f.data.size == 132)
+            ((f.commandId == 1035 || f.commandId == 1217) && f.data.size == 132)
         return if (f.data.size == 4 || padded) f.data.i32le(0) else null
     }
 

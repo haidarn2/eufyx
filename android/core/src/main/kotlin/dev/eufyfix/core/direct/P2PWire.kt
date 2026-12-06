@@ -200,6 +200,23 @@ internal object P2PWire {
         return body
     }
 
+    /**
+     * The rename body (SDK `buildDeviceNameBody`, cmd 1217 SET_DEVICE_NAME): `[u32 0][u8 channel][name, UTF-8, at
+     * most 127 bytes, padded to 128][account_id, ASCII, padded to 128]`, sent at signCode 8 on the station channel.
+     */
+    fun deviceNameBody(channel: Int, name: String, accountId: String): ByteArray {
+        require(accountId.isNotEmpty()) { "control command requires a non-empty account_id" }
+        val body = ByteArray(5 + 128 + 128)
+        body[4] = (channel and 0xff).toByte()
+        var n = name
+        while (n.toByteArray(Charsets.UTF_8).size > 127) n = n.dropLast(1)
+        val nb = n.toByteArray(Charsets.UTF_8)
+        System.arraycopy(nb, 0, body, 5, nb.size)
+        val a = accountId.take(128).toByteArray(Charsets.US_ASCII)
+        System.arraycopy(a, 0, body, 5 + 128, a.size)
+        return body
+    }
+
     fun ackPayload(dataType: Int, seq: Int): ByteArray = byteArrayOf(0xD1.toByte(), dataType.toByte(), 0, 1, (seq ushr 8).toByte(), seq.toByte())
 
     class FrameHeader(val commandId: Int, val bytesToRead: Int, val version: Int, val channel: Int, val signCode: Int, val type: Int)

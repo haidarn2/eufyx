@@ -493,7 +493,7 @@ private fun AllInfo(f: HbFacts, storage: StorageInfo?) {
 }
 
 @Composable
-private fun SubHead(text: String) {
+internal fun SubHead(text: String) {
     RowDivider()
     Text(text.uppercase(), color = C.muted, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.6.sp, modifier = Modifier.padding(start = 14.dp, top = 12.dp, bottom = 2.dp))
 }
@@ -503,14 +503,14 @@ private fun SubHead(text: String) {
 internal class Fact(val label: String, val value: String, val color: Color? = null)
 
 @Composable
-private fun Rows(rows: List<Fact>, mono: Boolean = false) {
+internal fun Rows(rows: List<Fact>, mono: Boolean = false) {
     Column(Modifier.padding(vertical = 4.dp)) {
         for (r in rows) InfoRow(r.label, r.value, r.color, mono)
     }
 }
 
 @Composable
-private fun InfoRow(label: String, value: String, color: Color? = null, mono: Boolean = false) {
+internal fun InfoRow(label: String, value: String, color: Color? = null, mono: Boolean = false) {
     // Long values (JSON) go under the label; short ones sit on the right.
     if (value.length > 42) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp)) {
@@ -526,7 +526,7 @@ private fun InfoRow(label: String, value: String, color: Color? = null, mono: Bo
 }
 
 @Composable
-private fun RowDivider() = Box(Modifier.fillMaxWidth().padding(horizontal = 14.dp).height(1.dp).background(C.line))
+internal fun RowDivider() = Box(Modifier.fillMaxWidth().padding(horizontal = 14.dp).height(1.dp).background(C.line))
 
 // ---- what the record and params say -----------------------------------------------------------------
 
@@ -608,7 +608,7 @@ internal class HbFacts(
     }
 }
 
-private fun modelName(model: String?): String? = when (model?.uppercase()?.take(5)) {
+internal fun modelName(model: String?): String? = when (model?.uppercase()?.take(5)) {
     "T8030" -> "HomeBase 3"
     "T8010" -> "HomeBase 2"
     "T8002" -> "HomeBase E"
@@ -630,7 +630,7 @@ private fun guardName(v: String): String = when (v.trim()) {
     else -> "Mode $v"
 }
 
-private fun yesNo(v: String, yes: String = "Yes", no: String = "No"): String = when (v.trim().lowercase()) {
+internal fun yesNo(v: String, yes: String = "Yes", no: String = "No"): String = when (v.trim().lowercase()) {
     "1", "true" -> yes
     "0", "false" -> no
     else -> v
@@ -639,7 +639,7 @@ private fun yesNo(v: String, yes: String = "Yes", no: String = "No"): String = w
 private val DATE = DateTimeFormatter.ofPattern("d MMM yyyy, HH:mm", Locale.getDefault())
 
 /** Epoch seconds (or ms) as a local date; other text as is. */
-private fun date(v: String): String {
+internal fun date(v: String): String {
     val n = v.trim().toLongOrNull() ?: return v
     if (n <= 0) return v
     val ms = if (n > 100_000_000_000L) n else n * 1000
@@ -670,7 +670,7 @@ private fun stageText(stage: String) = when (stage) {
     else -> "Not connected"
 }
 
-private fun pathName(p: String?) = when (p) { "LAN" -> "local network"; "direct" -> "internet, direct"; "relay" -> "eufy relay"; else -> "connecting" }
+internal fun pathName(p: String?) = when (p) { "LAN" -> "local network"; "direct" -> "internet, direct"; "relay" -> "eufy relay"; else -> "connecting" }
 
 /** "1a2b/ctl" → "Control", "3c4d/live" → "Live view · Front door" (the label starts with the serial's last 4). */
 private fun sessionName(label: String, attached: List<Device>): String {

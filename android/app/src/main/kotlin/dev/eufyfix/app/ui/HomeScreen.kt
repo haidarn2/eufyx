@@ -393,7 +393,13 @@ private fun CameraCard(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.size(7.dp).clip(CircleShape).background(when (state) { CameraState.ON -> C.ok; CameraState.OFF -> Color(0xFF59606E); CameraState.OFFLINE -> C.bad }))
                 Spacer(Modifier.width(8.dp))
-                Text(d.name, fontWeight = FontWeight.SemiBold, fontSize = 14.5.sp, color = C.text, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                // The name opens the camera's page (everything about it, and renaming it).
+                Box(Modifier.weight(1f)) {
+                    Text(
+                        d.name, fontWeight = FontWeight.SemiBold, fontSize = 14.5.sp, color = C.text, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.clip(RoundedCornerShape(6.dp)).clickable(onClickLabel = "Camera details") { onOpen("details") }.padding(vertical = 2.dp, horizontal = 2.dp),
+                    )
+                }
                 if (state == CameraState.OFFLINE) WifiBars(null)
                 else if (!off) d.wifiRssi?.takeIf { it > -100 }?.let { WifiBars(it) }
                 Spacer(Modifier.width(10.dp))
@@ -459,7 +465,7 @@ private fun Pill(a: CameraAction, label: Boolean, modifier: Modifier, onClick: (
 
 @Composable
 /** The signal meter: four bars, as many lit as the signal is strong; `null`: offline (no bars lit, and a cross). */
-private fun WifiBars(rssi: Int?) {
+internal fun WifiBars(rssi: Int?) {
     val bars = when { rssi == null -> 0; rssi >= -50 -> 4; rssi >= -60 -> 3; rssi >= -70 -> 2; else -> 1 }
     Canvas(Modifier.size(15.dp).then(if (rssi == null) Modifier.semantics { contentDescription = "Offline" } else Modifier)) {
         val w = size.width / 4
@@ -484,7 +490,7 @@ private fun WifiBars(rssi: Int?) {
 }
 
 @Composable
-private fun Battery(pct: Int) {
+internal fun Battery(pct: Int) {
     val color = if (pct <= 20) C.warn else C.muted
     Row(verticalAlignment = Alignment.CenterVertically) {
         Canvas(Modifier.size(width = 18.dp, height = 10.dp)) {

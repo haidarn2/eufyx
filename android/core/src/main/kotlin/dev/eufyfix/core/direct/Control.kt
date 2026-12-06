@@ -101,6 +101,22 @@ internal object Control {
         }
     }
 
+    private const val SET_DEVICE_NAME = 1217
+    private const val STATION_CHANNEL = 255
+
+    /**
+     * Rename a camera: SDK `SET_DEVICE_NAME` (1217), the 261-byte body at signCode 8 on the station channel (255);
+     * the HomeBase passes the name on to the cloud (no HTTP call). Only ever from the user's rename on the camera page.
+     */
+    suspend fun rename(b: DirectBackend, sn: String, name: String) {
+        val clean = name.trim()
+        require(clean.isNotEmpty()) { "the name can't be empty" }
+        val ch = b.cameraChannel(sn)
+        val s = b.controlSession(sn)
+        if (!s.hasLevel2Key && !s.awaitLevel2(8_000)) throw IllegalStateException("the HomeBase session isn't ready (no level-2 key)")
+        answered(s, SET_DEVICE_NAME, STATION_CHANNEL, 15_000) { s.sendRawLevel2(P2PWire.deviceNameBody(ch, clean, s.adminUserId), STATION_CHANNEL, SET_DEVICE_NAME) }
+    }
+
     /** Send, then wait for the result code of (commandId, channel); one retry on codes 1–20 (SDK `WRITE_ANSWER`). */
     private suspend fun answered(session: P2PSession, commandId: Int, channel: Int, timeoutMs: Long = 10_000, send: () -> Boolean) {
         for (attempt in 0..1) {

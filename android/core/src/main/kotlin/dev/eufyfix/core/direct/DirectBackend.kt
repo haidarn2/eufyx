@@ -69,7 +69,29 @@ class DirectBackend(
         }
     }
 
-    internal suspend fun deviceInfos(refresh: Boolean = false): List<DeviceInfo> = withPower(cloudInfos(refresh))
+    /** Renames the station confirmed, shown until the cloud list has them too (or 10 minutes pass). */
+    private class NameOverride(val name: String, val at: Long)
+    private val nameOverrides = java.util.concurrent.ConcurrentHashMap<String, NameOverride>()
+
+    private fun withNames(list: List<DeviceInfo>): List<DeviceInfo> {
+        if (nameOverrides.isEmpty()) return list
+        val now = System.currentTimeMillis()
+        return list.map { i ->
+            val o = nameOverrides[i.sn] ?: return@map i
+            if (i.device.name == o.name || now - o.at > 600_000L) { nameOverrides.remove(i.sn, o); i }
+            else DeviceInfo(i.device.copy(name = o.name), i.raw, i.stationSn, i.channel, i.p2pDid, i.adminUserId, i.params)
+        }
+    }
+
+    internal suspend fun deviceInfos(refresh: Boolean = false): List<DeviceInfo> = withNames(withPower(cloudInfos(refresh)))
+
+    override suspend fun deviceDetails(sn: String): dev.eufyfix.core.api.StationDetails = io { StationInfo.details(info(sn)) }
+
+    override suspend fun renameDevice(sn: String, name: String) = io {
+        Control.rename(this, sn, name)
+        nameOverrides[sn] = NameOverride(name.trim(), System.currentTimeMillis())
+        log("[control ${sn.takeLast(4)}] renamed")
+    }
 
     private suspend fun cloudInfos(refresh: Boolean): List<DeviceInfo> {
         if (!refresh && infos.isNotEmpty()) return infos

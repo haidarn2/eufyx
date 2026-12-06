@@ -446,6 +446,26 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Rename a camera: only ever from the user's rename on its page. `done(null)` once the HomeBase confirmed it. */
+    fun renameDevice(sn: String, name: String, done: (Throwable?) -> Unit) {
+        viewModelScope.launch {
+            val err = try {
+                backend.renameDevice(sn, name)
+                runCatching { updateDevices(backend.devices(refresh = false)) }
+                null
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.w("eufy-app", "renaming ${sn.takeLast(4)} failed: ${e.message ?: e}")
+                e
+            }
+            done(err)
+            // The cloud takes the new name in its own time: read the list again a little later.
+            delay(5_000)
+            runCatching { updateDevices(backend.devices(refresh = true)) }
+        }
+    }
+
     /** Take a new device list without the full refresh (no pictures, no loading state). */
     private suspend fun updateDevices(devices: List<Device>) {
         val sorted = devices.sortedBy { it.name.lowercase() }
@@ -653,8 +673,9 @@ class Settings(context: Context) {
 
     /** The PTZ aim crosshair's look (CrosshairStyle name). */
     var crosshair: String
-        get() = prefs.getString("crosshair", "RING") ?: "RING"
-        set(v) = prefs.edit().putString("crosshair", v).apply()
+        // (A new key: the default became Brackets, and this resets anyone still on the old default to it.)
+        get() = prefs.getString("crosshairStyle", "BRACKETS") ?: "BRACKETS"
+        set(v) = prefs.edit().putString("crosshairStyle", v).apply()
 
     /** The home screen's camera order (serial numbers), as arranged by dragging; empty = by name. */
     /** The country picked at the last sign-in (ISO 3166-1 alpha-2), preferred over a detected one next time. */
