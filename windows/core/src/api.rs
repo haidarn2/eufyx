@@ -167,6 +167,60 @@ pub enum PtzOp {
     Aim(f64, f64),
     /// Save the current position into slot `n` (0-based), overwriting it. Only ever on the user's explicit request.
     SavePreset(i32),
+    /// Delete preset slot `n` (0-based). Only ever on the user's confirmed request.
+    DeletePreset(i32),
+    /// Make preset `n` the home (default) position. The camera takes it from where it is parked: go there first.
+    SetHomePreset(i32),
+    /// How fast a step turns: 1 slow, 3 mid, 5 fast.
+    TurnSpeed(i32),
+    /// The PTZ follows a person it detects on its own (`ai_tracking_status`).
+    Tracking(bool),
+    /// The PTZ turns to whatever the wide (bullet) lens detects.
+    Linkage(bool),
+    /// Cruise through the saved presets on its own.
+    AutoCruise(bool),
+    /// Play the cruise route once (moves).
+    CruiseOnce,
+    /// A 360° look around (moves).
+    LookAround,
+    /// Return to the default angle after being idle.
+    DefaultAngle(bool),
+    /// How long the camera stays idle before it returns (seconds: 10, 20, 40, 60, 120 or 300).
+    DefaultAngleIdle(i32),
+}
+
+/// A saved PTZ position as the camera lists it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PtzPreset {
+    /// The slot, 0-based.
+    pub id: i32,
+    /// The slot holds a position.
+    pub enabled: bool,
+    /// The home position.
+    pub is_default: bool,
+    /// The optical zoom it was saved with (1–8).
+    pub zoom: i32,
+}
+
+/// PTZ settings as the camera reports them in its params (None: not reported; the app shows its own last value).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PtzSettings {
+    pub speed: Option<i32>,
+    pub tracking: Option<bool>,
+    pub linkage: Option<bool>,
+    pub auto_cruise: Option<bool>,
+    pub default_angle: Option<bool>,
+    pub idle_seconds: Option<i32>,
+}
+
+/// How a pan/tilt calibration ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Calibration {
+    /// The camera reported it done (`error_info` -503, eufy's "done").
+    pub done: bool,
+    /// The camera's `error_info`.
+    pub code: Option<i64>,
+    pub ms: u64,
 }
 
 #[derive(Clone, Debug)]

@@ -24,6 +24,12 @@
 //!     pub async fn storage_info(&self, sn: &str, fresh: bool) -> Result<Option<StorageInfo>>;
 //!     pub async fn rename_device(&self, sn: &str, name: &str) -> Result<()>;
 //!     pub async fn ptz(&self, sn: &str, op: PtzOp) -> Result<()>;
+//!     pub async fn ptz_presets(&self, sn: &str) -> Result<Vec<String>>;          // raw 6034 points
+//!     pub async fn ptz_preset_list(&self, sn: &str) -> Result<Vec<PtzPreset>>;
+//!     pub async fn go_to_preset(&self, sn: &str, preset: Option<i32>) -> Result<i32>; // preview 6035 + saved zoom
+//!     pub async fn preset_picture(&self, sn: &str, preset: i32) -> Result<Option<Picture>>; // 6097 read
+//!     pub async fn ptz_settings(&self, sn: &str) -> Result<PtzSettings>;          // from the camera's params
+//!     pub async fn calibrate_ptz(&self, sn: &str) -> Result<Calibration>;         // 6251, up to 70 s
 //!     pub async fn set_property(&self, sn: &str, name: &str, value: PropValue) -> Result<()>;
 //!     pub fn route(&self, sn: &str) -> Option<String>;
 //!     pub fn link_stats(&self, sn: &str) -> Option<LinkStats>;

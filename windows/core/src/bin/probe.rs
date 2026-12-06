@@ -2,7 +2,8 @@
 //!
 //! It resumes the session from the Node server's `.eufy-session.json` READ-ONLY (never written back) and only runs
 //! read-only operations: device list, connect, live, 24/7 ranges and playback, event lists / pictures / clips,
-//! storage info, the face roster. It never sends PTZ, power, rename or settings commands.
+//! storage info, the face roster, PTZ preset lists / preset pictures / PTZ settings as reported. It never sends PTZ
+//! moves or writes, power, rename or settings commands.
 //!
 //! Usage: eufy-probe <command> …   (EUFY_SESSION overrides the session file; EUFYX_LOG=0 silences the core log)
 //!   devices
@@ -16,6 +17,9 @@
 //!   event <sn> <eventId> [out]
 //!   storage <sn>
 //!   people <sn>
+//!   presets <sn>                         the PTZ preset list (read-only query 6034)
+//!   presetpic <sn> <id> [out.jpg]        a preset's picture (read-only query 6097)
+//!   ptzsettings <sn>                     PTZ settings from the camera's params (and which PTZ params it reports)
 //!   auth
 
 use std::io::Write;
@@ -342,6 +346,50 @@ fn main() {
             }
             b.close();
         }
-        _ => println!("commands: devices | connect <sn> [times] | live <sn> [secs] [repeat] [out] | ranges <sn> <from> <to> | playback <sn> <unixSec> [script] [out] | events <sn> <yyyy-MM-dd> | thumb <sn> [out.jpg] | evpic <sn> <id> [out.jpg] | event <sn> <id> [out] | storage <sn> | people <sn> | auth"),
+        "presets" => {
+            let sn = need(1, "sn");
+            let b = backend();
+            let _ = block(b.devices(false));
+            let t = Instant::now();
+            match block(b.ptz_preset_list(&sn)) {
+                Ok(list) => {
+                    println!("{} presets in {} ms", list.len(), t.elapsed().as_millis());
+                    for p in list { println!("  #{} enabled={} home={} zoom={}", p.id + 1, p.enabled, p.is_default, p.zoom); }
+                }
+                Err(e) => println!("presets failed: {e}"),
+            }
+            b.close();
+        }
+        "presetpic" => {
+            let sn = need(1, "sn");
+            let id: i32 = need(2, "id").parse().unwrap_or(0);
+            let out = arg(3);
+            let b = backend();
+            let _ = block(b.devices(false));
+            let t = Instant::now();
+            match block(b.preset_picture(&sn, id)) {
+                Ok(Some(p)) => {
+                    println!("preset #{} picture {} bytes in {} ms, jpeg={}", id + 1, p.jpeg.len(), t.elapsed().as_millis(), p.jpeg.starts_with(&[0xFF, 0xD8]));
+                    if let Some(o) = out { let _ = std::fs::write(o, &p.jpeg); }
+                }
+                Ok(None) => println!("no picture ({} ms)", t.elapsed().as_millis()),
+                Err(e) => println!("picture failed after {} ms: {e}", t.elapsed().as_millis()),
+            }
+            b.close();
+        }
+        "ptzsettings" => {
+            let sn = need(1, "sn");
+            let b = backend();
+            let _ = block(b.devices(false));
+            println!("{:?}", block(b.ptz_settings(&sn)));
+            if let Ok(Some(d)) = block(b.device_details(&sn)) {
+                println!("  params 6000-6599 reported: {:?}", d.params.iter().map(|p| p.id).filter(|i| (6000..6600).contains(i)).collect::<Vec<_>>());
+                for p in d.params.iter().filter(|p| [6015, 6016, 6017, 6031, 6037, 6093, 6094, 6099, 6210, 6211, 6212, 6242, 6474].contains(&p.id)) {
+                    println!("  param {} = {:?}", p.id, p.value.chars().take(60).collect::<String>());
+                }
+            }
+            b.close();
+        }
+        _ => println!("commands: devices | connect <sn> [times] | live <sn> [secs] [repeat] [out] | ranges <sn> <from> <to> | playback <sn> <unixSec> [script] [out] | events <sn> <yyyy-MM-dd> | thumb <sn> [out.jpg] | evpic <sn> <id> [out.jpg] | event <sn> <id> [out] | storage <sn> | people <sn> | presets <sn> | presetpic <sn> <id> [out.jpg] | ptzsettings <sn> | auth"),
     }
 }

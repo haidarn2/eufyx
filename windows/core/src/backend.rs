@@ -358,6 +358,31 @@ impl Backend {
         self.run(async move { control::go_to_preset(&c, &sn, preset).await }).await
     }
 
+    /// The camera's saved presets, parsed (read-only query). (Addition to the contract.)
+    pub async fn ptz_preset_list(&self, sn: &str) -> Result<Vec<PtzPreset>> {
+        let (c, sn) = (self.core.clone(), sn.to_string());
+        self.run(async move { control::preset_list(&c, &sn).await }).await
+    }
+
+    /// A preset's picture (1700 / 6097, read-only); None when the camera has none. (Addition to the contract.)
+    pub async fn preset_picture(&self, sn: &str, preset: i32) -> Result<Option<Picture>> {
+        let (c, sn) = (self.core.clone(), sn.to_string());
+        self.run(async move { control::preset_picture(&c, &sn, preset).await }).await
+    }
+
+    /// The PTZ settings the camera reports in its params (None: not reported). (Addition to the contract.)
+    pub async fn ptz_settings(&self, sn: &str) -> Result<PtzSettings> {
+        let (c, sn) = (self.core.clone(), sn.to_string());
+        self.run(async move { Ok(control::ptz_settings_of(&c.info(&sn).await?.params)) }).await
+    }
+
+    /// Calibrate the pan/tilt motors (the camera sweeps for up to a minute). Only on the user's confirmed request.
+    /// (Addition to the contract.)
+    pub async fn calibrate_ptz(&self, sn: &str) -> Result<Calibration> {
+        let (c, sn) = (self.core.clone(), sn.to_string());
+        self.run(async move { control::calibrate(&c, &sn).await }).await
+    }
+
     /// Change a device setting and wait until the station confirms it: `nightVision` (Int), `enabled` (Bool).
     pub async fn set_property(&self, sn: &str, name: &str, value: PropValue) -> Result<()> {
         let (c, sn, name) = (self.core.clone(), sn.to_string(), name.to_string());

@@ -10,6 +10,17 @@
 //!    enabled), then preview.
 //!  - aim: 1350 / 6475 `{func:1, id:0, x, y, w:0, h:0, camera_id:0}` on the wide lens, after server.mjs's measured
 //!    landing-error correction for the S4.
+//!  - preset delete 1700 / 6033 `{value}`; set home 1350 / 6242 `{index, settingstate:0}`; preset picture 1700 / 6097
+//!    `{value}` → notify `{data: base64 JPEG, index}` (read; eufy's GetPresetPositionPicParser).
+//!  - turn speed 1700 / 6015 `{value: 1|3|5}`; auto-tracking 1700 / 6016 `{value}`; bullet→PTZ linkage 1350 / 6474
+//!    `{enable}`; calibrate 1350 / 6251 `{res:0}` → notify 6251 with `error_info` -503 when done (server.mjs, all
+//!    hardware-verified there).
+//!  - auto-cruise 1700 / 6031 `{value}`; play the cruise route once 1700 / 6038 `{curise_type:9}`; 360° look-around
+//!    1700 / 6038 `{curise_type:10}`; return to the default angle 1700 / 6093 `{value}` and its idle time 1700 / 6094
+//!    `{value: seconds}` (research/eufy-app-features.md 3.5). Unverified on the S4: eufy's T8172 plugin registers no
+//!    default-angle or play-route parser (only the 360° look, the auto-cruise switch, presets, speed, tracking,
+//!    linkage and calibration), and the HomeBase arm of eufy's generic default-angle parsers sends SET_PAYLOAD
+//!    6211 / 6212 instead. The user tests them.
 //! Settings: `nightVision` → 1350 / 1277 `{channel, night_sion}` (or 1013 as an int pair when the camera reports 2002).
 //! On/off (`enabled`, see [`power_wire`]): 1350 / 6250 `{switch: 0 on | 1 off}` (S4), or the direct binary 1035 frame
 //! with value 0 on | 1 off (battery cameras). Each command waits for the station's result for (command id, channel).
@@ -18,7 +29,7 @@ use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::api::{Error, PropValue, PtzOp};
+use crate::api::{Calibration, Error, Picture, PropValue, PtzOp, PtzPreset, PtzSettings};
 use crate::backend::Core;
 use crate::cloud::CloudParam;
 use crate::json as j;
@@ -33,6 +44,21 @@ const PTZ_GO_ANYWHERE: i32 = 6475;
 const PTZ_PRESET_PIC: i32 = 6097;
 /// = "goto" on other cameras; on the S4 it STORES the slot. Only for an explicit SavePreset.
 const PTZ_PRESET_SAVE: i32 = 6032;
+const PTZ_PRESET_DELETE: i32 = 6033;
+const PTZ_SET_DEFAULT_POSITION: i32 = 6242;
+const PTZ_ROTATE_SPEED: i32 = 6015;
+const PTZ_TRACKING: i32 = 6016;
+const PTZ_LINKAGE: i32 = 6474;
+const PTZ_CALIBRATE: i32 = 6251;
+const PTZ_AUTO_CRUISE: i32 = 6031;
+/// SPAN_CRUISE_PREVIEW: `{curise_type}` 9 = play the cruise route once, 10 = 360° look-around.
+const PTZ_CRUISE_RUN: i32 = 6038;
+const PTZ_DEFAULT_ANGLE: i32 = 6093;
+const PTZ_DEFAULT_ANGLE_IDLE: i32 = 6094;
+/// The idle times eufy's app offers for the default-angle return (seconds).
+pub const IDLE_TIMES: [i32; 6] = [10, 20, 40, 60, 120, 300];
+/// CMD_NOTIFY_PAYLOAD: the station's JSON notifies `{cmd, payload}`.
+const NOTIFY_PAYLOAD: u16 = 1351;
 const NIGHT_VISION_TYPE: i32 = 1277;
 const IC_NIGHT_VISION_TYPE: u16 = 1013;
 /// CMD_DEVS_SWITCH: a disable bit (0 = on) on these cameras.
@@ -163,6 +189,69 @@ async fn control_query(core: &Arc<Core>, sn: &str, command_type: i32, data: Valu
     match tokio::time::timeout(Duration::from_secs(8), rx).await { Ok(Ok(v)) => Ok(v), _ => Err(Error::Timeout(format!("no answer to query {command_type}"))) }
 }
 
+/// A 6034 point → a preset: id = `index` | `id` | `value`; flags int or bool; zoom 1–8 (1 when absent).
+pub(crate) fn parse_preset(p: &Value) -> Option<PtzPreset> {
+    let flag = |k: &str| j::i(p.get(k)).unwrap_or(if j::b(p.get(k)) == Some(true) { 1 } else { 0 }) != 0;
+    let id = j::i(p.get("index").or(p.get("id")).or(p.get("value")))?;
+    Some(PtzPreset { id, enabled: flag("enable"), is_default: flag("isdefault"), zoom: j::i(p.get("zoom")).unwrap_or(1).clamp(1, 8) })
+}
+
+/// The camera's PTZ settings from its params; None for what it doesn't report.
+pub(crate) fn ptz_settings_of(params: &std::collections::BTreeMap<i32, String>) -> PtzSettings {
+    let num = |id: i32| params.get(&id).and_then(|v| {
+        let t = v.trim().trim_matches('"');
+        t.parse::<f64>().ok().filter(|f| f.is_finite()).map(|f| f as i64).or(match t { "true" => Some(1), "false" => Some(0), _ => None })
+    });
+    PtzSettings {
+        speed: num(PTZ_ROTATE_SPEED).map(|v| v as i32).filter(|v| (1..=5).contains(v)),
+        tracking: num(PTZ_TRACKING).map(|v| v != 0),
+        linkage: num(PTZ_LINKAGE).map(|v| v != 0),
+        auto_cruise: num(PTZ_AUTO_CRUISE).map(|v| v != 0),
+        default_angle: num(PTZ_DEFAULT_ANGLE).map(|v| v != 0),
+        idle_seconds: num(PTZ_DEFAULT_ANGLE_IDLE).map(|v| v as i32).filter(|v| *v > 0),
+    }
+}
+
+/// The camera's saved presets, parsed (read-only query).
+pub(crate) async fn preset_list(core: &Arc<Core>, sn: &str) -> Result<Vec<PtzPreset>, Error> {
+    Ok(presets(core, sn).await?.iter().filter_map(parse_preset).collect())
+}
+
+/// A preset's picture (read-only): 1700 / 6097 `{value}` answered by a notify `{data: base64 JPEG, index}`.
+pub(crate) async fn preset_picture(core: &Arc<Core>, sn: &str, id: i32) -> Result<Option<Picture>, Error> {
+    if !(0..=15).contains(&id) { return Err(Error::Other("preset must be 0–15".into())); }
+    let ch = core.camera_channel(sn).await?;
+    let s = core.control_session(sn).await?;
+    let (_g, rx) = s.listen_once(move |f| {
+        if j::i(f.j("cmd")) != Some(PTZ_PRESET_PIC) { return None; }
+        let p = f.j("payload").filter(|p| p.is_object())?;
+        // An answer for another slot (a picture asked just before) isn't this one's.
+        if let Some(ix) = j::i(p.get("index")) { if ix != id { return None; } }
+        Some(p.clone())
+    });
+    s.send_control(PTZ_PRESET_PIC, j::json!({"value": id}), ch);
+    let p = match tokio::time::timeout(Duration::from_secs(8), rx).await { Ok(Ok(v)) => v, _ => return Err(Error::Timeout(format!("no picture for preset {}", id + 1))) };
+    let Some(data) = j::sr(p.get("data")).filter(|d| !d.is_empty()) else { return Ok(None) };
+    Ok(crate::bytes::base64_lenient(data).filter(|b| !b.is_empty()).map(|jpeg| Picture { jpeg, taken_at: None }))
+}
+
+/// Calibrate the pan/tilt motors: 1350 / 6251 `{res:0}`; the camera sweeps (up to a minute) and reports on a notify
+/// for 6251, `error_info` -503 being eufy's "done" (server.mjs `ptzCalibrate`). Only on the user's confirmed request.
+pub(crate) async fn calibrate(core: &Arc<Core>, sn: &str) -> Result<Calibration, Error> {
+    let dev = core.info(sn).await?.device;
+    if !dev.has_ptz() { return Err(Error::Other(format!("{} has no pan/tilt", dev.name))); }
+    let ch = core.camera_channel(sn).await?;
+    let s = ready_session(core, sn).await?;
+    let t0 = std::time::Instant::now();
+    let (_g, rx) = s.listen_once(move |f| {
+        if f.command_id == NOTIFY_PAYLOAD && f.channel == ch && j::i(f.j("cmd")) == Some(PTZ_CALIBRATE) { f.j("payload").filter(|p| p.is_object()).cloned() } else { None }
+    });
+    if !s.send_control_level2(PTZ_CALIBRATE, ch, j::json!({"res": 0}), 0) { return Err(Error::Other("not connected to the HomeBase".into())); }
+    let p = match tokio::time::timeout(Duration::from_secs(70), rx).await { Ok(Ok(v)) => v, _ => return Err(Error::Timeout("no answer to the calibration".into())) };
+    let code = j::l(p.get("error_info"));
+    Ok(Calibration { done: code == Some(-503), code, ms: t0.elapsed().as_millis() as u64 })
+}
+
 /// The camera's saved PTZ presets (read-only query).
 pub(crate) async fn presets(core: &Arc<Core>, sn: &str) -> Result<Vec<Value>, Error> {
     Ok(j::arr(control_query(core, sn, PTZ_PRESET_QUERY, j::json!({"value": 0})).await?.get("points")).cloned().unwrap_or_default())
@@ -211,6 +300,28 @@ pub(crate) async fn ptz(core: &Arc<Core>, sn: &str, op: PtzOp) -> Result<(), Err
             if !(0..=15).contains(&preset) { return Err(Error::Other("preset must be 0–15".into())); }
             control1700(core, sn, PTZ_PRESET_PIC, j::json!({"value": preset})).await?;
             control1700(core, sn, PTZ_PRESET_SAVE, j::json!({"settingstate": 0, "value": preset})).await
+        }
+        PtzOp::DeletePreset(preset) => {
+            if !(0..=15).contains(&preset) { return Err(Error::Other("preset must be 0–15".into())); }
+            control1700(core, sn, PTZ_PRESET_DELETE, j::json!({"value": preset})).await
+        }
+        PtzOp::SetHomePreset(preset) => {
+            if !(0..=15).contains(&preset) { return Err(Error::Other("preset must be 0–15".into())); }
+            set_payload(core, sn, PTZ_SET_DEFAULT_POSITION, j::json!({"index": preset, "settingstate": 0}), 0, None).await
+        }
+        PtzOp::TurnSpeed(v) => {
+            if !(1..=5).contains(&v) { return Err(Error::Other("speed must be 1–5".into())); }
+            control1700(core, sn, PTZ_ROTATE_SPEED, j::json!({"value": v})).await
+        }
+        PtzOp::Tracking(on) => control1700(core, sn, PTZ_TRACKING, j::json!({"value": on as i32})).await,
+        PtzOp::Linkage(on) => set_payload(core, sn, PTZ_LINKAGE, j::json!({"enable": on as i32}), 0, None).await,
+        PtzOp::AutoCruise(on) => control1700(core, sn, PTZ_AUTO_CRUISE, j::json!({"value": on as i32})).await,
+        PtzOp::CruiseOnce => control1700(core, sn, PTZ_CRUISE_RUN, j::json!({"curise_type": 9})).await,
+        PtzOp::LookAround => control1700(core, sn, PTZ_CRUISE_RUN, j::json!({"curise_type": 10})).await,
+        PtzOp::DefaultAngle(on) => control1700(core, sn, PTZ_DEFAULT_ANGLE, j::json!({"value": on as i32})).await,
+        PtzOp::DefaultAngleIdle(secs) => {
+            if !IDLE_TIMES.contains(&secs) { return Err(Error::Other("idle time must be 10, 20, 40, 60, 120 or 300 s".into())); }
+            control1700(core, sn, PTZ_DEFAULT_ANGLE_IDLE, j::json!({"value": secs})).await
         }
         PtzOp::Aim(x, y) => {
             if !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) { return Err(Error::Other("x and y must be 0..1".into())); }
@@ -312,6 +423,33 @@ mod tests {
         assert_eq!(cloud_param("nightVision", &PropValue::Int(1), &old), None);
         assert_eq!(cloud_param("enabled", &PropValue::Bool(false), &s4), None);
         assert_eq!(cloud_param("rotationSpeed", &PropValue::Int(2), &s4), None);
+    }
+
+    #[test]
+    fn preset_points() {
+        let p = parse_preset(&j::json!({"index": 2, "enable": 1, "isdefault": true, "zoom": 12})).unwrap();
+        assert_eq!(p, PtzPreset { id: 2, enabled: true, is_default: true, zoom: 8 });
+        let p = parse_preset(&j::json!({"id": "3", "enable": false})).unwrap();
+        assert_eq!(p, PtzPreset { id: 3, enabled: false, is_default: false, zoom: 1 });
+        assert_eq!(parse_preset(&j::json!({"value": 0, "enable": true, "zoom": 0})).unwrap().zoom, 1);
+        assert!(parse_preset(&j::json!({"enable": 1})).is_none());
+    }
+
+    #[test]
+    fn ptz_settings_from_params() {
+        let mut p = std::collections::BTreeMap::new();
+        assert_eq!(ptz_settings_of(&p), PtzSettings::default());
+        p.insert(6015, "3".to_string());
+        p.insert(6016, "0".to_string());
+        p.insert(6474, "1".to_string());
+        p.insert(6031, "\"1\"".to_string());
+        p.insert(6093, "true".to_string());
+        p.insert(6094, "120".to_string());
+        assert_eq!(ptz_settings_of(&p), PtzSettings { speed: Some(3), tracking: Some(false), linkage: Some(true), auto_cruise: Some(true), default_angle: Some(true), idle_seconds: Some(120) });
+        p.insert(6015, "9".to_string());
+        p.insert(6094, "junk".to_string());
+        let s = ptz_settings_of(&p);
+        assert_eq!((s.speed, s.idle_seconds), (None, None));
     }
 
     #[test]
