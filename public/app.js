@@ -1,4 +1,4 @@
-// eufy-fix web UI — talks only to the local server (REST + two WebSockets).
+// eufyx web UI — talks only to the local server (REST + two WebSockets).
 
 import { Timeline, clock12, DAY } from "./timeline.js";
 
@@ -797,7 +797,7 @@ class FramePlayer {
     this.decoder = new VideoDecoder({
       output: (frame) => this.onDecoded(frame),
       error: (e) => {
-        console.warn("[eufy-fix] decoder error, resyncing at next keyframe", e);
+        console.warn("[eufyx] decoder error, resyncing at next keyframe", e);
         this.makeDecoder();
       },
     });
@@ -956,7 +956,7 @@ class FramePlayer {
           this.playPcm(pcm, ad.sampleRate);
           ad.close();
         },
-        error: (e) => console.warn("[eufy-fix] audio decoder error", e),
+        error: (e) => console.warn("[eufyx] audio decoder error", e),
       });
       this.audioDecoder.configure({ codec: "mp4a.40.2", sampleRate: 16000, numberOfChannels: 1 }); // ADTS in-band
     }

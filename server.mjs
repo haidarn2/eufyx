@@ -1,4 +1,4 @@
-// eufy-fix — a small self-hosted server that talks to eufy through @mega-yfue/eufy-sdk and serves
+// eufyx (eufy-fix) — a small self-hosted server that talks to eufy through @mega-yfue/eufy-sdk and serves
 // a web UI. The browser never talks to eufy directly: this process holds the session, keeps the
 // HomeBase P2P connection warm, and relays live video as fragmented MP4 over a WebSocket.
 
@@ -909,7 +909,7 @@ function jsonReplacer(_key, value) {
 // ---------------------------------------------------------------------------------------------
 
 server.listen(PORT, HOST, () => {
-  console.log(`eufy-fix running at http://${HOST === "0.0.0.0" ? "localhost" : HOST}:${PORT}`);
+  console.log(`eufyx running at http://${HOST === "0.0.0.0" ? "localhost" : HOST}:${PORT}`);
   if (HOST !== "127.0.0.1" && HOST !== "localhost") {
     console.warn("WARNING: listening beyond localhost with no authentication — anyone on your network can view your cameras.");
   }
