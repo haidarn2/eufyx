@@ -8,6 +8,7 @@ import dev.eufyfix.app.AppModel
 import dev.eufyfix.app.media.RealtimeSink
 import dev.eufyfix.app.media.StreamPlayer
 import dev.eufyfix.core.api.CameraState
+import dev.eufyfix.core.api.Lens
 import dev.eufyfix.core.api.MediaSink
 import dev.eufyfix.core.api.PtzOp
 import dev.eufyfix.core.api.StreamHandle
@@ -55,8 +56,11 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     /** The kind of stream on screen: "live" | "cont" | "clip" | null. */
     private var onScreen: String? = null
     private var switchSeq = 0
+    /** "both" | "wide" | "ptz" | "pip" | "pipptz" (see Lens): what the S4 sends live; recordings are cropped by it. */
     var lens by mutableStateOf(model.settings.lensView(sn))
         private set
+    /** A dual-lens camera (the S4): live takes the lens choice at the stream (see Lens). */
+    val dualLens: Boolean get() = device?.model?.startsWith("T8172") == true
     var muted by mutableStateOf(model.settings.muted)
         private set
     var message by mutableStateOf<String?>(null)
@@ -310,7 +314,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         }
     }
 
-    private fun openLive(sink: MediaSink) = model.backend.live(sn, sink, audio = true)
+    private fun openLive(sink: MediaSink) = model.backend.live(sn, sink, audio = true, lens = Lens.of(lens))
 
     private fun startLive() = direct("live") { player.play(open = ::openLive) }
 
@@ -466,8 +470,15 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     }
 
     fun chooseLens(v: String) {
+        if (v == lens) return
         lens = v
         model.settings.setLensView(sn, v)
+        // Live on the S4 the camera sends the lens chosen: a stream asking for the new one takes over, the picture
+        // on screen staying until it has its first one. (Recordings hold both lenses: just cropped differently.)
+        if (tab == "live" && dualLens && !backgrounded && pending == null) {
+            val st = player.state.value
+            if (onScreen == "live" && hasPicture(st)) liveHandover() else if (onScreen == "live") startLive()
+        }
     }
 
     /** The aim crosshair's look, and a counter that bumps each time an aim is sent (the crosshair pulses). */
@@ -678,6 +689,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
             val rgD = async { runCatching { rangesOf(d) } }
             val rg = rgD.await()
             ranges = rg.getOrDefault(emptyList())
+            if (rg.isSuccess) rangesAt = System.currentTimeMillis()
             if (ranges.isNotEmpty()) model.learnContinuous(sn, true)
             val ev = evD.await()
             events = ev.getOrDefault(emptyList())
@@ -863,8 +875,16 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
      * The timeline came to rest at `sec`: play from there. In a gap, the event there, else the next recording
      * after it (the previous one when nothing follows).
      */
-    fun seekNear(sec: Int) {
+    fun seekNear(sec: Int, rangesChecked: Boolean = false) {
         if (sec < 0 || sec >= DAY) return crossDay(sec)
+        // Past the end of what was saved when the ranges were last read, and that's a while ago (they're only
+        // polled near the live edge): read them first, so footage saved since plays instead of live or a gap.
+        if (!rangesChecked && isToday() && (continuous || ranges.isNotEmpty()) && System.currentTimeMillis() - rangesAt >= RANGE_POLL_MS &&
+            sec > (ranges.lastOrNull()?.second ?: 0)) {
+            val d = day
+            scope.launch { refreshRanges(); if (day == d) seekNear(sec, rangesChecked = true) }
+            return
+        }
         android.util.Log.d("eufy-app", "seekNear ${clock12(sec, seconds = true)} mode=$mode phase=${player.state.value.phase} covered=${covered(sec)}")
         if (isToday()) {
             // The live edge, or the stretch just before it that isn't saved yet: live (or, with the camera off,
@@ -1086,26 +1106,45 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     }
 
     /**
-     * Today: keep the timeline current while it's open: the saved 24/7 ranges every 30 s (the stretch still being
-     * saved shrinks as the HomeBase stores it), the events every minute (new ones appear as they're recorded).
-     * Past midnight, live moves on to the new day.
+     * Today: keep the timeline current while it's open. The HomeBase never announces newly saved 24/7 footage
+     * (research/probes-2.md §4: no pushed range updates), so the ranges are asked again every [RANGE_POLL_MS], but
+     * only while the view is at or near the live edge ([nearLiveEdge]), where the stretch still being saved is shown
+     * and shrinks a file (~5 min) at a time; further back nothing there changes, so the HomeBase isn't asked. Coming
+     * back near the edge with older ranges asks at once (within 5 s). The events every minute (new ones appear as
+     * they're recorded). Past midnight, live moves on to the new day.
      */
     private fun watchToday() = scope.launch {
-        var tick = 0
+        var eventsAt = System.currentTimeMillis()
         while (true) {
-            // Every 15 s (the saved stretch grows a file at a time, ~5 min each: catch each one soon after it lands).
-            kotlinx.coroutines.delay(15_000)
-            tick++
+            kotlinx.coroutines.delay(5_000)
             if (backgrounded || loading) continue
             if (tab == "live" && day != dev.eufyfix.core.api.HomeTime.today()) { showToday(); continue }
             if (!isToday()) continue
             val d = day
-            if (continuous || ranges.isNotEmpty()) refreshRanges()
-            if (tick % 4 == 0) {
+            val now = System.currentTimeMillis()
+            if ((continuous || ranges.isNotEmpty()) && now - rangesAt >= RANGE_POLL_MS && nearLiveEdge()) refreshRanges()
+            if (now - eventsAt >= 60_000) {
+                eventsAt = now
                 val ev = runCatching { model.backend.events(sn, d.toString(), fresh = true) }.getOrNull()
                 if (ev != null && day == d && !loading && ev != events) events = ev
             }
         }
+    }
+
+    /** When the shown day's 24/7 ranges were last read from the HomeBase. */
+    private var rangesAt = 0L
+
+    /**
+     * Today, and live or a playhead (or where a seek is headed) within [EDGE_WINDOW_S] of the end of the saved
+     * footage or of now: where the "still being saved" stretch is in view and newly saved files matter.
+     */
+    fun nearLiveEdge(): Boolean {
+        if (!isToday()) return false
+        if (tab == "live") return true
+        val st = player.state.value
+        val head = st.seekingTo?.let { ((it / 1000) - dayStartSec()).toInt() } ?: headSec(st) ?: return false
+        val edge = minOf(ranges.lastOrNull()?.second ?: nowSec(), nowSec())
+        return head >= edge - EDGE_WINDOW_S
     }
 
     /** Today: ask the HomeBase again what 24/7 footage it has saved (the stretch still being saved shrinks). */
@@ -1115,6 +1154,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         val from = dayStartSec(d)
         val rg = runCatching { model.backend.continuousRanges(sn, from, System.currentTimeMillis() / 1000) }.getOrNull() ?: return
         if (day != d || loading) return
+        rangesAt = System.currentTimeMillis()
         val fresh = rg.map { r -> Pair((r.startSec - from).toInt().coerceAtLeast(0), (r.endSec - from).toInt().coerceAtMost(DAY)) }.filter { it.second > it.first }
         if (fresh.isNotEmpty() && fresh != ranges) {
             val before = ranges.lastOrNull()?.second
@@ -1133,6 +1173,12 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         paused = false
     }
 }
+
+/** Near the live edge, the 24/7 ranges are read again this often (see watchToday). */
+private const val RANGE_POLL_MS = 30_000L
+
+/** "Near the live edge": within this many seconds of the end of the saved footage (or of now). */
+private const val EDGE_WINDOW_S = 10 * 60
 
 /** How long a switch between live and a recording may go without a picture before it's started afresh. */
 private const val SWITCH_TIMEOUT_MS = 10_000L

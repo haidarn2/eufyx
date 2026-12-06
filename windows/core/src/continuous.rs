@@ -7,14 +7,19 @@
 //!  - play: 1700 / 6001 `{play_type:0, cmd:0, begin_time, device_sn, file_path:"", play_speed, session_id:125, index:0,
 //!    sensor_id:0, key:null}`; it starts at the first keyframe at/after begin_time. Media arrives on channel 101: 1300
 //!    video (22-byte header, 6-byte epoch-ms stamp @14, clear Annex-B; units above 400 KiB in 409,600-byte pieces),
-//!    1301 audio (16-byte header + ADTS). Stop: 6001 `cmd:1` (`cmd:3` pauses but nothing resumes it).
+//!    1301 audio (16-byte header + ADTS).
+//!  - verbs (research/probes-2.md §3): `cmd:1` pauses the feed (no frame ~25 ms later); `cmd:2` with the open fields
+//!    repeated (`begin_time` unchanged) resumes it from the exact paused place, P-frames first, ~30 ms later; a new
+//!    `cmd:0` replaces the feed (a far seek: `cmd:1`, then `cmd:0` at the new time, ~1.3 s to its keyframe). `cmd:5`
+//!    (seek) is ignored by this firmware and never sent.
 //!  - `play_speed` is the feed rate: 1 ≈ 2× real time with audio; 2–4 every frame, no audio, ~300×; 8+ keyframes only.
 //!
 //! Frames are queued and released to the sink on the recording's clock × speed (an 8 ms tick on the "pb-tick"
 //! thread, which is where this stream's sink callbacks come from), so the sink sees playback in real time like live.
-//! When the queue runs far ahead the feed is cut at its last keyframe and stopped, and restarted when it runs low;
-//! speed/audio changes refeed from the next keyframe ahead; 45 s / 32 MB of released footage is kept for instant
-//! backward seeks, and up to 6 segments left by seeks are cached.
+//! When the queue runs far ahead (or the user paused with a few seconds queued) the feed is paused with `cmd:1` and
+//! resumed with `cmd:2` when it runs low (a resume that brings nothing in 3 s falls back to a `cmd:0` restart);
+//! speed/audio changes refeed (`cmd:0`) from the next keyframe ahead; 45 s / 32 MB of released footage is kept for
+//! instant backward seeks, and up to 6 segments left by seeks are cached.
 
 use serde_json::Value;
 use std::collections::HashMap;
@@ -58,6 +63,10 @@ const PRE_ROLL_S: i64 = 2;
 const CACHE_SEGMENTS: usize = 6;
 const CACHE_BYTES: usize = 24 * 1024 * 1024;
 const SEGMENT_BYTES: usize = 16 * 1024 * 1024;
+/// A resumed feed (`cmd:2`) that brings no video this long falls back to a restart (`cmd:0`).
+const RESUME_WATCH_MS: i64 = 3_000;
+/// The user paused: once this much is queued ahead, the feed pauses too.
+const USER_PAUSE_AHEAD_MS: i64 = 3_000;
 
 fn control(session: &P2PSession, channel: u8, command_type: i32, data: Value) -> Result<(), Error> {
     let json = j::json!({"commandType": command_type, "data": data}).to_string();
@@ -190,8 +199,14 @@ struct St {
     drop_audio: bool,
     configured: bool,
     last_codec: VideoCodec,
+    /// The feed rate of the feed asked for (running or paused); 0: none.
     feed: i32,
-    held_resume: Option<i64>,
+    /// The feed is paused (`cmd:1`): resumed with `cmd:2`.
+    feed_paused: bool,
+    /// When the last `cmd:2` went out, until its first video (the watchdog).
+    resume_sent_at: Option<i64>,
+    /// No feed: restart it (`cmd:0`) at this keyframe time when the queue runs low (after a seek into cached footage).
+    restart_at: Option<i64>,
     gate: Option<Gate>,
     last_frame_at: i64,
     awaiting_since: i64,
@@ -310,7 +325,7 @@ impl Player {
                 speed, want_audio: audio, user_paused: false, paused: false, step_one: false, queue: Vec::new(), history: Vec::new(),
                 history_bytes: 0, segments: Vec::new(), anchor_wall: 0, anchor_ts: 0, anchored: false, last_released: None,
                 last_queued_ts: i64::MIN, last_video_ts: None, drop_audio: false, configured: false, last_codec: VideoCodec::H264,
-                feed: 0, held_resume: None, gate: None, last_frame_at: 0, awaiting_since: t0, last_feed_at: 0, deferred_feed: None,
+                feed: 0, feed_paused: false, resume_sent_at: None, restart_at: None, gate: None, last_frame_at: 0, awaiting_since: t0, last_feed_at: 0, deferred_feed: None,
                 reasked: false, got_any: false, need_key: false, play_args: None, last_stop_at: 0, play_due_at: 0, refeed_pending: false,
                 stat_video: 0, stat_audio: 0, stat_feeds: 0, first_ms: None, assembler: AccessUnitAssembler::new(&[media::HB3_CHUNK]),
                 trace_any: false, trace_video: false, trace_rejected: 0,
@@ -338,13 +353,42 @@ impl Player {
         });
     }
 
-    /// Stop the HomeBase's feed (if one runs); true when a stop went out.
+    /// `cmd:1` (pause; the short form), stamped for the gap before the next play.
+    fn send_pause(&self, st: &mut St) {
+        st.last_stop_at = now_ms();
+        let _ = control(&self.session, self.channel, CMD_PLAY, j::json!({"cmd": 1, "play_type": 0, "device_sn": self.sn, "play_speed": 1, "session_id": 125, "sensor_id": 0}));
+    }
+
+    /// Stop the HomeBase's feed (if one runs); true when a stop went out. A paused feed needs none: the next `cmd:0`
+    /// replaces it.
     fn halt(&self, st: &mut St) -> bool {
         if st.feed == 0 { return false; }
         st.feed = 0;
-        st.last_stop_at = now_ms();
-        let _ = control(&self.session, self.channel, CMD_PLAY, j::json!({"cmd": 1, "play_type": 0, "device_sn": self.sn, "play_speed": 1, "session_id": 125, "sensor_id": 0}));
+        st.resume_sent_at = None;
+        if std::mem::take(&mut st.feed_paused) { return false; }
+        self.send_pause(st);
         true
+    }
+
+    /// Pause the running feed (`cmd:1`), keeping everything queued: it resumes from here with `cmd:2`.
+    fn pause_feed(&self, st: &mut St, why: &str) {
+        if st.feed == 0 || st.feed_paused { return; }
+        st.feed_paused = true;
+        st.resume_sent_at = None;
+        self.send_pause(st);
+        { (self.log)(&format!("{} feed paused ({why}, {} ms ahead)", self.tag, st.ahead())); }
+    }
+
+    /// Resume a paused feed: `cmd:2` with the open fields repeated. Its frames continue the queue (P-frames first).
+    fn resume_feed(&self, st: &mut St) {
+        let Some(mut a) = st.play_args.clone() else { return };
+        a["cmd"] = j::json!(2);
+        st.feed_paused = false;
+        let now = now_ms();
+        st.resume_sent_at = Some(now);
+        st.last_frame_at = now; // (the idle-end clock: the pause wasn't idleness)
+        let _ = control(&self.session, self.channel, CMD_PLAY, a);
+        { (self.log)(&format!("{} feed resumed ({} ms ahead)", self.tag, st.ahead())); }
     }
 
     fn send_play(&self, st: &mut St) {
@@ -367,7 +411,7 @@ impl Player {
         st.last_feed_at = now;
         st.reasked = false;
         let stopped = self.halt(st);
-        st.held_resume = None;
+        st.restart_at = None;
         st.feed = st.feed_for();
         st.stat_feeds += 1;
         st.gate = Some(Gate { from: from_ts, at: now_ms(), seek });
@@ -386,26 +430,33 @@ impl Player {
     }
 
     fn refeed(&self, st: &mut St) {
-        if st.gate.is_some() || (st.feed_for() == st.feed && st.held_resume.is_none()) { return; }
+        if st.gate.is_some() || (st.feed_for() == st.feed && st.restart_at.is_none()) { return; }
         let lead = st.last_released.map(|r| r + if st.feed_for() == 1 { 1500 } else { 300 }).unwrap_or(0);
         let resume = if let Some(k) = st.queue.iter().position(|i| i.key && i.ts >= lead) {
             let ts = st.queue[k].ts;
             st.queue.truncate(k);
             st.last_queued_ts = st.last_queued_video_ts();
             ts
-        } else if let Some(h) = st.held_resume { h } else if st.last_queued_ts > i64::MIN { st.last_queued_ts + 1 } else { return };
+        } else if let Some(h) = st.restart_at { h } else if st.last_queued_ts > i64::MIN { st.last_queued_ts + 1 } else { return };
         self.start_feed(st, resume, false);
     }
 
     fn throttle(&self, st: &mut St) {
-        // Far ahead in time, or (fast speeds of 4K footage) in memory: stop at a keyframe.
-        if st.held_resume.is_none() && st.feed != 0 && st.gate.is_none() && (st.ahead() > st.high_ms() || (st.ahead() > st.low_ms() && st.queue_bytes() > QUEUE_MAX_BYTES)) {
-            let Some(k) = st.cut_at_last_key() else { return };
-            self.halt(st);
-            st.held_resume = Some(k);
-        } else if let Some(h) = st.held_resume {
+        if let Some(h) = st.restart_at {
             if st.ahead() < st.low_ms() { self.start_feed(st, h, false); }
+            return;
         }
+        if st.feed == 0 { return; }
+        if st.feed_paused {
+            // Running low again: carry on from exactly where the feed paused (not while the user holds a pause).
+            if !st.user_paused && st.ahead() < st.low_ms() && now_ms() - st.last_stop_at >= STOP_GAP_MS { self.resume_feed(st); }
+            return;
+        }
+        // Only a feed that is answering (no seek waiting for its keyframe, no play still to go out) is paused.
+        if st.gate.is_some() || st.deferred_feed.is_some() || st.play_due_at != 0 { return; }
+        // Far ahead in time, or (fast speeds of 4K footage) in memory; or the user paused with a few seconds queued.
+        if st.ahead() > st.high_ms() || (st.ahead() > st.low_ms() && st.queue_bytes() > QUEUE_MAX_BYTES) { self.pause_feed(st, "far ahead"); }
+        else if st.user_paused && st.ahead() >= USER_PAUSE_AHEAD_MS { self.pause_feed(st, "user paused"); }
     }
 
     fn on_data(&self, f: &P2PFrame) {
@@ -428,7 +479,7 @@ impl Player {
             if st.gate.map(|g| vts >= g.from - 10_000 && vts <= g.from + NEAR_MS).unwrap_or(true) { st.got_any = true; }
         }
         if f.command_id != cmd::VIDEO_FRAME && f.command_id != cmd::AUDIO_FRAME { return; }
-        if st.held_resume.is_some() || st.feed == 0 || st.deferred_feed.is_some() { return; }
+        if st.restart_at.is_some() || st.feed == 0 || st.deferred_feed.is_some() { return; }
         if f.command_id == cmd::VIDEO_FRAME {
             if raw.len() < 22 { return; }
             let ts = ule_n(raw, 14, 6);
@@ -457,6 +508,9 @@ impl Player {
                 if accept {
                     if ts <= st.last_queued_ts { st.drop_audio = true; } // a duplicate from an old feed
                     else {
+                        if let Some(at) = st.resume_sent_at.take() {
+                            (self.log)(&format!("{} resumed: first frame {} ms after cmd:2 (key {})", self.tag, now_ms() - at, u.keyframe));
+                        }
                         st.drop_audio = false;
                         st.last_frame_at = now_ms();
                         st.last_queued_ts = ts;
@@ -501,6 +555,15 @@ impl Player {
                     if st.step_one && video { st.step_one = false; st.anchored = false; }
                 }
                 self.throttle(st);
+                if let Some(at) = st.resume_sent_at {
+                    if !st.feed_paused && now - at > RESUME_WATCH_MS {
+                        // The resume brought nothing: start the feed afresh after what's queued.
+                        st.resume_sent_at = None;
+                        let from = st.last_queued_video_ts();
+                        (self.log)(&format!("{} nothing {} ms after cmd:2: restarting the feed", self.tag, now - at));
+                        if from > i64::MIN { self.start_feed(st, from + 1, false); }
+                    }
+                }
                 if st.play_due_at != 0 && now >= st.play_due_at { self.send_play(st); }
                 if let Some(f) = st.deferred_feed {
                     if (st.got_any || now - st.last_feed_at >= REFEED_GAP_MS) && now - st.last_feed_at >= MIN_FEED_GAP_MS { st.deferred_feed = None; self.start_feed(st, f, true); }
@@ -557,7 +620,7 @@ impl Player {
                 // Continue from the HomeBase at the cached footage's last keyframe (seamless).
                 let resume = st.cut_at_last_key();
                 st.last_video_ts = st.queue.iter().rev().find(|i| i.video).map(|i| i.ts);
-                if resume.is_some() { st.held_resume = resume; }
+                if resume.is_some() { st.restart_at = resume; }
                 self.throttle(st);
             } else if in_buffer {
                 let k = k.unwrap();

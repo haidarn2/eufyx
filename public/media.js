@@ -62,7 +62,8 @@ export class FramePlayer {
   constructor(canvas) {
     this.canvas = canvas;
     this.ctx = canvas.getContext("2d");
-    this.view = "both"; // "both" | "wide" (top sensor) | "ptz" (bottom sensor)
+    this.view = "both"; // a stacked frame's crop: "both" | "wide" (top sensor) | "ptz" (bottom sensor)
+    this.liveLens = "both"; // live on the S4: the lens asked of the camera (see lib/lens.mjs)
     this.phase = "idle";
     this.error = null;
     // Hooks the owner sets: onState(), onFirstFrame(), onPosition(ms), onFlush(), onEnded(), onError(msg) → handled?
@@ -117,7 +118,7 @@ export class FramePlayer {
 
     const path = playback
       ? `/ws/playback?sn=${enc(sn)}&t=${Math.floor(playback.t)}&speed=${playback.speed ?? 1}&audio=${playback.audio ? 1 : 0}`
-      : `/ws/live?mode=frames&sn=${enc(sn)}`;
+      : `/ws/live?mode=frames&sn=${enc(sn)}&lens=${enc(this.liveLens ?? "both")}`;
     const ws = (this.ws = new WebSocket(wsUrl(path)));
     ws.binaryType = "arraybuffer";
     this.outbox = [];
@@ -226,6 +227,15 @@ export class FramePlayer {
         this.audioNext = 0;
       }
     }
+  }
+
+  /**
+   * Live on the S4: ask for another lens on the running stream (switched in place by the server; the picture on
+   * screen stays until the new layout's first keyframe, whose size comes in a config message). Kept for reconnects.
+   */
+  setLens(lens) {
+    this.liveLens = lens;
+    if (!this.playback) this.send({ type: "lens", lens });
   }
 
   setSpeed(v) {
@@ -566,7 +576,7 @@ export class LivePlayer {
     this.onState?.();
   }
 
-  start(sn) {
+  start(sn, lens = "both") {
     this.stop();
     this.t0 = performance.now();
     this.queue = [];
@@ -582,7 +592,7 @@ export class LivePlayer {
     this.video.playbackRate = 1;
     this.setPhase("connecting");
 
-    const ws = (this.ws = new WebSocket(wsUrl(`/ws/live?sn=${enc(sn)}`)));
+    const ws = (this.ws = new WebSocket(wsUrl(`/ws/live?sn=${enc(sn)}&lens=${enc(lens)}`)));
     ws.binaryType = "arraybuffer";
     ws.onmessage = (ev) => {
       if (this.ws !== ws) return;

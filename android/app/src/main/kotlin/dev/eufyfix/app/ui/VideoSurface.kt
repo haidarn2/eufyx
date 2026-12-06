@@ -65,7 +65,11 @@ fun VideoSurface(
     /** Filled with where the picture sits on screen, fitted and unzoomed (this view's pixels). */
     pictureRect: androidx.compose.runtime.MutableState<androidx.compose.ui.geometry.Rect?>? = null,
 ) {
-    val dual = videoW > 0 && videoH > videoW * 0.9f
+    // A stacked dual-lens frame is cropped by the lens chosen (picture-in-picture: both there); any other frame is
+    // shown whole (a one-lens or picture-in-picture stream: the camera already sent what was chosen). See LensView.
+    val dual = LensView.stacked(videoW, videoH)
+    val wholeLens = lens
+    @Suppress("NAME_SHADOWING") val lens = LensView.cropLens(lens)
     val shownH = if (dual && lens != "both") videoH / 2f else videoH.toFloat()
     val stackedAspect = if (videoW > 0 && videoH > 0) videoW / shownH else 16f / 9f
 
@@ -145,7 +149,9 @@ fun VideoSurface(
         }
         if (wideRect != null) {
             val wr = when {
-                !dual || lens == "ptz" -> null
+                // One lens / picture-in-picture: the whole picture, if the wide lens is the one (or the main one) sent.
+                !dual -> if (LensView.wideVisible(wholeLens, videoW, videoH)) androidx.compose.ui.geometry.Rect(px, py, px + pw, py + ph) else null
+                lens == "ptz" -> null
                 split -> androidx.compose.ui.geometry.Rect(px, py, px + pw / 2, py + ph) // wide on the left
                 lens == "both" -> androidx.compose.ui.geometry.Rect(px, py, px + pw, py + ph / 2) // wide on top
                 else -> androidx.compose.ui.geometry.Rect(px, py, px + pw, py + ph)

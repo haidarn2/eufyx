@@ -35,6 +35,9 @@ class CaptureSink(outBase0: String?) : MediaSink {
     val stamps = ArrayList<Long>()
     var maxUnit = 0
     var onVideoHook: ((Boolean, Long, Int, Int, ByteArray) -> Unit)? = null
+    /** Each change of picture size, in arrival order ("+ms WxH"). */
+    val sizeChanges = ArrayList<String>()
+    private var lastSize: String? = null
 
     @Synchronized
     override fun onVideo(codec: VideoCodec, keyframe: Boolean, timestampMs: Long, width: Int, height: Int, data: ByteArray) {
@@ -48,7 +51,9 @@ class CaptureSink(outBase0: String?) : MediaSink {
         bytes += data.size
         maxUnit = maxOf(maxUnit, data.size)
         this.codec = codec
-        sizes.merge("${width}x$height", 1, Int::plus)
+        val sz = "${width}x$height"
+        if (sizes.isEmpty() || lastSize != sz) { sizeChanges += "+${now - t0}ms ${sz}${if (keyframe) " key" else ""}"; lastSize = sz }
+        sizes.merge(sz, 1, Int::plus)
         if (firstTs == 0L) firstTs = timestampMs
         lastTs = timestampMs
         arrivals += now; stamps += timestampMs
@@ -86,6 +91,7 @@ class CaptureSink(outBase0: String?) : MediaSink {
         val tsSpan = lastTs - firstTs
         println("$what: elapsed ${elapsedMs} ms, first frame ${if (firstFrameAt > 0) firstFrameAt - t0 else -1} ms (first keyframe ${if (firstKeyAt > 0) firstKeyAt - t0 else -1} ms)")
         println("  video $video units ($keyframes key), ${"%.1f".format(fps)} fps by arrival, recorded span ${tsSpan} ms (${if (tsSpan > 0) "%.1f".format((video - 1) * 1000.0 / tsSpan) else "-"} fps by stamp), ${bytes / 1024} KiB, max unit ${maxUnit / 1024} KiB, max gap $maxGapMs ms")
+        if (span > 0) println("  ${bytes * 8 / span} kbit/s video (arrival span); size changes ${sizeChanges.take(8)}")
         println("  codec $codec sizes $sizes audio $audio ($audioCodec) flushes $flushes; first stamp ${firstTs} (now-${System.currentTimeMillis() - firstTs} ms)")
         println("  end: ${if (ended != null) "error ${ended!!.message}" else if (endedNormally) "normal" else "still open"}")
     }

@@ -119,7 +119,7 @@ fn main() {
         // The clip arrives as fast as it can; the recorder closes the file when the stream ends.
         b.event_playback(&sn, &args[1], Arc::new(Timed { rec: rec.clone(), t0, first: std::sync::Mutex::new((None, None)) }))
     } else {
-        let h = b.live(&sn, Arc::new(Timed { rec: rec.clone(), t0, first: std::sync::Mutex::new((None, None)) }), true);
+        let h = b.live(&sn, Arc::new(Timed { rec: rec.clone(), t0, first: std::sync::Mutex::new((None, None)) }), true, eufy_core::Lens::Both);
         std::thread::sleep(Duration::from_secs(secs));
         h.close();
         rec.stop();

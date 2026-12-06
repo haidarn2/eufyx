@@ -96,7 +96,7 @@ class MediaActions(private val ctl: PlayerController, context: Context) {
         if (shooting || r == null || st.width <= 0 || st.height <= 0) return fail("Snapshot", IllegalStateException("no picture yet"))
         shooting = true
         // A dual-lens camera's frame holds both lenses stacked: keep the one shown (wide on top, PTZ below).
-        val dual = st.height > st.width * 0.9f
+        val dual = LensView.stacked(st.width, st.height) // (a one-lens / PiP live picture is kept whole)
         val (t0, t1, h) = when {
             dual && ctl.lens == "wide" -> Triple(0.5f, 1f, st.height / 2)
             dual && ctl.lens == "ptz" -> Triple(0f, 0.5f, st.height / 2)

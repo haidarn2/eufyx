@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::NaiveDate;
-use eufy_core::{Backend, CameraState, Device, MediaSink, PropValue, PtzOp, RecordedEvent, StreamHandle};
+use eufy_core::{Backend, CameraState, Device, Lens, MediaSink, PropValue, PtzOp, RecordedEvent, StreamHandle};
 use eufy_media::{Phase, PlayerState, StreamPlayer};
 
 pub use crate::player_ui::PlayerScreen;
@@ -24,6 +24,12 @@ use crate::util::{self, clock12, day_label, now_ms, DAY};
 const SWITCH_TIMEOUT: Duration = Duration::from_secs(10);
 /// A gap after the last saved 24/7 footage longer than this is a gap in the recording, not footage being saved.
 pub const PENDING_MAX_S: i32 = 15 * 60;
+/// The today watcher's beat (events every 60 s; ranges see [RANGES_EVERY]).
+const TODAY_TICK: Duration = Duration::from_secs(5);
+/// The live-edge range poll: at most this often, and only near the live edge.
+const RANGES_EVERY: Duration = Duration::from_secs(30);
+/// "Near the live edge": within this of the end of the saved footage (seconds).
+const EDGE_NEAR_S: i32 = 10 * 60;
 
 pub fn pending_message(gap: i32) -> String { format!("Still being saved · ready in {}", if gap <= 120 { "about a minute" } else { "a few minutes" }) }
 
@@ -131,6 +137,8 @@ pub struct Controller {
     check_at: Instant,
     today_tick: Instant,
     today_ticks: u32,
+    /// When the 24/7 ranges were last asked for (the live-edge poll waits 30 s from it).
+    ranges_asked: Option<Instant>,
     catch_up_busy: bool,
     pub crosshair: String,
     pub aim_sent: u32,
@@ -228,8 +236,9 @@ impl Controller {
             clip_end_pending: None,
             last_phase: Phase::Idle,
             check_at: now,
-            today_tick: now + Duration::from_secs(15),
+            today_tick: now + TODAY_TICK,
             today_ticks: 0,
+            ranges_asked: None,
             catch_up_busy: false,
             crosshair: m.settings.crosshair(),
             aim_sent: 0,
@@ -426,17 +435,17 @@ impl Controller {
         if self.on_screen == Some("live") && st.handing_over {
             self.cancel_switch();
         } else if self.has_picture(&st) {
-            let (b, sn) = (self.backend.clone(), self.sn.clone());
-            self.switch_stream("live", 1, None, Box::new(move |sink| b.live(&sn, sink, true)));
+            let (b, sn, lens) = (self.backend.clone(), self.sn.clone(), self.live_lens());
+            self.switch_stream("live", 1, None, Box::new(move |sink| b.live(&sn, sink, true, lens)));
         } else {
             self.start_live();
         }
     }
 
     fn start_live(&mut self) {
-        let (b, sn) = (self.backend.clone(), self.sn.clone());
+        let (b, sn, lens) = (self.backend.clone(), self.sn.clone(), self.live_lens());
         self.direct("live");
-        self.player.play(1, None, move |sink| b.live(&sn, sink, true));
+        self.player.play(1, None, move |sink| b.live(&sn, sink, true, lens));
     }
 
     /// A fresh live stream taking over (a stall): the picture stays meanwhile.
@@ -444,8 +453,8 @@ impl Controller {
         self.switch_seq += 1;
         self.pending = None;
         self.on_screen = Some("live");
-        let (b, sn) = (self.backend.clone(), self.sn.clone());
-        self.player.handover(None, None, None, move |sink| b.live(&sn, sink, true));
+        let (b, sn, lens) = (self.backend.clone(), self.sn.clone(), self.live_lens());
+        self.player.handover(None, None, None, move |sink| b.live(&sn, sink, true, lens));
     }
 
     fn has_picture(&self, st: &PlayerState) -> bool { self.on_screen.is_some() && st.width > 0 && matches!(st.phase, Phase::Playing | Phase::Ended) }
@@ -528,9 +537,27 @@ impl Controller {
         self.player.set_audio(!self.muted);
     }
 
+    /// A dual-lens camera whose live stream takes a lens (the S4).
+    pub fn dual_lens(&self) -> bool { self.device.as_ref().map(|d| d.model.starts_with("T8172")).unwrap_or(false) }
+
+    /// The lens live asks the camera for (ignored by cameras other than the S4).
+    fn live_lens(&self) -> Lens { Lens::from_id(&self.lens) }
+
+    /// Live on the S4 the lens is the stream's: a new choice restarts it (make before break: the picture on screen
+    /// stays until the new one's first frame). Recordings hold both lenses; there it's only which part is shown.
     pub fn choose_lens(&mut self, m: &mut Model, v: &str) {
+        let changed = self.lens != v;
         self.lens = v.to_string();
         m.settings.set_lens(&self.sn, v);
+        if !changed || self.tab != "live" || !self.dual_lens() || self.backgrounded || self.on_screen != Some("live") {
+            return;
+        }
+        let st = self.state();
+        if self.has_picture(&st) || st.handing_over {
+            self.live_handover();
+        } else if self.pending.is_none() {
+            self.start_live();
+        }
     }
 
     pub fn choose_crosshair(&mut self, m: &mut Model, v: &str) {
@@ -715,6 +742,7 @@ impl Controller {
 
     fn load_day(&mut self, prefill: Option<DaySpan>, keep_adjacent: bool) {
         self.load_job.cancel();
+        self.ranges_asked = Some(Instant::now());
         self.today_wait = None;
         self.waiting_for_event = false;
         let d = self.day;
@@ -1098,6 +1126,7 @@ impl Controller {
             return;
         }
         let (b, sn, tx, d) = (self.backend.clone(), self.sn.clone(), self.tx.clone(), self.day);
+        self.ranges_asked = Some(Instant::now());
         if then != RangesThen::Nothing {
             self.catch_up_busy = true;
         }
@@ -1300,7 +1329,7 @@ impl Controller {
             self.watch_catch_up(m, &st);
         }
         if now >= self.today_tick {
-            self.today_tick = now + Duration::from_secs(15);
+            self.today_tick = now + TODAY_TICK;
             self.today_ticks += 1;
             self.watch_today();
         }
@@ -1426,7 +1455,25 @@ impl Controller {
         }
     }
 
-    /// Today: keep the timeline current (ranges every 15 s, events every minute); past midnight live moves on.
+    /// At (or near) the live edge, today: live, or the recording within 10 minutes of the end of what's saved (or of
+    /// now). Only there does the "still being saved" stretch matter enough to keep asking the HomeBase for ranges.
+    fn near_live_edge(&self) -> bool {
+        if !self.is_today() {
+            return false;
+        }
+        if self.tab == "live" {
+            return true;
+        }
+        let st = self.state();
+        let now = self.now_sec(now_ms());
+        let Some(head) = st.seeking_to.map(|s| ((s / 1000) - self.day_start_sec()) as i32).or_else(|| self.head_sec(&st)) else { return false };
+        let end = self.ranges.last().map(|r| r.1).unwrap_or(now).min(now);
+        head >= end - EDGE_NEAR_S
+    }
+
+    /// Today: keep the timeline current: the 24/7 ranges every 30 s while the view is at or near the live edge (the
+    /// HomeBase pushes no range updates; far back, or on another day, nothing is polled, and coming near the edge
+    /// again asks at once), the events every minute; past midnight live moves on.
     fn watch_today(&mut self) {
         if self.backgrounded || self.loading {
             return;
@@ -1437,10 +1484,10 @@ impl Controller {
         if !self.is_today() {
             return;
         }
-        if self.continuous || !self.ranges.is_empty() {
+        if (self.continuous || !self.ranges.is_empty()) && self.near_live_edge() && self.ranges_asked.map(|t| t.elapsed() >= RANGES_EVERY).unwrap_or(true) {
             self.refresh_ranges(RangesThen::Nothing);
         }
-        if self.today_ticks % 4 == 0 {
+        if self.today_ticks % (60 / TODAY_TICK.as_secs() as u32) == 0 {
             let (b, sn, tx, d) = (self.backend.clone(), self.sn.clone(), self.tx.clone(), self.day);
             rt::spawn(async move {
                 if let Ok(events) = b.events(&sn, &util::day_string(d), true).await {

@@ -102,7 +102,7 @@ private class Tile(val sn: String, private val model: AppModel) {
     fun start() {
         if (running) return
         running = true
-        player.play { sink -> model.backend.live(sn, sink, audio = false) }
+        player.play { sink -> model.backend.live(sn, sink, audio = false, lens = dev.eufyfix.core.api.Lens.of(model.settings.lensView(sn))) }
     }
 
     fun stop() {
@@ -117,7 +117,7 @@ private class Tile(val sn: String, private val model: AppModel) {
         while (retries.isNotEmpty() && now - retries.first() > 60_000) retries.removeFirst()
         if (retries.size >= 3) return false
         retries.addLast(now)
-        player.play { sink -> model.backend.live(sn, sink, audio = false) }
+        player.play { sink -> model.backend.live(sn, sink, audio = false, lens = dev.eufyfix.core.api.Lens.of(model.settings.lensView(sn))) }
         return true
     }
 

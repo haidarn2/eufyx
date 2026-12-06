@@ -250,10 +250,34 @@ data class PtzSettings(
 /** How a pan/tilt calibration went: `done` = the camera reported it finished; `code` its result; `ms` how long. */
 data class Calibration(val done: Boolean, val code: Int?, val ms: Long)
 
+/**
+ * What a dual-lens camera (the S4, T8172) sends live. The camera remembers the last choice for starts that don't
+ * say, so every S4 start says. Other cameras ignore it. Ids are what the app stores.
+ *  - BOTH: both lenses stacked (wide over PTZ, e.g. 1280×1440), the app crops or lays them out;
+ *  - WIDE / PTZ: that lens alone (1280×720), the cheapest picture;
+ *  - PIP_WIDE: the wide lens with the PTZ lens inset in its bottom-right corner ([PIP_INSET], thousandths);
+ *  - PIP_PTZ: the PTZ lens with the wide lens inset top-left.
+ */
+enum class Lens(val id: String) {
+    BOTH("both"), WIDE("wide"), PTZ("ptz"), PIP_WIDE("pip"), PIP_PTZ("pipptz");
+
+    /** The wide lens fills the frame (a single-lens or PiP picture, not the stacked one). */
+    val wideMain: Boolean get() = this == WIDE || this == PIP_WIDE
+    /** The PTZ lens is somewhere in a non-stacked picture. */
+    val showsPtz: Boolean get() = this == PTZ || this == PIP_WIDE || this == PIP_PTZ
+
+    companion object {
+        fun of(id: String?): Lens = entries.firstOrNull { it.id == id } ?: BOTH
+        /** Where PIP_WIDE puts the PTZ lens: x0, y0, x1, y1 as fractions of the frame. */
+        val PIP_INSET = floatArrayOf(0.65f, 0.65f, 1f, 1f)
+    }
+}
+
 interface EufyBackend : AutoCloseable {
     suspend fun devices(refresh: Boolean = false): List<Device>
 
-    fun live(sn: String, sink: MediaSink, audio: Boolean = true): StreamHandle
+    /** `lens`: what a dual-lens camera sends (see [Lens]); other cameras ignore it. */
+    fun live(sn: String, sink: MediaSink, audio: Boolean = true, lens: Lens = Lens.BOTH): StreamHandle
 
     /** 24/7 footage from `beginSec` (unix seconds). */
     fun playback(sn: String, beginSec: Long, sink: MediaSink, speed: Int = 1, audio: Boolean = true): StreamHandle
