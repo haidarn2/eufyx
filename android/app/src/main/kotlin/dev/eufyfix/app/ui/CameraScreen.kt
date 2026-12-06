@@ -73,8 +73,8 @@ import dev.eufyfix.core.api.StationDetails
 
 /**
  * A camera's page (tap its name on the home card): the picture, what state it's in, how it's connected, its
- * hardware and firmware, every reading and setting the cloud and the HomeBase report, and renaming it. Everything
- * else on the page is read-only.
+ * hardware and firmware, every reading and setting the cloud and the HomeBase report, renaming it, and its settings,
+ * notification snooze and (S4) Wi-Fi signal test ([CameraSettingsSections]). Everything else on the page is read-only.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -150,11 +150,14 @@ fun CameraScreen(model: AppModel, sn: String, onClose: () -> Unit, onOpen: (Stri
                     }
                 }
 
+                // Detection · Recording · Indicators · Notifications (+ snooze) and the S4's signal test: changeable.
+                DisableSelection { CameraSettingsSections(model, sn, reload) }
+
                 if (facts.hardware.isNotEmpty()) Section("Hardware and firmware") { Rows(facts.hardware) }
                 if (facts.readings.isNotEmpty()) Section("Readings and settings") { Rows(facts.readings) }
                 Section("All info") { CamAllInfo(facts) }
                 Text(
-                    "Only the name can be changed here; everything else shows what the camera, the HomeBase and the eufy cloud report.",
+                    "The name and the settings above can be changed here; the rest shows what the camera, the HomeBase and the eufy cloud report.",
                     color = C.muted, fontSize = 12.sp, modifier = Modifier.padding(start = 6.dp, top = 14.dp),
                 )
             }

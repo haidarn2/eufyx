@@ -302,6 +302,7 @@ fun HomeScreen(model: AppModel, onOpen: (sn: String, tab: String, event: Recorde
                         onOpen = { tab -> onOpen(d.sn, tab, null) },
                         powerPending = model.powerPending[d.sn],
                         onPower = { on, done -> model.setPower(d.sn, on, done) },
+                        snooze = { SnoozeButton(model, d.sn) },
                     )
                 }
             }
@@ -344,6 +345,7 @@ private val grayscale = ColorFilter.colorMatrix(ColorMatrix().apply { setToSatur
 private fun CameraCard(
     d: Device, pic: CardPicture?, noPicture: Boolean, continuous: Boolean, onOpen: (String) -> Unit,
     powerPending: Boolean?, onPower: (Boolean, (Throwable?) -> Unit) -> Unit,
+    snooze: @Composable () -> Unit = {},
 ) {
     val state = d.state
     val off = state != CameraState.ON
@@ -402,6 +404,8 @@ private fun CameraCard(
                         modifier = Modifier.clip(RoundedCornerShape(6.dp)).clickable(onClickLabel = "Camera details") { onOpen("details") }.padding(vertical = 2.dp, horizontal = 2.dp),
                     )
                 }
+                // Snooze this camera's notifications (a bell; struck through while snoozed).
+                if (state != CameraState.OFFLINE) { snooze(); Spacer(Modifier.width(4.dp)) }
                 if (state == CameraState.OFFLINE) WifiBars(null)
                 else if (!off) d.wifiRssi?.takeIf { it > -100 }?.let { WifiBars(it) }
                 Spacer(Modifier.width(10.dp))
