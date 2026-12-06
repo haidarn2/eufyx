@@ -66,6 +66,9 @@ val LIVE_RED = Color(0xFFFF3B30)
  * Today its right end is now, the live edge: coming to rest there (or in the stretch just before it that the
  * HomeBase hasn't saved yet, drawn hatched) goes live, and while live the playhead rides the edge.
  */
+/** One day's 24/7 footage and events, in seconds of that day. */
+data class DaySpan(val ranges: List<Pair<Int, Int>>, val events: List<RecordedEvent>)
+
 @Composable
 fun Timeline(
     ranges: List<Pair<Int, Int>>,
@@ -87,13 +90,27 @@ fun Timeline(
      * this instead of [onSeek] (`band`: it came to rest in that stretch, rather than at the edge).
      */
     onLive: ((band: Boolean) -> Unit)? = null,
+    /**
+     * The days either side, so the timeline scrolls on past midnight: their 24/7 footage and events (seconds of
+     * their own day), or null while not loaded (still drawn as an empty day). No `next` for today.
+     */
+    prev: DaySpan? = null,
+    next: DaySpan? = null,
+    /** Whether there's a day after this one (not for today). */
+    hasNext: Boolean = false,
+    /** The day shown (epoch day): when it changes (scrolled into the next one), the view stays on the same moment. */
+    dayKey: Long = 0,
+    /** Labels for the days either side, drawn at midnight. */
+    prevLabel: String = "",
+    nextLabel: String = "",
 ) {
     val text = rememberTextMeasurer()
     val scope = rememberCoroutineScope()
     val touchSlop = LocalViewConfiguration.current.touchSlop
     val snapPx = with(LocalDensity.current) { 14.dp.toPx() }
     val spanNow by rememberUpdatedState(span)
-    val maxSec by rememberUpdatedState((nowSec ?: DAY).toFloat().coerceIn(0f, DAY.toFloat()))
+    // From the start of the day before to now (today), or to the end of the day after.
+    val maxSec by rememberUpdatedState(if (nowSec != null) nowSec.toFloat().coerceIn(0f, DAY.toFloat()) else if (hasNext) 2f * DAY else DAY.toFloat())
     val seek by rememberUpdatedState(onSeek)
     val now by rememberUpdatedState(nowSec)
     val pending by rememberUpdatedState(pendingFrom)
@@ -107,7 +124,15 @@ fun Timeline(
     var motion by remember { mutableStateOf<Job?>(null) }
     var gestures by remember { mutableIntStateOf(0) }
 
-    fun clamp(v: Float) = v.coerceIn(0f, maxSec)
+    fun clamp(v: Float) = v.coerceIn(-DAY.toFloat(), maxSec)
+
+    // Scrolled into the next or previous day and it became the day shown: the same moment, in its seconds.
+    var shownDay by remember { mutableLongStateOf(dayKey) }
+    if (dayKey != shownDay) {
+        center += (shownDay - dayKey) * DAY.toFloat()
+        target = target?.let { it + ((shownDay - dayKey) * DAY).toInt() }
+        shownDay = dayKey
+    }
 
     // Now to the fraction of a second, every frame, when zoomed in far enough for a whole-second step to show (the
     // clock it's given ticks once a second): the live edge glides, and while live the timeline glides under it.
@@ -272,7 +297,14 @@ fun Timeline(
         },
     ) {
         widthPx = size.width
-        drawTimeline(ranges, events, nowSec, if (smooth && nowSec != null) nowF else nowSec?.toFloat(), center, span, touching, text, compact, live, pendingFrom, onLive != null)
+        val allRanges = (prev?.ranges?.map { (a, b) -> Pair(a - DAY, b - DAY) } ?: emptyList()) + ranges +
+            (next?.ranges?.map { (a, b) -> Pair(a + DAY, b + DAY) } ?: emptyList())
+        val allEvents = (prev?.events?.map { it.copy(startSec = it.startSec - DAY, endSec = it.endSec - DAY) } ?: emptyList()) + events +
+            (next?.events?.map { it.copy(startSec = it.startSec + DAY, endSec = it.endSec + DAY) } ?: emptyList())
+        drawTimeline(
+            allRanges, allEvents, nowSec, if (smooth && nowSec != null) nowF else nowSec?.toFloat(), center, span, touching, text, compact, live, pendingFrom, onLive != null,
+            endSec = if (nowSec == null && hasNext) 2 * DAY else DAY, prevLabel = prevLabel, nextLabel = if (hasNext) nextLabel else "",
+        )
     }
 }
 
@@ -290,14 +322,20 @@ private fun DrawScope.drawTimeline(
     live: Boolean,
     pendingFrom: Int?,
     liveOffered: Boolean,
+    /** Where the drawn days end (seconds of this day): the end of this day, or of the next. */
+    endSec: Int = DAY,
+    prevLabel: String = "",
+    nextLabel: String = "",
 ) {
     val a = center - s / 2
     val w = size.width
     fun x(sec: Float) = (sec - a) / s * w
     val bandTop = (if (compact) 19 else 26).dp.toPx()
     val bandH = size.height - bandTop - (if (compact) 4 else 6).dp.toPx()
-    val dayX0 = max(0f, x(0f))
-    val dayX1 = min(w, x(DAY.toFloat()))
+    // The days drawn: the one before (scrolled to), this one, and (a past day) the one after.
+    val dayX0 = max(0f, x(-DAY.toFloat()))
+    val dayX1 = min(w, x(endSec.toFloat()))
+    val thisEndX = min(w, x(DAY.toFloat()))
 
     // band background (only the day itself; outside it stays empty)
     if (dayX1 > dayX0) drawRoundRect(C.panel2, Offset(dayX0, bandTop), Size(dayX1 - dayX0, bandH), CornerRadius(8.dp.toPx()))
@@ -312,7 +350,7 @@ private fun DrawScope.drawTimeline(
     // later today: hatched
     if (nowSec != null && nowSec < DAY) {
         val xn = max(0f, x(nowF ?: nowSec.toFloat()))
-        val xe = min(w, dayX1)
+        val xe = thisEndX
         if (xn < xe) clipRect(xn, bandTop, xe, bandTop + bandH) {
             val step = 7.dp.toPx()
             var gx = xn - bandH
@@ -365,34 +403,51 @@ private fun DrawScope.drawTimeline(
     val steps = listOf(1, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600)
     val major = steps.firstOrNull { it / s * w >= 76.dp.toPx() } ?: 21600
     val minor = steps.firstOrNull { it / s * w >= 9.dp.toPx() && major % it == 0 }?.takeIf { it < major }
-    val lo = max(0f, a)
-    val hi = min(DAY.toFloat(), a + s)
+    val lo = max(-DAY.toFloat(), a)
+    val hi = min(endSec.toFloat(), a + s)
     if (minor != null) {
-        var m = (lo / minor).toInt() * minor
+        var m = kotlin.math.floor(lo / minor).toInt() * minor
         while (m <= hi) {
-            if (m % major != 0) {
+            if (Math.floorMod(m, major) != 0) {
                 val mx = x(m.toFloat())
-                val half = m % (minor * 5) == 0 && minor * 5 < major
+                val half = Math.floorMod(m, minor * 5) == 0 && minor * 5 < major
                 drawLine(Color(if (half) 0x40FFFFFF else 0x24FFFFFF), Offset(mx, bandTop - (if (half) 3 else 2).dp.toPx()), Offset(mx, bandTop + bandH * (if (half) 0.28f else 0.16f)), 1.dp.toPx())
             }
             m += minor
         }
     }
-    var t = (lo / major).toInt() * major
+    var t = kotlin.math.floor(lo / major).toInt() * major
     val style = TextStyle(color = C.muted, fontSize = if (compact) 9.5.sp else 10.5.sp)
     while (t <= hi) {
         val tx = x(t.toFloat())
         if (tx >= 0) {
             drawLine(Color(0x55FFFFFF), Offset(tx, bandTop - 5.dp.toPx()), Offset(tx, bandTop + bandH * 0.4f), 1.dp.toPx())
+            val tt = Math.floorMod(t, DAY)
             val label = when {
-                major < 60 -> clock12(t % DAY, seconds = true)
-                major < 3600 -> clock12(t % DAY)
-                else -> clock12(t % DAY).replace(":00 ", " ")
+                major < 60 -> clock12(tt, seconds = true)
+                major < 3600 -> clock12(tt)
+                else -> clock12(tt).replace(":00 ", " ")
             }
             val layout = text.measure(label, style)
             drawText(layout, topLeft = Offset(tx - layout.size.width / 2f, (if (compact) 2 else 4).dp.toPx()))
         }
         t += major
+    }
+    // Midnight between days: a divider, and the next day's name just after it (the earlier one's just before).
+    for ((mid, before, after) in listOf(Triple(0, prevLabel, ""), Triple(DAY, "", nextLabel))) {
+        val mx = x(mid.toFloat())
+        if (mx < -80f || mx > w + 80f || (mid == DAY && endSec == DAY)) continue
+        drawLine(Color(0x99FFFFFF), Offset(mx, bandTop - 2.dp.toPx()), Offset(mx, bandTop + bandH), 1.5.dp.toPx())
+        val st = TextStyle(color = Color(0xE6FFFFFF), fontSize = if (compact) 9.5.sp else 10.5.sp, fontWeight = FontWeight.SemiBold)
+        val pad = 5.dp.toPx()
+        if (before.isNotEmpty()) {
+            val l = text.measure(before, st)
+            drawText(l, topLeft = Offset(mx - pad - l.size.width, bandTop + bandH - l.size.height - 3.dp.toPx()))
+        }
+        if (after.isNotEmpty()) {
+            val l = text.measure(after, st)
+            drawText(l, topLeft = Offset(mx + pad, bandTop + bandH - l.size.height - 3.dp.toPx()))
+        }
     }
     // the live edge (now): a red line with a dot on top
     if (nowSec != null && liveOffered) {
@@ -413,7 +468,7 @@ private fun DrawScope.drawTimeline(
         val label = when {
             atLive -> "LIVE"
             inPending -> "Still being saved"
-            else -> clock12(center.toInt().coerceIn(0, DAY - 1), seconds = s <= 1800f)
+            else -> clock12(Math.floorMod(kotlin.math.floor(center).toInt(), DAY), seconds = s <= 1800f)
         }
         val layout = text.measure(label, TextStyle(color = if (atLive) Color.White else Color(0xFF111111), fontSize = 11.5.sp, fontWeight = if (atLive) FontWeight.Bold else FontWeight.SemiBold))
         val pad = 6.dp.toPx()

@@ -273,9 +273,10 @@ fun HomeScreen(model: AppModel, onOpen: (sn: String, tab: String, event: Recorde
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             item(span = { GridItemSpan(maxLineSpan) }, key = "head") {
-                Column {
-                    Text("Cameras", style = androidx.compose.material3.MaterialTheme.typography.titleLarge, color = C.text)
-                    Text(summary(state.cameras), fontSize = 13.sp, color = C.muted)
+                // "Cameras", and how many, on one line.
+                Row(verticalAlignment = Alignment.Bottom) {
+                    Text("Cameras", style = androidx.compose.material3.MaterialTheme.typography.titleLarge, color = C.text, modifier = Modifier.weight(1f))
+                    if (state.cameras.isNotEmpty()) Text(plural(state.cameras.size, "camera"), fontSize = 13.sp, color = C.muted, modifier = Modifier.padding(bottom = 3.dp))
                 }
             }
             state.error?.let { err ->
@@ -317,14 +318,6 @@ fun HomeScreen(model: AppModel, onOpen: (sn: String, tab: String, event: Recorde
 
 @Composable
 private fun shortScreen(): Boolean = androidx.compose.ui.platform.LocalConfiguration.current.let { it.screenHeightDp < 480 && it.screenWidthDp > it.screenHeightDp }
-
-private fun summary(cams: List<Device>): String {
-    if (cams.isEmpty()) return ""
-    val on = cams.count { it.state == CameraState.ON }
-    val off = cams.count { it.state == CameraState.OFF }
-    val offline = cams.count { it.state == CameraState.OFFLINE }
-    return listOfNotNull(plural(cams.size, "camera"), "$on on", if (off > 0) "$off off" else null, if (offline > 0) "$offline offline" else null).joinToString(" · ")
-}
 
 @Composable
 private fun TopBar(onRefresh: () -> Unit) {
@@ -393,26 +386,17 @@ private fun CameraCard(
                 Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(Brush.verticalGradient(listOf(Color.Transparent, Color(0x8C000000)))).padding(10.dp),
             )
         }
-        Column(Modifier.padding(start = 14.dp, end = 14.dp, top = 11.dp, bottom = 12.dp)) {
+        Column(Modifier.padding(start = 14.dp, end = 14.dp, top = 12.dp, bottom = 12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.size(7.dp).clip(CircleShape).background(when (state) { CameraState.ON -> C.ok; CameraState.OFF -> Color(0xFF59606E); CameraState.OFFLINE -> C.bad }))
                 Spacer(Modifier.width(8.dp))
                 Text(d.name, fontWeight = FontWeight.SemiBold, fontSize = 14.5.sp, color = C.text, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                if (!off) d.wifiRssi?.takeIf { it > -100 }?.let { WifiBars(it) }
+                if (state == CameraState.OFFLINE) Icon(Ic.wifiOff, "Offline", tint = C.bad, modifier = Modifier.size(16.dp))
+                else if (!off) d.wifiRssi?.takeIf { it > -100 }?.let { WifiBars(it) }
                 Spacer(Modifier.width(10.dp))
                 if (d.model in WIRED_MODELS) Icon(Ic.plug, "Wired power", tint = C.muted, modifier = Modifier.size(16.dp))
                 else d.battery?.let { Battery(it) }
             }
-            Text(
-                when {
-                    state == CameraState.OFFLINE -> "Offline: not connected to the HomeBase"
-                    state == CameraState.OFF -> "Switched off"
-                    pic?.live == true -> "Snapshot just now"
-                    pic?.takenAt != null -> "Last event ${whenLabel(pic.takenAt)}"
-                    else -> " "
-                },
-                fontSize = 12.5.sp, color = C.muted, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(start = 15.dp, top = 2.dp),
-            )
         }
     }
 }

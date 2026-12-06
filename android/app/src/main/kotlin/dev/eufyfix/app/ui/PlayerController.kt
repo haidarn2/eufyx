@@ -93,6 +93,12 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         private set
     var events by mutableStateOf<List<RecordedEvent>>(emptyList())
         private set
+    /** The days either side of [day] (so the timeline scrolls on past midnight); null until loaded. */
+    var prevDay by mutableStateOf<DaySpan?>(null)
+        private set
+    var nextDay by mutableStateOf<DaySpan?>(null)
+        private set
+    private var adjacentJob: Job? = null
     var loading by mutableStateOf(false)
         private set
     var mode by mutableStateOf<String?>(null) // null | "cont" | "clip"
@@ -360,6 +366,8 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         if (!afterPicture) return loadDay()
         ranges = emptyList()
         events = emptyList()
+        prevDay = null
+        nextDay = null
         todayJob = scope.launch {
             kotlinx.coroutines.withTimeoutOrNull(4_000) { player.state.first { it.phase == StreamPlayer.Phase.PLAYING } }
             if (day == today && loadJob?.isActive != true) loadDay()
@@ -525,20 +533,70 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         loadDay()
     }
 
-    private fun loadDay() {
+    /** A day's 24/7 footage (seconds of that day). */
+    private suspend fun rangesOf(d: LocalDate): List<Pair<Int, Int>> {
+        val from = dayStartSec(d)
+        val to = minOf(from + DAY, System.currentTimeMillis() / 1000)
+        if (to <= from) return emptyList()
+        return model.backend.continuousRanges(sn, from, to).map { r -> Pair((r.startSec - from).toInt().coerceAtLeast(0), (r.endSec - from).toInt().coerceAtMost(DAY)) }.filter { it.second > it.first }
+    }
+
+    /** The days either side, for the timeline (after the day itself: the HomeBase answers one thing at a time). */
+    private fun loadAdjacent() {
+        adjacentJob?.cancel()
+        val d = day
+        adjacentJob = scope.launch {
+            if (prevDay == null) {
+                val p = d.minusDays(1)
+                val rg = runCatching { rangesOf(p) }.getOrDefault(emptyList())
+                val ev = runCatching { model.backend.events(sn, p.toString()) }.getOrDefault(emptyList())
+                if (day == d) prevDay = DaySpan(rg, ev)
+            }
+            if (nextDay == null && d < LocalDate.now()) {
+                val n = d.plusDays(1)
+                val rg = runCatching { rangesOf(n) }.getOrDefault(emptyList())
+                val ev = runCatching { model.backend.events(sn, n.toString()) }.getOrDefault(emptyList())
+                if (day == d) nextDay = DaySpan(rg, ev)
+            }
+        }
+    }
+
+    /**
+     * The timeline came to rest in the day before or after (seconds of the current day, < 0 or >= a day): that day
+     * becomes the one shown, and it plays from there, the picture staying up until the new place arrives.
+     */
+    private fun crossDay(sec: Int) {
+        val forward = sec >= DAY
+        val d = if (forward) day.plusDays(1) else day.minusDays(1)
+        if (d > LocalDate.now()) return
+        val at = if (forward) sec - DAY else sec + DAY
+        val cur = DaySpan(ranges, events)
+        val adj = if (forward) nextDay else prevDay
+        resumeAt = null
+        message = null
+        day = d
+        // What's already known about it shows straight away; it's read again fresh.
+        if (forward) { nextDay = null; prevDay = cur } else { prevDay = null; nextDay = cur }
+        autoplay = SeekAt(at)
+        loadDay(prefill = adj)
+    }
+
+    /** Autoplay: the timeline's resting place on a day just scrolled into. */
+    private data class SeekAt(val sec: Int)
+
+    private fun loadDay(prefill: DaySpan? = null) {
         loadJob?.cancel()
         val d = day
         loadedDay = d
         loading = true
-        ranges = emptyList()
-        events = emptyList()
+        ranges = prefill?.ranges ?: emptyList()
+        events = prefill?.events ?: emptyList()
+        if (prefill == null) { prevDay = null; nextDay = null }
         loadJob = scope.launch {
-            val from = dayStartSec(d)
-            val to = minOf(from + DAY, System.currentTimeMillis() / 1000)
             val evD = async { runCatching { model.backend.events(sn, d.toString()) } }
-            val rgD = async { runCatching { if (to > from) model.backend.continuousRanges(sn, from, to) else emptyList() } }
+            val rgD = async { runCatching { rangesOf(d) } }
             val rg = rgD.await()
-            ranges = rg.getOrDefault(emptyList()).map { r -> Pair((r.startSec - from).toInt().coerceAtLeast(0), (r.endSec - from).toInt().coerceAtMost(DAY)) }.filter { it.second > it.first }
+            ranges = rg.getOrDefault(emptyList())
             if (ranges.isNotEmpty()) model.learnContinuous(sn, true)
             val ev = evD.await()
             events = ev.getOrDefault(emptyList())
@@ -546,6 +604,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
             if (ev.isFailure && rg.isFailure) { if (tab == "playback") message = "Couldn't load this day: ${ev.exceptionOrNull()?.message}" }
             else if (events.isEmpty() && ranges.isEmpty() && autoplay == null && tab == "playback") message = "Nothing recorded on this day."
             maybeAutoplay()
+            loadAdjacent()
         }
     }
 
@@ -553,6 +612,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         val a = autoplay ?: return
         autoplay = null
         when {
+            a is SeekAt -> seekNear(a.sec)
             a is String && a != "latest" -> {
                 val e = events.firstOrNull { it.id == a }
                 if (e != null) playEvent(e) else message = "That event isn't on the HomeBase any more."
@@ -709,6 +769,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
      * after it (the previous one when nothing follows).
      */
     fun seekNear(sec: Int) {
+        if (sec < 0 || sec >= DAY) return crossDay(sec)
         android.util.Log.d("eufy-app", "seekNear ${clock12(sec, seconds = true)} mode=$mode phase=${player.state.value.phase} covered=${covered(sec)}")
         if (isToday()) {
             // The live edge, or the stretch just before it that isn't saved yet: live (or, with the camera off,

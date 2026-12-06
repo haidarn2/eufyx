@@ -74,6 +74,7 @@ import dev.eufyfix.core.api.CameraState
 import dev.eufyfix.core.api.PtzOp
 import dev.eufyfix.core.api.RecordedEvent
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /** How long the app may be stopped before streams are dropped (Android cuts LAN access ~5 s into background). */
 const val BACKGROUND_GRACE_MS = 3_000L
@@ -165,10 +166,20 @@ fun PlayerScreen(
             Box(Modifier.weight(1f).fillMaxHeight()) {
                 Box(if (below) Modifier.padding(top = headerH).fillMaxWidth().height(videoH) else Modifier.fillMaxSize()) {
                     val canAim = live && ctl.device?.hasPtz == true && st.width > 0 && st.height > st.width * 0.9f && ctl.lens != "ptz"
+                    // Double-tap either side to skip 10 s: in 24/7 playback (live has nothing ahead, clips can't seek).
+                    val canSkip = !live && ctl.mode == "cont"
+                    val skipScope = androidx.compose.runtime.rememberCoroutineScope()
+                    val tapSkip = remember(sn) { TapSkip { s -> ctl.skip(s) } }
                     VideoSurface(
                         ctl.player, st.width, st.height, ctl.lens, Modifier.fillMaxSize(), onTwoFinger = { pinching = it },
                         wideRect = wideRect,
                         pictureRect = pictureRect,
+                        onDoubleTap = if (!canSkip) null else { p, w -> tapSkip.tap(if (p.x < w / 2) -1 else 1, skipScope) },
+                        onTap = { p, w ->
+                            // A further tap while a skip is adding up counts too (like a video app's).
+                            val dir = if (p.x < w / 2) -1 else 1
+                            if (canSkip && tapSkip.active(dir)) tapSkip.tap(dir, skipScope)
+                        },
                         onLongPress = { p ->
                             // Long-press on the wide lens: put the crosshair there and aim.
                             val r = wideRect.value
@@ -182,6 +193,7 @@ fun PlayerScreen(
                     val wr = wideRect.value
                     if (canAim && chrome && wr != null) AimCrosshair(wr, aimPos, ctl.crosshair, ctl.aimSent) { p -> ctl.aimAt(p.x, p.y) }
                     else androidx.compose.runtime.SideEffect { crosshairAt.value = null }
+                    TapSkipRipple(tapSkip, Modifier.fillMaxSize())
                     StatusOverlay(st, ctl, Modifier.align(Alignment.Center))
                     if (below || side) Hint(ctl, Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp))
                 }
@@ -321,7 +333,12 @@ private fun PlayerStrip(
                 if (ctl.loading) CircularProgressIndicator(Modifier.padding(start = 8.dp).size(12.dp), strokeWidth = 2.dp, color = Color.White)
             }
             if (inlineTransport && !live) Transport(ctl, st, clipStyle, big = false)
-            Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.End) {
+            // With the transport between them the two sides share the rest equally (so it's centred); without it,
+            // the day's name comes first and the pill just takes what it needs.
+            Row(
+                if (inlineTransport && !live) Modifier.weight(1f) else Modifier.padding(start = 6.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.End,
+            ) {
                 if (inlineTransport && speed) SpeedChip(ctl, Modifier.padding(end = 8.dp))
                 LivePill(ctl, st, nowMs)
             }
@@ -354,27 +371,19 @@ private fun Hint(ctl: PlayerController, modifier: Modifier) {
     }
 }
 
-/** Previous / back 10 s / play-pause / forward 10 s / next; clips can't be skipped through, so just previous / play / next. */
+/** Previous / play-pause / next (skipping 10 s is a double-tap on either side of the picture). */
 @Composable
 private fun Transport(ctl: PlayerController, st: StreamPlayer.State, clipStyle: Boolean, big: Boolean) {
     val gap = if (big) 14.dp else 2.dp
     val ended = ctl.mode == "clip" && (st.phase == StreamPlayer.Phase.ENDED || st.phase == StreamPlayer.Phase.ERROR)
     SmallIcon(Ic.prevClip, if (clipStyle) "Previous clip" else "Previous event", small = true) { ctl.nextEvent(false) }
     Spacer(Modifier.width(gap))
-    if (!clipStyle) {
-        if (big) SkipButton(-10) { ctl.skip(-10) } else SmallIcon(Ic.left, "Back 10 s") { ctl.skip(-10) }
-        Spacer(Modifier.width(gap))
-    }
     val size = if (big) 46.dp else 38.dp
     Box(
         Modifier.size(size).clip(CircleShape).background(Color.White).clickable { if (clipStyle) ctl.clipPlayPause() else ctl.togglePlay() },
         contentAlignment = Alignment.Center,
     ) {
         Icon(if (ctl.paused || ctl.mode == null || ended) Ic.play else Ic.pause, "Play or pause", tint = Color(0xFF111111), modifier = Modifier.size(if (big) 20.dp else 18.dp))
-    }
-    if (!clipStyle) {
-        Spacer(Modifier.width(gap))
-        if (big) SkipButton(10) { ctl.skip(10) } else SmallIcon(Ic.right, "Forward 10 s") { ctl.skip(10) }
     }
     Spacer(Modifier.width(gap))
     SmallIcon(Ic.nextClip, if (clipStyle) "Next clip" else "Next event", small = true) { ctl.nextEvent(true) }
@@ -654,15 +663,89 @@ private fun Graph(label: String, value: String, data: FloatArray, count: Int, co
     }
 }
 
-/** A skip button: a curved arrow with the seconds in it, like a media app's. */
+/**
+ * Double-tap skipping, like a video app's: double-tap the left or right side of the picture to go back or forward
+ * 10 s; each further tap on that side while it's showing adds 10 s more. One seek goes out once the taps stop.
+ * The side shows a soft ripple with chevrons and the running total.
+ */
+class TapSkip(private val onSkip: (Int) -> Unit) {
+    /** The side being skipped (-1 back, 1 forward, 0 none), the total so far, and a counter that bumps per tap. */
+    var side by mutableStateOf(0)
+        private set
+    var total by mutableStateOf(0)
+        private set
+    var taps by mutableStateOf(0)
+        private set
+    private var lastAt = 0L
+    private var job: kotlinx.coroutines.Job? = null
+
+    /** Still adding up taps (a single tap on the same side counts too). */
+    fun active(dir: Int) = side == dir && android.os.SystemClock.uptimeMillis() - lastAt < WINDOW_MS
+
+    fun tap(dir: Int, scope: kotlinx.coroutines.CoroutineScope) {
+        if (side != dir) { flush(); total = 0 }
+        side = dir
+        total += 10 * dir
+        taps++
+        lastAt = android.os.SystemClock.uptimeMillis()
+        job?.cancel()
+        job = scope.launch {
+            delay(WINDOW_MS)
+            flush()
+            delay(250) // let the ripple finish fading
+            side = 0
+        }
+    }
+
+    private fun flush() {
+        val t = total
+        total = 0
+        if (t != 0) onSkip(t)
+    }
+
+    companion object { const val WINDOW_MS = 650L }
+}
+
 @Composable
-private fun SkipButton(seconds: Int, onClick: () -> Unit) {
-    Box(Modifier.size(40.dp).clip(CircleShape).clickable(onClick = onClick), contentAlignment = Alignment.Center) {
-        Icon(
-            Ic.replay, if (seconds < 0) "Back ${-seconds} s" else "Forward $seconds s", tint = Color.White,
-            modifier = Modifier.size(26.dp).graphicsLayer { if (seconds > 0) scaleX = -1f },
-        )
-        Text("${kotlin.math.abs(seconds)}", color = Color.White, fontSize = 8.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 1.dp))
+private fun TapSkipRipple(skip: TapSkip, modifier: Modifier) {
+    val dir = skip.side
+    var shown by remember { mutableStateOf(0) }
+    var label by remember { mutableStateOf(0) }
+    if (dir != 0) { shown = dir; if (skip.total != 0) label = kotlin.math.abs(skip.total) }
+    val alpha by androidx.compose.animation.core.animateFloatAsState(if (dir != 0) 1f else 0f, androidx.compose.animation.core.tween(if (dir != 0) 120 else 260), label = "skip")
+    if (shown == 0 || alpha == 0f && dir == 0) return
+    // A pulse per tap.
+    val pulse = remember { androidx.compose.animation.core.Animatable(1f) }
+    LaunchedEffect(skip.taps) { if (skip.taps > 0) { pulse.snapTo(0f); pulse.animateTo(1f, androidx.compose.animation.core.tween(420)) } }
+    androidx.compose.foundation.layout.BoxWithConstraints(modifier.graphicsLayer { this.alpha = alpha }) {
+        val w = maxWidth * 0.38f
+        Box(
+            Modifier.align(if (shown < 0) Alignment.CenterStart else Alignment.CenterEnd).width(w).fillMaxHeight(),
+        ) {
+            androidx.compose.foundation.Canvas(Modifier.matchParentSize()) {
+                // A half-ellipse hugging the screen's edge, like a video app's.
+                val r = size.height * 0.9f
+                val cx = if (shown < 0) -r * 0.55f else size.width + r * 0.55f
+                drawCircle(Color.White.copy(alpha = 0.10f), radius = r, center = androidx.compose.ui.geometry.Offset(cx, size.height / 2))
+                val p = pulse.value
+                if (p < 1f) drawCircle(Color.White.copy(alpha = 0.12f * (1f - p)), radius = r * (0.6f + 0.4f * p), center = androidx.compose.ui.geometry.Offset(cx, size.height / 2))
+            }
+            Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
+                Row {
+                    // Three chevrons lighting up in turn, pointing the way it's skipping.
+                    for (i in 0 until 3) {
+                        val k = if (shown < 0) 2 - i else i
+                        val lit = ((pulse.value * 3).toInt() == k) || pulse.value >= 1f
+                        Icon(
+                            if (shown < 0) Ic.left else Ic.right, null,
+                            tint = Color.White.copy(alpha = if (lit) 1f else 0.4f),
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+                Text("$label seconds", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 4.dp))
+            }
+        }
     }
 }
 
@@ -713,7 +796,23 @@ private fun ThinTimeline(ctl: PlayerController, st: StreamPlayer.State, nowMs: L
         live = live,
         pendingFrom = nowSec?.let { ctl.pendingFrom(it) },
         onLive = if (nowSec != null && ctl.canLive) { band -> ctl.goLive(band) } else null,
+        prev = ctl.prevDay,
+        next = ctl.nextDay,
+        hasNext = !ctl.isToday(),
+        dayKey = ctl.day.toEpochDay(),
+        prevLabel = shortDay(ctl.day.minusDays(1)),
+        nextLabel = shortDay(ctl.day.plusDays(1)),
     )
+}
+
+/** "Today", "Yesterday", "Thu, Dec 4": a day's name at a midnight on the timeline. */
+private fun shortDay(d: java.time.LocalDate): String {
+    val today = java.time.LocalDate.now()
+    return when (d) {
+        today -> "Today"
+        today.minusDays(1) -> "Yesterday"
+        else -> d.format(java.time.format.DateTimeFormatter.ofPattern("EEE, MMM d"))
+    }
 }
 
 /** The menu: lens, speed, timeline zoom, sound, and the day's totals. */

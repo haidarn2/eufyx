@@ -55,7 +55,10 @@ import kotlin.math.sign
 @Composable
 fun VideoSurface(
     player: StreamPlayer, videoW: Int, videoH: Int, lens: String, modifier: Modifier = Modifier,
-    onTap: () -> Unit = {}, onTwoFinger: (Boolean) -> Unit = {},
+    /** A tap (where, and the view's width). */
+    onTap: (androidx.compose.ui.geometry.Offset, Float) -> Unit = { _, _ -> }, onTwoFinger: (Boolean) -> Unit = {},
+    /** A double-tap (where, and the view's width); null: no double-tap, so a tap isn't held back waiting for one. */
+    onDoubleTap: ((androidx.compose.ui.geometry.Offset, Float) -> Unit)? = null,
     /** Filled with the wide lens's rectangle on screen (this view's pixels), or null when it isn't shown. */
     wideRect: androidx.compose.runtime.MutableState<androidx.compose.ui.geometry.Rect?>? = null,
     onLongPress: (androidx.compose.ui.geometry.Offset) -> Unit = {},
@@ -78,6 +81,8 @@ fun VideoSurface(
     val twoFinger by rememberUpdatedState(onTwoFinger)
     val (edges, edgeMod) = rememberEdgeGuard()
     val tap by rememberUpdatedState(onTap)
+    val doubleTap by rememberUpdatedState(onDoubleTap)
+    val doubleTapOn = onDoubleTap != null
     val longPress by rememberUpdatedState(onLongPress)
     val slop = LocalViewConfiguration.current.touchSlop
 
@@ -158,8 +163,15 @@ fun VideoSurface(
             Modifier
                 .fillMaxSize()
                 .then(edgeMod)
-                // A tap toggles the controls (no double-tap zoom: it delayed every tap and zoomed by accident).
-                .pointerInput(Unit) { detectTapGestures(onTap = { tap() }, onLongPress = { longPress(it) }) }
+                // No double-tap zoom (it delayed every tap and zoomed by accident); a double-tap only where the
+                // player asks for one (skipping 10 s in playback).
+                .pointerInput(doubleTapOn) {
+                    detectTapGestures(
+                        onTap = { tap(it, size.width.toFloat()) },
+                        onDoubleTap = if (doubleTapOn) { p -> doubleTap?.invoke(p, size.width.toFloat()) } else null,
+                        onLongPress = { longPress(it) },
+                    )
+                }
                 .pointerInput(boxW, boxH, maxW, maxH, split) {
                     awaitEachGesture {
                         val first = awaitFirstDown(requireUnconsumed = false)
