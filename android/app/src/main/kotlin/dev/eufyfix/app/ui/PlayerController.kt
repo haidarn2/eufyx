@@ -938,20 +938,26 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
      * leaving a frozen picture. At the end of what's saved, [watchCatchUp] goes live instead.
      */
     private var contRecoverAt = 0L
+    private val contRecoveries = ArrayDeque<Long>()
 
     private fun watchContHealth() = scope.launch {
         player.state.distinctUntilChanged { a, b -> a.phase == b.phase }.collect { st ->
             if (st.phase != StreamPlayer.Phase.ERROR && st.phase != StreamPlayer.Phase.ENDED) return@collect
             if (tab != "playback" || mode != "cont" || backgrounded || pending != null || switching != null) return@collect
             val asked = ((targetMs / 1000) - dayStartSec()).toInt()
-            val sec = (if (st.error?.contains("no footage") == true) null else playheadSec(st.positionMs)) ?: asked
+            // (A seek the HomeBase never answered: its target; a stream that died while playing: where it was.)
+            val unanswered = st.error?.let { it.contains("no footage") || it.contains("stopped answering") } == true
+            val sec = (if (unanswered) null else playheadSec(st.positionMs)) ?: asked
             val end = ranges.lastOrNull()?.second
             if (isToday() && end != null && sec >= end - 30) return@collect
             if (!covered(sec) && !covered(sec + 2)) return@collect
+            // At most three reopenings a minute: a stretch that really won't play then says so.
             val now = System.currentTimeMillis()
-            if (now - contRecoverAt < 15_000) return@collect
+            while (contRecoveries.isNotEmpty() && now - contRecoveries.first() > 60_000) contRecoveries.removeFirst()
+            if (contRecoveries.size >= 3) return@collect
+            contRecoveries.addLast(now)
             contRecoverAt = now
-            kotlinx.coroutines.delay(400)
+            kotlinx.coroutines.delay(150)
             if (tab != "playback" || mode != "cont" || backgrounded) return@collect
             android.util.Log.d("eufy-app", "24/7 stream ${if (st.phase == StreamPlayer.Phase.ERROR) "failed (${st.error})" else "ended"} at ${clock12(sec, seconds = true)}: opening it again")
             showHint("Reconnecting to the recording…")

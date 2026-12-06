@@ -49,15 +49,15 @@ internal object ContinuousPlayback {
     private const val REFEED_GAP_MS = 2_000L
     /** Nothing at all (not one datagram) this long after asking: ask once more (the HomeBase can miss it, e.g. while
      * it's still serving a session that went away with the old network). */
-    private const val REASK_MS = 4_500L
+    private const val REASK_MS = 3_500L
+    /** The error a stuck feed ends with (the player reopens it on a fresh connection). */
+    const val STUCK = "the HomeBase stopped answering"
     /** At most one play this often (see startFeed). */
     private const val MIN_FEED_GAP_MS = 1_500L
     /** Between a stop and the next play. */
     private const val STOP_GAP_MS = 300L
     /** A seek's answer starts at the keyframe at or just after the time asked for: within this. */
     private const val NEAR_MS = 120_000L
-    /** Footage further on than [NEAR_MS] is accepted only once this long has passed since asking. */
-    private const val FAR_AFTER_MS = 6_000L
     private const val IDLE_END_MS = 15_000L
     private const val HISTORY_MS = 45_000L
     private const val HISTORY_BYTES = 32L * 1024 * 1024
@@ -362,9 +362,9 @@ internal object ContinuousPlayback {
                             // Frames of the feed this one replaced can still be in flight.
                             if (!u.keyframe || ts < g.from) { accept = false; if (trace && traceRejected++ < 3) log("$tag trace: rejected +${System.currentTimeMillis() - g.at} ms key=${u.keyframe} ts ${ts - g.from} ms vs request, ${u.data.size} B") }
                             else if (g.seek && ts > g.from + 15_000 && System.currentTimeMillis() - g.at < 600) accept = false
-                            // Far past the time asked for: footage still coming from an earlier request. Only after a
-                            // while is it taken as the HomeBase's answer (its next footage, when there's a gap there).
-                            else if (ts > g.from + NEAR_MS && System.currentTimeMillis() - g.at < FAR_AFTER_MS) accept = false
+                            // Far past the time asked for: footage still coming from an earlier request, never the answer
+                            // (the app asks only for times it knows are recorded; gaps are skipped before asking).
+                            else if (ts > g.from + NEAR_MS) accept = false
                             else {
                                 if (g.seek) log("$tag seek landed: ${System.currentTimeMillis() - g.at} ms, first keyframe ${(ts - g.from) / 1000} s after the time asked for")
                                 gate = null
@@ -436,14 +436,12 @@ internal object ContinuousPlayback {
                     if (playDueAt != 0L && now >= playDueAt) sendPlay()
                     deferredFeed?.let { f -> if ((gotAny || now - lastFeedAt >= REFEED_GAP_MS) && now - lastFeedAt >= MIN_FEED_GAP_MS) { deferredFeed = null; startFeed(f, seek = true) } }
                     if (feed != 0 && gate != null && deferredFeed == null && playDueAt == 0L && !gotAny && !reasked && now - lastFeedAt > REASK_MS) {
+                        // Stuck: once the HomeBase's 24/7 playback stops answering on a connection it stays that
+                        // way (asking again there only brings back footage from earlier requests). End here; the
+                        // player reopens it on a fresh connection, which answers within a few seconds.
                         reasked = true
-                        log("$tag nothing from the HomeBase ${now - lastFeedAt} ms after asking: stopping and asking again")
-                        // A clean stop first, then the play again after the gap (a second play on top of one it's
-                        // stuck on doesn't help).
-                        val f = feed
-                        halt()
-                        feed = f
-                        playDueAt = now + STOP_GAP_MS
+                        log("$tag nothing from the HomeBase ${now - lastFeedAt} ms after asking: stuck on this connection")
+                        end = IllegalStateException(STUCK); ended = true
                     }
                     if (feed != 0 && gate != null && now - awaitingSince > NO_FOOTAGE_MS) {
                         end = IllegalStateException("the HomeBase sent no footage for that time"); ended = true
