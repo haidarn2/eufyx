@@ -425,11 +425,21 @@ function sortable(container, selector, onDrop) {
     const cx = x - drag.gx + s.width / 2;
     const cy = y - drag.gy + s.height / 2;
     const siblings = [...container.querySelectorAll(selector)].filter((n) => n !== it && !n.classList.contains("skeleton"));
+    // Against each card's resting slot (not where its glide has it right now: a card gliding under the pointer was
+    // being swapped straight back, over and over), well inside it, and not the card it just swapped with until the
+    // pointer has left that one.
     const over = siblings.find((n) => {
-      const b = n.getBoundingClientRect();
-      return cx >= b.left && cx <= b.right && cy >= b.top && cy <= b.bottom;
+      const b = slotRect(n);
+      const ix = b.width * 0.2, iy = b.height * 0.2;
+      return cx >= b.left + ix && cx <= b.left + b.width - ix && cy >= b.top + iy && cy <= b.top + b.height - iy;
     });
-    if (!over) return;
+    if (drag.last && drag.last !== over) {
+      const b = slotRect(drag.last);
+      const inside = cx >= b.left && cx <= b.left + b.width && cy >= b.top && cy <= b.top + b.height;
+      if (!inside) drag.last = null;
+    }
+    if (!over || over === drag.last) return;
+    drag.last = over;
     // FLIP: note where everyone is, move the held one in the DOM, then glide the others from their old places.
     const before = new Map(siblings.map((n) => [n, n.getBoundingClientRect()]));
     const all = [...container.querySelectorAll(selector)];

@@ -1447,7 +1447,7 @@ export class Player {
       const list = tlView ? [...this.events].reverse() : this.events;
       if (!list.length) {
         el.list.replaceChildren(h("div.pl-list-empty", this.loading ? spinner("sm") : `No events ${dayLabel(this.day) === "Today" || dayLabel(this.day) === "Yesterday" ? dayLabel(this.day).toLowerCase() : `on ${dayLabel(this.day)}`}.`));
-      } else el.list.replaceChildren(...list.map((e) => eventRow(e, null, () => this.playEvent(e))));
+      } else el.list.replaceChildren(...list.map((e) => eventRow(e, null, () => this.playEvent(e), { sn: this.sn })));
     }
     const curKey = cur ?? (this.tab === "live" && !tlView ? "__live" : null);
     if (el.list._cur !== curKey) {
@@ -1582,10 +1582,18 @@ function findSpec(node, depth = 0) {
 }
 
 /** A row for an event (player list and Events page). */
-export function eventRow(e, cameraName, onClick, { thumb = null } = {}) {
+export function eventRow(e, cameraName, onClick, { thumb = null, sn = null } = {}) {
   const types = typesOf(e);
   const dur = Math.max(0, e.endSec - e.startSec);
-  const tile = h("span.ev-thumb", { class: `t-${types[0]}` }, thumb ?? frag(icon(types[0])), dur ? h("span.ev-dur", duration(dur)) : null);
+  // The event's own picture from the HomeBase (loaded as the row comes into view), over the type tile; the tile
+  // stays when there's no picture.
+  const cam = e.sn ?? sn;
+  const pic = cam ? h("img.ev-img", { alt: "", loading: "lazy", decoding: "async", draggable: false, src: `/api/devices/${encodeURIComponent(cam)}/events/${encodeURIComponent(e.id)}/thumb` }) : null;
+  if (pic) {
+    pic.addEventListener("load", () => pic.classList.add("ready"), { once: true });
+    pic.addEventListener("error", () => pic.remove(), { once: true });
+  }
+  const tile = h("span.ev-thumb", { class: `t-${types[0]}` }, thumb ?? frag(icon(types[0])), pic, dur ? h("span.ev-dur", duration(dur)) : null);
   return h(
     "button.ev-row",
     { type: "button", role: "listitem", dataset: { id: e.id, sn: e.sn ?? "" }, onclick: onClick },

@@ -867,6 +867,14 @@ const server = http.createServer(async (req, res) => {
         .sort((a, b) => b.start.localeCompare(a.start));
       return json(res, 200, { date: day, events });
     }
+    // One event's picture (its folder's snapshort.jpg on the HomeBase); it never changes, so browsers may keep it.
+    const evThumb = p.match(/^\/api\/devices\/([A-Za-z0-9_-]+)\/events\/(\d+)\/thumb$/);
+    if (evThumb && req.method === "GET") {
+      requireClient();
+      const jpeg = await playback.eventThumb(evThumb[1], evThumb[2]);
+      res.writeHead(200, { "content-type": "image/jpeg", "cache-control": "private, max-age=86400" });
+      return res.end(jpeg);
+    }
     const clipM = p.match(/^\/api\/devices\/([A-Za-z0-9_-]+)\/events\/(\d+)\/video$/);
     if (clipM && req.method === "GET") {
       requireClient();

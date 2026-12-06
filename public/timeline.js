@@ -193,6 +193,10 @@ export class Timeline {
       const x = local(e);
       this.pointers.set(e.pointerId, x);
       if (this.pointers.size === 2) {
+        // A pinch: undo whatever the first finger dragged before the second landed, and cancel its seek.
+        const was = this.drag;
+        clearTimeout(this.stillTimer);
+        if (was?.mode === "pan") this.center = was.c0;
         const [x1, x2] = [...this.pointers.values()];
         this.drag = { mode: "pinch", dist: Math.abs(x2 - x1) || 1, span: this.span };
         return;
@@ -205,7 +209,7 @@ export class Timeline {
       this.gesture++;
       this.touching = true;
       this.sentSec = null;
-      this.drag = { mode: "pan", x0: x, lastX: x, moved: false, samples: [{ t: performance.now(), x }], slop: e.pointerType === "mouse" ? 3 : 8 };
+      this.drag = { mode: "pan", x0: x, lastX: x, c0: this.center, moved: false, samples: [{ t: performance.now(), x }], slop: e.pointerType === "mouse" ? 3 : 8 };
     });
 
     cv.addEventListener("pointermove", (e) => {
@@ -305,15 +309,28 @@ export class Timeline {
         const px = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? this.width : 1;
         const dx = e.deltaX * px;
         const dy = e.deltaY * px;
+        const nowMs = performance.now();
         if (e.ctrlKey || e.metaKey) {
-          // Pinch on a trackpad (ctrl-wheel) or ctrl + wheel: zoom around the playhead.
+          // Pinch on a trackpad (ctrl-wheel) or ctrl + wheel: zoom around the playhead. A touchpad pinch starts
+          // as a few plain scroll events before it's recognised: undo that scroll and don't seek for it.
+          this.lastZoomAt = nowMs;
+          if (this.wheeling) {
+            clearTimeout(this.wheelTimer);
+            this.wheeling = false;
+            if (nowMs - this.wheelStartAt < 600) this.center = this.wheelStartCenter;
+            this.touching = false;
+          }
           this.setSpan(this.span * Math.exp(dy * 0.01));
           this.h.onSpan?.(this.span);
           return;
         }
         if (!this.s.scrubbable) return;
+        // The tail of a pinch (fingers lifting, momentum) arrives as plain scrolls: not a move through time.
+        if (nowMs - (this.lastZoomAt || 0) < 500) return;
         if (!this.wheeling) {
           this.wheeling = true;
+          this.wheelStartAt = nowMs;
+          this.wheelStartCenter = this.center;
           this.gesture++;
           this.sentSec = null;
         }

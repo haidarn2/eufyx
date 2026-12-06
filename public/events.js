@@ -113,7 +113,7 @@ export function eventsPage() {
             lastHour = hr;
             sec.append(h("div.feed-hour", hourLabel(hr)));
           }
-          sec.append(eventRow(e, names.get(e.sn) ?? e.sn, () => go(`/player/${enc(e.sn)}?event=${enc(e.id)}&day=${d.day}`), { thumb: thumbFor(e) }));
+          sec.append(eventRow(e, names.get(e.sn) ?? e.sn, () => go(`/player/${enc(e.sn)}?event=${enc(e.id)}&day=${d.day}`), {}));
         }
         if (shown.length) emptyRun = 0;
         else if (i >= st.resumeAt) {
@@ -153,24 +153,6 @@ export function eventsPage() {
     return h("div.feed-note", h("p", text), h("button.link-btn", { type: "button", onclick: onAction }, action));
   }
 
-  // A cached clip shows its first frame as the row's picture (it's on this server's disk, not on the HomeBase).
-  function thumbFor(e) {
-    if (!e.cached) return null;
-    const v = h("video.ev-vid", { muted: true, playsInline: true, preload: "none", disablePictureInPicture: true });
-    v.dataset.src = `/api/devices/${enc(e.sn)}/events/${enc(e.id)}/video#t=0.5`;
-    thumbObserver.observe(v);
-    return v;
-  }
-  const thumbObserver = new IntersectionObserver((entries) => {
-    for (const en of entries) {
-      if (!en.isIntersecting) continue;
-      const v = en.target;
-      thumbObserver.unobserve(v);
-      v.preload = "metadata";
-      v.src = v.dataset.src;
-      v.addEventListener("loadeddata", () => v.classList.add("ready"), { once: true });
-    }
-  }, { rootMargin: "200px" });
 
   // ---- the day on top ---------------------------------------------------------------------------------
 

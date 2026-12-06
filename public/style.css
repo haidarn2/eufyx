@@ -391,6 +391,8 @@ button.route-badge:hover { filter: brightness(1.2); }
 .ev-thumb.t-pet { background: color-mix(in srgb, var(--ev-pet) 13%, var(--panel-2)); color: var(--ev-pet); }
 .ev-vid { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; opacity: 0; transition: opacity 0.3s; }
 .ev-vid.ready { opacity: 1; }
+.ev-img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; opacity: 0; transition: opacity 0.3s; }
+.ev-img.ready { opacity: 1; }
 .ev-dur { position: absolute; right: 4px; bottom: 4px; font-size: 10.5px; font-weight: 600; color: #fff; background: rgb(0 0 0 / 0.6); padding: 1px 5px; border-radius: 5px; font-variant-numeric: tabular-nums; }
 .ev-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .ev-title { display: flex; align-items: center; gap: 6px; min-width: 0; }
