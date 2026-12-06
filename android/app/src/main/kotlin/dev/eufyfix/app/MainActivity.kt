@@ -27,6 +27,8 @@ private sealed interface Screen {
     data class HomeBase(val sn: String) : Screen
     /** A camera's page: everything known about it, and renaming it. */
     data class Camera(val sn: String) : Screen
+    /** Live from several cameras at once (ui/GridScreen.kt). */
+    data object Grid : Screen
 }
 
 class MainActivity : ComponentActivity() {
@@ -138,6 +140,7 @@ class MainActivity : ComponentActivity() {
                                 when (t) {
                                     "homebase" -> screen = Screen.HomeBase(sn)
                                     "details" -> screen = Screen.Camera(sn)
+                                    "grid" -> screen = Screen.Grid
                                     // A card's Events button: the Events page, today, this camera only.
                                     "events" -> {
                                         model.eventsCamera = sn
@@ -172,6 +175,11 @@ class MainActivity : ComponentActivity() {
                             onOpenCamera = { cam, t -> screen = Screen.Player(cam, t, null, back = s) },
                         )
                     }
+                    Screen.Grid -> dev.eufyfix.app.ui.GridScreen(
+                        model,
+                        onOpen = { cam -> screen = Screen.Player(cam, "live", null, back = Screen.Grid) },
+                        onClose = { screen = Screen.Home },
+                    )
                     is Screen.Camera -> saved.SaveableStateProvider("camera:${s.sn}") {
                         dev.eufyfix.app.ui.CameraScreen(
                             model, s.sn,

@@ -279,6 +279,8 @@ fun HomeScreen(model: AppModel, onOpen: (sn: String, tab: String, event: Recorde
                 // "Cameras", and how many, on one line.
                 Row(verticalAlignment = Alignment.Bottom) {
                     Text("Cameras", style = androidx.compose.material3.MaterialTheme.typography.titleLarge, color = C.text, modifier = Modifier.weight(1f))
+                    GridEntry(model) { onOpen("", "grid", null) }
+                    Spacer(Modifier.width(10.dp))
                     if (state.cameras.isNotEmpty()) Text(plural(state.cameras.size, "camera"), fontSize = 13.sp, color = C.muted, modifier = Modifier.padding(bottom = 3.dp))
                 }
             }
