@@ -92,31 +92,37 @@ internal fun PowerSwitch(
         }
     }
 
+    // What the pill says, kept as it was while it fades out (else "Turn off" turned into "Couldn't switch" for the
+    // length of the fade after a tap on it).
+    val pillVisible = (confirming || failed) && !busy
+    var asking by remember { mutableStateOf(true) }
+    if (pillVisible) asking = confirming
+
     Row(modifier, verticalAlignment = Alignment.CenterVertically) {
         AnimatedVisibility(
-            visible = (confirming || failed) && !busy,
+            visible = pillVisible,
             enter = fadeIn() + expandHorizontally(expandFrom = Alignment.End),
             exit = fadeOut() + shrinkHorizontally(shrinkTowards = Alignment.End),
         ) {
             val shape = RoundedCornerShape(50)
             Box(
-                Modifier.height(44.dp).then(if (confirming) Modifier.clickable(role = Role.Button) { send(false) } else Modifier),
+                Modifier.height(44.dp).then(if (asking) Modifier.clickable(role = Role.Button) { send(false) } else Modifier),
                 contentAlignment = Alignment.Center,
             ) {
                 Row(
                     Modifier.height(TRACK_H).clip(shape)
-                        .background(if (confirming) Color(0xE6E5534B) else Color(0xBF14161C))
-                        .border(1.dp, if (confirming) Color(0x59FFFFFF) else edge, shape)
+                        .background(if (asking) Color(0xE6E5534B) else Color(0xBF14161C))
+                        .border(1.dp, if (asking) Color(0x59FFFFFF) else edge, shape)
                         .padding(horizontal = 11.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (confirming) {
+                    if (asking) {
                         Icon(Ic.power, null, tint = Color.White, modifier = Modifier.size(13.dp))
                         Spacer(Modifier.width(5.dp))
                     }
                     Text(
-                        if (confirming) "Turn off" else "Couldn't switch",
-                        color = if (confirming) Color.White else Color(0xFFFF8A83),
+                        if (asking) "Turn off" else "Couldn't switch",
+                        color = if (asking) Color.White else Color(0xFFFF8A83),
                         fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false,
                     )
                 }
