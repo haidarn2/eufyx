@@ -21,6 +21,8 @@ pub enum HomeAction {
     Events(String),
     Details(String),
     HomeBase(String),
+    /// Live from several cameras at once.
+    Grid,
 }
 
 #[derive(Clone, Copy)]
@@ -75,6 +77,11 @@ pub fn show(ui: &mut Ui, m: &mut Model) -> Option<HomeAction> {
     wordmark(ui, Pos2::new(bar.left() + 56.0, bar.center().y), 16.0);
     if icon_button(ui, Pos2::new(bar.right() - 28.0, bar.center().y), 40.0, Icon::Refresh, 20.0, TEXT, Id::unique("home-refresh"), true).on_hover_text("Refresh (F5)").clicked() {
         m.refresh(false);
+    }
+    if m.home.cameras.iter().filter(|d| d.state() == CameraState::On).count() >= 2
+        && icon_button(ui, Pos2::new(bar.right() - 72.0, bar.center().y), 40.0, Icon::Grid, 20.0, TEXT, Id::unique("home-grid"), true).on_hover_text("Live from several cameras").clicked()
+    {
+        action = Some(HomeAction::Grid);
     }
 
     let cams = sorted_cameras(m);

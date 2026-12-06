@@ -26,6 +26,7 @@ pub enum Tab {
 #[derive(Clone)]
 pub enum Back {
     Home,
+    Grid,
     HomeBase(String),
     Camera(String),
 }
@@ -35,6 +36,8 @@ pub enum Screen {
     Player(Box<PlayerScreen>, Back),
     HomeBase(String),
     Camera(String),
+    /// Live from several cameras at once.
+    Grid(Box<crate::grid::GridScreen>),
 }
 
 /// What a page asks the navigation to do.
@@ -44,6 +47,7 @@ pub enum Nav {
     Events { sn: String, day: NaiveDate },
     HomeBase(String),
     Camera(String),
+    Grid,
 }
 
 pub struct Media {
@@ -61,13 +65,16 @@ pub struct App {
     events: crate::events::EventsUi,
     homebase: Option<crate::homebase::HomeBaseUi>,
     camera: Option<crate::camera::CameraUi>,
+    /// Tests: `EUFYX_START` = "grid" | "live:<serial>" opens that once the cameras are known.
+    start: Option<String>,
 }
 
 impl App {
     pub fn new(ctx: &egui::Context, media: Media) -> App {
         let model = Model::new(ctx);
         let signin = crate::signin::SignIn::new(&model);
-        App { model, screen: Screen::Home, tab: Tab::Cameras, media, signin, events: crate::events::EventsUi::default(), homebase: None, camera: None }
+        let start = std::env::var("EUFYX_START").ok().filter(|s| !s.is_empty());
+        App { model, screen: Screen::Home, tab: Tab::Cameras, media, signin, events: crate::events::EventsUi::default(), homebase: None, camera: None, start }
     }
 
     pub fn in_player(&self) -> bool { matches!(self.screen, Screen::Player(..)) }
@@ -75,6 +82,9 @@ impl App {
     pub fn on_background(&mut self) {
         if let Screen::Player(p, _) = &mut self.screen {
             p.ctl.on_background();
+        }
+        if let Screen::Grid(g) = &mut self.screen {
+            g.on_background();
         }
         self.model.on_background();
     }
@@ -84,11 +94,17 @@ impl App {
         if let Screen::Player(p, _) = &mut self.screen {
             p.ctl.on_foreground(&mut self.model);
         }
+        if let Screen::Grid(g) = &mut self.screen {
+            g.on_foreground(&mut self.model);
+        }
     }
 
     pub fn close(&mut self) {
         if let Screen::Player(p, _) = &mut self.screen {
             p.ctl.close(&mut self.model);
+        }
+        if let Screen::Grid(g) = &mut self.screen {
+            g.close(&mut self.model);
         }
         self.screen = Screen::Home;
         self.model.close();
@@ -97,6 +113,10 @@ impl App {
     fn open_player(&mut self, sn: String, tab: &'static str, event: Option<RecordedEvent>, back: Back) {
         if let Screen::Player(p, _) = &mut self.screen {
             p.ctl.close(&mut self.model);
+        }
+        // One live stream per camera: the grid's stop before the player's starts.
+        if let Screen::Grid(g) = &mut self.screen {
+            g.close(&mut self.model);
         }
         let p = PlayerScreen::new(&mut self.model, &self.media, &sn, tab, event);
         self.screen = Screen::Player(Box::new(p), back);
@@ -118,6 +138,10 @@ impl App {
                         self.camera = None;
                         Back::Home
                     }
+                    Screen::Grid(mut g) => {
+                        g.close(&mut self.model);
+                        Back::Home
+                    }
                     Screen::Home => {
                         if self.tab != Tab::Cameras {
                             self.tab = Tab::Cameras;
@@ -127,6 +151,7 @@ impl App {
                 };
                 self.screen = match back {
                     Back::Home => Screen::Home,
+                    Back::Grid => Screen::Grid(Box::new(crate::grid::GridScreen::new(&mut self.model, &self.media))),
                     Back::HomeBase(sn) => Screen::HomeBase(sn),
                     Back::Camera(sn) => Screen::Camera(sn),
                 };
@@ -135,6 +160,7 @@ impl App {
                 let back = match &self.screen {
                     Screen::HomeBase(s) => Back::HomeBase(s.clone()),
                     Screen::Camera(s) => Back::Camera(s.clone()),
+                    Screen::Grid(_) => Back::Grid,
                     _ => Back::Home,
                 };
                 self.open_player(sn, tab, event, back);
@@ -158,6 +184,12 @@ impl App {
                 self.camera = None;
                 self.screen = Screen::Camera(sn);
             }
+            Nav::Grid => {
+                if let Screen::Player(p, _) = &mut self.screen {
+                    p.ctl.close(&mut self.model);
+                }
+                self.screen = Screen::Grid(Box::new(crate::grid::GridScreen::new(&mut self.model, &self.media)));
+            }
         }
     }
 
@@ -173,6 +205,14 @@ impl App {
                 }
                 self.signin.show(root, &mut self.model, &st);
                 return;
+            }
+        }
+        if self.start.is_some() && signed_in && !self.model.home.cameras.is_empty() {
+            let s = self.start.take().unwrap_or_default();
+            if s == "grid" {
+                self.go(Nav::Grid);
+            } else if let Some(sn) = s.strip_prefix("live:") {
+                self.go(Nav::Player { sn: sn.to_string(), tab: "live", event: None });
             }
         }
         let esc = root.input(|i| i.key_pressed(Key::Escape)) && !root.ctx().egui_wants_keyboard_input();
@@ -198,6 +238,12 @@ impl App {
                 let c = self.camera.get_or_insert_with(|| crate::camera::CameraUi::new(&self.model, &sn));
                 nav = c.show(root, &mut self.model, f5);
                 if esc && nav.is_none() && !c.consumed_escape() {
+                    nav = Some(Nav::Back);
+                }
+            }
+            Screen::Grid(g) => {
+                nav = g.show(root, &mut self.model);
+                if esc && nav.is_none() {
                     nav = Some(Nav::Back);
                 }
             }
@@ -237,6 +283,7 @@ impl App {
                         HomeAction::Events(sn) => Nav::Events { sn, day: crate::util::today() },
                         HomeAction::Details(sn) => Nav::Camera(sn),
                         HomeAction::HomeBase(sn) => Nav::HomeBase(sn),
+                        HomeAction::Grid => Nav::Grid,
                     });
                 }
             }

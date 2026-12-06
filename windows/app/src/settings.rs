@@ -107,6 +107,15 @@ impl Settings {
     }
     pub fn set_window(&mut self, w: f64, h: f64, max: bool) { self.set("window", json!({"w": w.round(), "h": h.round(), "max": max})) }
 
+    /// A PTZ setting last set from here (the camera doesn't report most of them): `key` is "tracking", "linkage",
+    /// "speed", "autoCruise", "defaultAngle", "idle"; booleans are stored as 0/1.
+    pub fn ptz_pref(&self, sn: &str, key: &str) -> Option<i64> { self.map_get(&format!("ptz.{key}"), sn).and_then(Value::as_i64) }
+    pub fn set_ptz_pref(&mut self, sn: &str, key: &str, v: i64) { self.map_set(&format!("ptz.{key}"), sn, json!(v)) }
+
+    /// The cameras picked for the live grid (serials); empty = the first ones that are on.
+    pub fn grid_cameras(&self) -> Vec<String> { self.str_list("gridCameras") }
+    pub fn set_grid_cameras(&mut self, v: &[String]) { self.set("gridCameras", json!(v)) }
+
     /// Lenses chosen per camera (for tests / diagnostics).
     #[allow(dead_code)]
     pub fn lenses(&self) -> HashMap<String, String> {

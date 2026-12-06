@@ -140,6 +140,8 @@ pub struct Controller {
     pub preset_state: std::collections::HashMap<i32, (u8, Instant)>,
     /// Opened at an event or a time: where playback is headed until it has a picture (the timeline shows it).
     aim_sec: Option<i32>,
+    /// PTZ moves refused until then, and why ("still storing the preset", "calibrating"): as the web app does.
+    move_lock: Option<(Instant, &'static str)>,
 }
 
 fn ranges_of_day(rg: Vec<eufy_core::Range>, from: i64) -> Vec<(i32, i32)> {
@@ -235,6 +237,25 @@ impl Controller {
             zoom_send: None,
             preset_state: Default::default(),
             aim_sec: None,
+            move_lock: None,
+        }
+    }
+
+    pub fn backend(&self) -> &Arc<Backend> { &self.backend }
+
+    /// Refuse PTZ moves for `secs` (the camera is storing a preset, or calibrating).
+    pub fn lock_moves(&mut self, secs: u64, reason: &'static str) { self.move_lock = Some((Instant::now() + Duration::from_secs(secs), reason)); }
+    pub fn unlock_moves(&mut self) { self.move_lock = None; }
+
+    /// A move is refused now (and says why).
+    fn moves_locked(&mut self) -> bool {
+        match self.move_lock {
+            Some((until, why)) if Instant::now() < until => {
+                let left = until.saturating_duration_since(Instant::now()).as_secs() + 1;
+                self.message = Some(format!("Hold still: the camera is {why} ({left} s)…"));
+                true
+            }
+            _ => false,
         }
     }
 
@@ -521,12 +542,18 @@ impl Controller {
 
     /// Turn the PTZ lens to (x, y), 0..1 of the wide lens.
     pub fn aim_at(&mut self, x: f32, y: f32) {
+        if self.moves_locked() {
+            return;
+        }
         self.aim_sent += 1;
         self.ptz(PtzOp::Aim((x as f64).clamp(0.0, 1.0), (y as f64).clamp(0.0, 1.0)));
     }
 
     /// Save the current position into preset slot `i` (the user's long press).
     pub fn save_preset(&mut self, i: i32) {
+        if self.moves_locked() {
+            return;
+        }
         self.preset_state.insert(i, (0, Instant::now()));
         let (b, sn, tx) = (self.backend.clone(), self.sn.clone(), self.tx.clone());
         rt::spawn(async move {
@@ -550,7 +577,11 @@ impl Controller {
     }
 
     /// A preset (None: home): the camera moves there and takes the zoom it was saved with; the zoom rail follows.
-    pub fn go_to_preset(&mut self, preset: Option<i32>) {
+    /// False when moves are on hold.
+    pub fn go_to_preset(&mut self, preset: Option<i32>) -> bool {
+        if self.moves_locked() {
+            return false;
+        }
         self.zoom_send = None;
         let (b, sn, tx) = (self.backend.clone(), self.sn.clone(), self.tx.clone());
         rt::spawn(async move {
@@ -559,9 +590,14 @@ impl Controller {
                 Err(e) => tx.send(PMsg::Message(format!("PTZ: {e}"))),
             }
         });
+        true
     }
 
     pub fn ptz(&mut self, op: PtzOp) {
+        let moves = matches!(op, PtzOp::Move(_) | PtzOp::Aim(..) | PtzOp::Preview(_) | PtzOp::Home | PtzOp::CruiseOnce | PtzOp::LookAround);
+        if moves && self.moves_locked() {
+            return;
+        }
         let (b, sn, tx) = (self.backend.clone(), self.sn.clone(), self.tx.clone());
         rt::spawn(async move {
             if let Err(e) = b.ptz(&sn, op).await {
@@ -1163,6 +1199,11 @@ impl Controller {
                 }
                 PMsg::PresetSaved { slot, ok } => {
                     self.preset_state.insert(slot, (if ok { 1 } else { 2 }, Instant::now()));
+                    if ok {
+                        // The S4 applies a save a few seconds late: moving before then saves the new position.
+                        self.lock_moves(10, "still storing the preset");
+                        self.message = Some(format!("Saved as preset {}. Hold still for a few seconds while the camera stores it.", slot + 1));
+                    }
                 }
                 PMsg::NightVisionFailed { prev, err } => {
                     self.night_vision = prev;

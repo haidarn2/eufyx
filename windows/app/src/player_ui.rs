@@ -52,6 +52,14 @@ pub struct PlayerScreen {
     skip_shown: Option<(i32, Instant)>,
     escape_used: bool,
     preset_press: Option<(i32, Instant)>,
+    /// Snapshot, live recording, clip saving.
+    capture: crate::capture::Capture,
+    /// The pad's "more" panel, and the open pad's rect (it opens above it).
+    more: crate::ptz_more::PtzMore,
+    pad_rect: Option<Rect>,
+    /// Tests: `EUFYX_SELFTEST=capture`: once live plays, a snapshot, then a 6 s recording (local files only);
+    /// `ptzmore`: the pad and its "more" panel open (reads only: the preset list and pictures).
+    selftest: Option<(u8, Instant)>,
 }
 
 impl PlayerScreen {
@@ -59,7 +67,10 @@ impl PlayerScreen {
         let mut ctl = Controller::new(m, media, sn);
         let view = VideoView::new(ctl.player.clone(), media.renderer.clone());
         ctl.open(m, tab, event);
-        PlayerScreen { ctl, view, timeline: Timeline::default(), stats: None, menu: None, ptz_open: false, aim: Vec2::new(0.5, 0.5), aim_drag: false, aim_pulse: None, skip: None, skip_shown: None, escape_used: false, preset_press: None }
+        let name = m.device(sn).map(|d| d.name.clone()).unwrap_or_else(|| sn.to_string());
+        let capture = crate::capture::Capture::new(&m.ctx, media.gpu.clone(), m.backend.clone(), sn, &name);
+        let more = crate::ptz_more::PtzMore::new(m, sn);
+        PlayerScreen { ctl, view, timeline: Timeline::default(), stats: None, menu: None, ptz_open: false, aim: Vec2::new(0.5, 0.5), aim_drag: false, aim_pulse: None, skip: None, skip_shown: None, escape_used: false, preset_press: None, capture, more, pad_rect: None, selftest: match std::env::var("EUFYX_SELFTEST").ok().as_deref() { Some("capture") => Some((0, Instant::now())), Some("ptzmore") => Some((10, Instant::now())), _ => None } }
     }
 
     /// Esc closed something in the player this frame (it shouldn't also go back).
@@ -72,7 +83,37 @@ impl PlayerScreen {
             ui.ctx().request_repaint_after(next.saturating_duration_since(Instant::now()));
         }
         let st = self.ctl.state();
+        for note in self.capture.tick(&self.ctl.player, self.ctl.tab == "live") {
+            match note {
+                crate::capture::Note::Hint(s) => self.ctl.show_hint(s),
+                crate::capture::Note::Message(s) => self.ctl.message = Some(s),
+            }
+        }
         let now = now_ms();
+        if let Some((step, at)) = self.selftest {
+            let due = |s: u64| at.elapsed() >= Duration::from_secs(s);
+            match step {
+                0 if st.phase == Phase::Playing && st.width > 0 && due(3) => {
+                    self.capture.snapshot(&self.ctl.player, &self.ctl.lens);
+                    self.selftest = Some((1, Instant::now()));
+                }
+                1 if due(2) => {
+                    self.toggle_recording();
+                    self.selftest = Some((2, Instant::now()));
+                }
+                2 if due(8) => {
+                    self.toggle_recording();
+                    self.selftest = None;
+                }
+                10 if st.phase == Phase::Playing && due(3) && self.ctl.has_ptz() => {
+                    self.ptz_open = true;
+                    self.more.toggle();
+                    self.selftest = None;
+                }
+                _ => {}
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(200));
+        }
         // The clock ticks each second.
         ui.ctx().request_repaint_after(Duration::from_millis((1000 - now % 1000) as u64 + 5));
         let full = ui.max_rect();
@@ -176,7 +217,9 @@ impl PlayerScreen {
         let hr = Rect::from_min_size(Pos2::new(main.left() + 6.0, full.top() + 6.0), Vec2::new(main.width() - 12.0, 52.0));
         let name = self.ctl.device.as_ref().map(|d| d.name.clone()).unwrap_or_else(|| self.ctl.sn.clone());
         let badge_w = if self.ctl.route.is_some() { if tiny { 34.0 } else { 84.0 } } else { 0.0 };
-        let name_w = text_width(ui, &name, bold(16.0)).min(hr.width() - 200.0 - badge_w).max(40.0);
+        let picture = st.width > 0 && self.ctl.pending.is_none();
+        let cap_w = if picture { if live { 92.0 } else { 46.0 } } else { 0.0 };
+        let name_w = text_width(ui, &name, bold(16.0)).min(hr.width() - 200.0 - badge_w - cap_w).max(40.0);
         let pill = Rect::from_min_size(Pos2::new(hr.left(), hr.center().y - 20.0), Vec2::new(40.0 + name_w + 10.0 + badge_w + 10.0, 40.0));
         ui.painter().rect_filled(pill, 20, black(0x59));
         ui.painter().rect_stroke(pill, 20, Stroke::new(1.0, white(0x33)), StrokeKind::Inside);
@@ -215,6 +258,37 @@ impl PlayerScreen {
         if eresp.clicked() {
             nav = Some(Nav::Events { sn: self.ctl.sn.clone(), day: self.ctl.day });
         }
+        // Snapshot, and recording live.
+        if picture {
+            let y = hr.center().y;
+            let snap_c = Pos2::new(er.left() - 26.0, y);
+            if glass_button(ui, snap_c, 40.0, Icon::Camera, 18.0, Id::unique("pl-snap")).on_hover_text("Save a snapshot (Pictures\\eufyX)").clicked() {
+                self.capture.snapshot(&self.ctl.player, &self.ctl.lens);
+            }
+            if live {
+                let rec_c = Pos2::new(snap_c.x - 46.0, y);
+                let recording = self.capture.recording().is_some();
+                let tip = if recording { "Stop recording" } else { "Record live (Videos\\eufyX)" };
+                if glass_button(ui, rec_c, 40.0, Icon::Record, 0.0, Id::unique("pl-rec")).on_hover_text(tip).clicked() {
+                    self.toggle_recording();
+                }
+                if recording {
+                    ui.painter().rect_filled(Rect::from_center_size(rec_c, Vec2::splat(12.0)), 2, LIVE_RED);
+                } else {
+                    icons::paint_at(ui.painter(), Icon::Record, rec_c, 18.0, LIVE_RED);
+                }
+            }
+        }
+        // While recording: a red "REC m:ss" under the header.
+        if let Some(stored) = self.capture.recording() {
+            let label = match stored { Some(ms) => format!("REC {}:{:02}", ms / 60_000, ms / 1000 % 60), None => "REC".to_string() };
+            let w = text_width(ui, &label, bold(13.0)) + 34.0;
+            let r = Rect::from_min_size(Pos2::new(main.left() + 12.0, full.top() + 66.0), Vec2::new(w, 26.0));
+            ui.painter().rect_filled(r, 13, black(0x99));
+            ui.painter().circle_filled(Pos2::new(r.left() + 14.0, r.center().y), 5.0, LIVE_RED);
+            text(ui, Pos2::new(r.left() + 25.0, r.center().y), Align2::LEFT_CENTER, label, bold(13.0), Color32::WHITE);
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+        }
 
         // The message.
         if let Some(msg) = self.ctl.message.clone() {
@@ -230,6 +304,13 @@ impl PlayerScreen {
             let right = vo.picture.right().min(main.right()) - 10.0;
             let bottom = main.bottom() - lift - 4.0;
             self.ptz_controls(ui, m, &st, Pos2::new(right, bottom));
+        }
+        if !(live && self.ctl.has_ptz() && self.ptz_open) {
+            self.pad_rect = None;
+            self.more.open = false;
+        }
+        if let Some(pad) = self.pad_rect {
+            self.more.show(ui, m, &mut self.ctl, Pos2::new(pad.right(), pad.top()), full.top() + 64.0);
         }
 
         // The stats panel.
@@ -258,7 +339,10 @@ impl PlayerScreen {
             (i.key_pressed(Key::Space), i.key_pressed(Key::ArrowLeft), i.key_pressed(Key::ArrowRight), i.key_pressed(Key::ArrowUp), i.key_pressed(Key::ArrowDown), i.modifiers.shift, i.key_pressed(Key::M), i.key_pressed(Key::L), i.key_pressed(Key::Escape))
         });
         let live = self.ctl.tab == "live";
-        if esc {
+        if esc && self.more.open {
+            self.more.open = false;
+            self.escape_used = true;
+        } else if esc {
             if self.menu.is_some() || self.stats.is_some() || self.ptz_open {
                 self.menu = None;
                 if self.stats.is_some() { self.stats = None } else { self.ptz_open = false }
@@ -293,6 +377,26 @@ impl PlayerScreen {
             self.skip_shown = Some((total, Instant::now()));
         }
         let _ = st;
+    }
+
+    fn toggle_recording(&mut self) {
+        if self.capture.recording().is_some() {
+            self.capture.stop_recording(&self.ctl.player);
+        } else if let Err(e) = self.capture.start_recording(&self.ctl.player) {
+            self.ctl.message = Some(format!("Couldn't start recording: {e}"));
+        }
+    }
+
+    /// The event being watched: the clip, or on the 24/7 timeline the event under the playhead.
+    fn current_event(&self, st: &PlayerState) -> Option<RecordedEvent> {
+        if self.ctl.tab != "playback" {
+            return None;
+        }
+        if self.ctl.mode == Some("clip") {
+            return self.ctl.clip.clone();
+        }
+        let sec = self.ctl.head_sec(st)?;
+        self.ctl.events.iter().find(|e| sec >= e.start_sec && sec <= e.end_sec.max(e.start_sec + 1)).cloned()
     }
 
     fn clip_style(&self) -> bool { self.ctl.mode == Some("clip") || (self.ctl.mode.is_none() && !self.ctl.timeline_view()) }
@@ -551,6 +655,11 @@ impl PlayerScreen {
             if icon_button(ui, Pos2::new(pad.right() - 20.0, pad.top() + 20.0), 32.0, Icon::Close, 14.0, white(0xB3), Id::unique("ptz-close"), true).on_hover_text("Hide pan and tilt (Esc)").clicked() {
                 self.ptz_open = false;
             }
+            self.pad_rect = Some(pad);
+            let more_tip = "More: speed, tracking, calibration, cruise, saved views";
+            if icon_button(ui, Pos2::new(pad.right() - 54.0, pad.top() + 20.0), 32.0, Icon::More, 16.0, if self.more.open { ACCENT } else { white(0xD9) }, Id::unique("ptz-more"), true).on_hover_text(more_tip).clicked() {
+                self.more.toggle();
+            }
             // The pad.
             let pc = Pos2::new(pad.left() + 84.0, pad.center().y);
             let b = 46.0 + 4.0;
@@ -566,7 +675,12 @@ impl PlayerScreen {
                 ui.painter().rect_filled(r, 10, if resp.hovered() { Color32::from_rgb(0x2A, 0x2F, 0x3A) } else { PANEL2 });
                 icons::paint_at(ui.painter(), icon, r.center(), 20.0, TEXT);
                 if resp.clicked() {
-                    match op { Some(d) => self.ctl.ptz(PtzOp::Move(d.into())), None => self.ctl.go_to_preset(None) }
+                    match op {
+                        Some(d) => self.ctl.ptz(PtzOp::Move(d.into())),
+                        None => {
+                            self.ctl.go_to_preset(None);
+                        }
+                    }
                 }
             }
             // Presets: click to go there (preview: never overwriting it), hold to save into it.
@@ -709,6 +823,25 @@ impl PlayerScreen {
             }
             ui.add_space(6.0);
         }
+        // Keep: a snapshot, live recording, this event's clip.
+        if st.width > 0 && menu_icon_item(ui, Icon::Camera, "Save a snapshot", Id::unique("mn-snap")) {
+            self.capture.snapshot(&self.ctl.player, &self.ctl.lens);
+        }
+        if self.ctl.tab == "live" && st.width > 0 {
+            let rec = self.capture.recording().is_some();
+            if menu_icon_item(ui, Icon::Record, if rec { "Stop recording" } else { "Record live" }, Id::unique("mn-rec")) {
+                self.toggle_recording();
+            }
+        }
+        if let Some(e) = self.current_event(st) {
+            let busy = self.capture.saving_clip();
+            if menu_icon_item(ui, Icon::Download, if busy { "Saving the clip…" } else { "Save this event's clip" }, Id::unique("mn-clip")) && !busy {
+                match self.capture.save_clip(&e) {
+                    Ok(()) => self.ctl.show_hint("Saving the clip…"),
+                    Err(err) => self.ctl.message = Some(format!("Couldn't save the clip: {err}")),
+                }
+            }
+        }
         let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
         let resp = click(ui, r, Id::unique("mn-sound"));
         ui.painter().rect_filled(r, 8, hover_tint(&resp));
@@ -850,6 +983,16 @@ impl PlayerScreen {
     }
 }
 
+
+/// A menu row with an icon; returns clicked.
+fn menu_icon_item(ui: &mut Ui, icon: Icon, label: &str, id: Id) -> bool {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
+    let resp = click(ui, r, id);
+    ui.painter().rect_filled(r, 8, hover_tint(&resp));
+    icons::paint_at(ui.painter(), icon, Pos2::new(r.left() + 13.0, r.center().y), 18.0, if icon == Icon::Record { LIVE_RED } else { TEXT });
+    text(ui, Pos2::new(r.left() + 32.0, r.center().y), Align2::LEFT_CENTER, label, font(14.0), TEXT);
+    resp.clicked()
+}
 
 fn stat_line(ui: &mut Ui, label: &str, value: &str) {
     let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 17.0), Sense::hover());
