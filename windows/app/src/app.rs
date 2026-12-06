@@ -65,7 +65,7 @@ pub struct App {
     events: crate::events::EventsUi,
     homebase: Option<crate::homebase::HomeBaseUi>,
     camera: Option<crate::camera::CameraUi>,
-    /// Tests: `EUFYX_START` = "grid" | "live:<serial>" opens that once the cameras are known.
+    /// Tests: `EUFYX_START` = "grid" | "live:<serial>" | "camera:<serial>" opens that once the cameras are known.
     start: Option<String>,
 }
 
@@ -213,6 +213,8 @@ impl App {
                 self.go(Nav::Grid);
             } else if let Some(sn) = s.strip_prefix("live:") {
                 self.go(Nav::Player { sn: sn.to_string(), tab: "live", event: None });
+            } else if let Some(sn) = s.strip_prefix("camera:") {
+                self.go(Nav::Camera(sn.to_string()));
             }
         }
         let esc = root.input(|i| i.key_pressed(Key::Escape)) && !root.ctx().egui_wants_keyboard_input();

@@ -1,5 +1,6 @@
 //! A camera's page (Android's CameraScreen.kt): the picture, its state, how it's connected, hardware and firmware,
-//! every reading the cloud reports, and renaming it (the only change this page can make, and only on request).
+//! every reading the cloud reports, renaming it, and its settings, notification snooze and (S4) Wi-Fi signal test
+//! ([`crate::settings_device`]). Changes are only ever made on the user's click.
 
 use std::time::{Duration, Instant};
 
@@ -110,12 +111,14 @@ pub struct CameraUi {
     all_open: bool,
     rename: Option<(String, bool, Option<String>, u64)>,
     escape_used: bool,
+    settings: crate::settings_device::DeviceSettingsUi,
 }
 
 impl CameraUi {
     pub fn new(m: &Model, sn: &str) -> CameraUi {
         let (tx, rx) = rt::channel(&m.ctx);
-        let mut c = CameraUi { sn: sn.into(), tx, rx, details: None, error: None, route: None, route_at: Instant::now(), all_open: false, rename: None, escape_used: false };
+        let settings = crate::settings_device::DeviceSettingsUi::new(m, sn);
+        let mut c = CameraUi { sn: sn.into(), tx, rx, details: None, error: None, route: None, route_at: Instant::now(), all_open: false, rename: None, escape_used: false, settings };
         c.load(m, false);
         c
     }
@@ -155,6 +158,7 @@ impl CameraUi {
         let (back, refresh) = page_header(ui, "Camera", true, true);
         if refresh || f5 {
             self.load(m, true);
+            self.settings.load(true);
         }
         let mut nav = back.then_some(Nav::Back);
         let mut open_rename = false;
@@ -192,6 +196,8 @@ impl CameraUi {
                     }
                 }
             });
+            // Detection · Recording · Indicators · Notifications (+ snooze) and the S4's signal test: changeable.
+            self.settings.show(ui, m);
             if !f.hardware.is_empty() {
                 section(ui, "Hardware and firmware", |ui| rows(ui, &f.hardware, false));
             }
@@ -200,7 +206,7 @@ impl CameraUi {
             }
             section(ui, "All info", |ui| all_info(ui, &mut self.all_open, &f.raw_params, &f.raw_record, vec![]));
             ui.add_space(14.0);
-            para(ui, "Only the name can be changed here; everything else shows what the camera, the HomeBase and the eufy cloud report.", 12.0, MUTED);
+            para(ui, "The name and the settings above can be changed here; the rest shows what the camera, the HomeBase and the eufy cloud report.", 12.0, MUTED);
         });
         if open_rename && device.is_some() {
             self.rename = Some((name.clone(), false, None, ui.ctx().cumulative_pass_nr()));

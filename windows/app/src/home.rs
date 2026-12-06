@@ -292,6 +292,10 @@ fn camera_card(ui: &mut Ui, m: &mut Model, d: &Device, r: Rect, dragging: bool) 
             right -= 25.0;
         }
     }
+    // Snooze this camera's notifications (a bell; struck through while snoozed).
+    if state != CameraState::Offline && crate::settings_device::snooze_bell(ui, m, &d.sn, Pos2::new(right - 11.0, y)) {
+        right -= 28.0;
+    }
     let name_x = r.left() + 28.0;
     let nw = text_width(ui, &d.name, bold(14.5)).min(right - name_x - 4.0);
     let nr = Rect::from_min_size(Pos2::new(name_x - 3.0, y - 12.0), Vec2::new(nw + 6.0, 24.0));

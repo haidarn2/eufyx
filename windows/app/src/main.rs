@@ -26,6 +26,7 @@ mod ptz_more;
 mod realtime;
 mod rt;
 mod settings;
+mod settings_device;
 mod settings_page;
 mod signin;
 mod store;
