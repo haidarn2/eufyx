@@ -153,8 +153,12 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         val seeking = st.seekingTo
         if (st.handingOver && pending == "cont" && seeking != null) return ((seeking / 1000) - dayStartSec()).toInt()
         if (st.handingOver && pending == "clip") clip?.let { return it.startSec }
-        return playheadSec(st.positionMs)
+        // No picture yet (an event or a time just opened, the day still loading): where it's headed, not "now".
+        return playheadSec(st.positionMs) ?: seeking?.let { ((it / 1000) - dayStartSec()).toInt() } ?: aimSec
     }
+
+    /** Opened at an event or a time: where playback is headed until it has a picture (the timeline shows it). */
+    private var aimSec: Int? = null
 
     /** How far behind live the picture is (seconds), today; null when live or on another day. */
     fun behindSec(st: StreamPlayer.State, nowMs: Long = System.currentTimeMillis()): Int? {
@@ -530,6 +534,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         tab = "playback"
         message = null
         day = event?.let { runCatching { LocalDate.parse(it.start.take(10)) }.getOrNull() } ?: dev.eufyfix.core.api.HomeTime.today()
+        aimSec = event?.startSec
         autoplay = event?.id ?: true
         span = if (event != null) 1800f else 3 * 3600f
         loadDay()
@@ -545,6 +550,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         tab = "playback"
         message = null
         day = java.time.Instant.ofEpochSecond(atSec).atZone(zone).toLocalDate()
+        aimSec = (atSec - dayStartSec()).toInt()
         autoplay = atSec
         span = 1800f
         loadDay()
@@ -557,6 +563,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         tab = "playback"
         message = null
         day = d
+        aimSec = (auto as? SeekAt)?.sec
         autoplay = auto
         loadDay()
     }
@@ -751,6 +758,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
      */
     fun seekTo(sec: Int, hold: Boolean = false) {
         autoplay = null
+        aimSec = sec
         if (canLive) pendingFrom()?.let { if (sec >= it) return goLive(band = true) }
         val ms = (dayStartSec() + sec.coerceAtLeast(0)) * 1000L
         message = null
@@ -789,6 +797,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     private var targetHold = false
 
     fun playClip(e: RecordedEvent) {
+        aimSec = e.startSec
         autoplay = null
         tab = "playback"
         mode = "clip"
