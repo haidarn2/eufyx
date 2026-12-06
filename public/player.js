@@ -2168,7 +2168,7 @@ class Aim {
 
   update(animate = false) {
     const el = this.el;
-    el.style.transition = animate ? "left 110ms ease-out, top 110ms ease-out" : "none";
+    el.style.transition = animate ? "left 340ms cubic-bezier(.25,.8,.25,1), top 340ms cubic-bezier(.25,.8,.25,1)" : "none";
     const on = this.enabled();
     const rect = on ? this.wideRect() : null;
     setHidden(el, !rect);

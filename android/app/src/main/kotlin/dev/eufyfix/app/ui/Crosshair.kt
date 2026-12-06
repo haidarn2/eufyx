@@ -91,8 +91,14 @@ fun AimCrosshair(
     androidx.compose.runtime.LaunchedEffect(sent) {
         if (sent > 0) scope.launch { pulse.snapTo(0f); pulse.animateTo(1f, tween(700, easing = LinearEasing)) }
     }
-    val cx = wide.left + pos.value.x * wide.width
-    val cy = wide.top + pos.value.y * wide.height
+    // A tap elsewhere on the wide lens glides it there (a drag follows the finger directly).
+    val shown by androidx.compose.animation.core.animateOffsetAsState(
+        pos.value,
+        if (dragging) androidx.compose.animation.core.snap() else tween(340, easing = androidx.compose.animation.core.CubicBezierEasing(0.25f, 0.8f, 0.25f, 1f)),
+        label = "aim",
+    )
+    val cx = wide.left + shown.x * wide.width
+    val cy = wide.top + shown.y * wide.height
     androidx.compose.runtime.DisposableEffect(Unit) { onDispose { shared.value = null } }
     Box(
         Modifier
