@@ -482,12 +482,12 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
 
     /** Save the current position into preset slot `i` (the user's long-press); `done(true)` once the camera confirms. */
     fun savePreset(i: Int, done: (Boolean) -> Unit) = scope.launch {
-        val ok = try { model.backend.ptz(sn, PtzOp.SavePreset(i)); true } catch (e: Exception) { message = "Couldn't save preset ${i + 1}: ${e.message}"; false }
+        val ok = try { model.backend.ptz(sn, PtzOp.SavePreset(i)); true } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { message = "Couldn't save preset ${i + 1}: ${e.message}"; false }
         done(ok)
     }
 
     /** The PTZ lens's optical zoom (1–8×) as last set here (the camera doesn't report it). */
-    var ptzZoom by mutableStateOf(1)
+    var ptzZoom by mutableStateOf(model.settings.ptzZoom(sn).coerceIn(1, 8))
         private set
     private var zoomSend: Job? = null
 
@@ -496,6 +496,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         val z = level.coerceIn(1, 8)
         if (z == ptzZoom) return
         ptzZoom = z
+        model.settings.setPtzZoom(sn, z)
         zoomSend?.cancel()
         zoomSend = scope.launch {
             kotlinx.coroutines.delay(150)
@@ -504,7 +505,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     }
 
     fun ptz(op: PtzOp) = scope.launch {
-        try { model.backend.ptz(sn, op) } catch (e: Exception) { message = "PTZ: ${e.message}" }
+        try { model.backend.ptz(sn, op) } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { message = "PTZ: ${e.message}" }
     }
 
     fun setNightVision(v: Int) {
@@ -527,7 +528,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         resumeAt = null
         tab = "playback"
         message = null
-        day = event?.let { LocalDate.parse(it.start.substring(0, 10)) } ?: LocalDate.now()
+        day = event?.let { runCatching { LocalDate.parse(it.start.take(10)) }.getOrNull() } ?: LocalDate.now()
         autoplay = event?.id ?: true
         span = if (event != null) 1800f else 3 * 3600f
         loadDay()

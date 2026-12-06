@@ -14,7 +14,9 @@ class EufyFixApp : Application() {
         super.onCreate()
         // The native backend (core module): eufy cloud + P2P straight to the HomeBase.
         DirectFactory.instance = object : DirectFactory {
-            private val log: (String) -> Unit = { Log.d("eufy-core", it) }
+            // Core logs name cameras, people and paths: only in a debuggable build.
+            private val debuggable = applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
+            private val log: (String) -> Unit = { if (debuggable) Log.d("eufy-core", it) }
             override fun auth(store: SessionStore): EufyAuth = DirectAuth(store, log)
             override fun backend(store: SessionStore, remoteKeys: SessionStore): EufyBackend = DirectBackend(store, log, remoteKeys = remoteKeys)
         }

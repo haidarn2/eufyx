@@ -53,6 +53,9 @@ internal object ContinuousPlayback {
      * and at 3.5 s every attempt was abandoned just before its answer, over and over: the "stuck after seeking".
      */
     private const val REASK_MS = 8_000L
+
+/** Most footage queued ahead of the playhead, whatever the speed (the heap isn't large). */
+private const val QUEUE_MAX_BYTES = 48L * 1024 * 1024
     /** The error a stuck feed ends with (the player reopens it on a fresh connection). */
     const val STUCK = "the HomeBase stopped answering"
     /** At most one play this often (see startFeed). */
@@ -319,8 +322,12 @@ internal object ContinuousPlayback {
             startFeed(resume)
         }
 
+        /** Bytes waiting in the queue (only counted once it's well ahead, where the cap can matter). */
+        private fun queueBytes(): Long { var n = 0L; for (it in queue) n += it.data.size; return n }
+
         private fun throttle() {
-            if (heldResume == null && feed != 0 && gate == null && ahead() > highMs()) {
+            // Far ahead in time, or (fast speeds of 4K footage: minutes ahead) in memory: stop at a keyframe.
+            if (heldResume == null && feed != 0 && gate == null && (ahead() > highMs() || (ahead() > lowMs() && queueBytes() > QUEUE_MAX_BYTES))) {
                 val k = cutAtLastKey() ?: return
                 halt()
                 heldResume = k
@@ -495,6 +502,10 @@ internal object ContinuousPlayback {
                     keep(all)
                     halt()
                     gate = null
+                    // A scrub's feed still waiting its turn (or its play waiting out the stop gap) is for a place we're
+                    // no longer going to: left armed, it would jump the picture there later, or send a play unread.
+                    deferredFeed = null
+                    playDueAt = 0L
                     history = ArrayList(seg.items.subList(0, sk))
                     historyBytes = history.sumOf { it.data.size.toLong() }
                     queue = ArrayList(seg.items.subList(sk, seg.items.size))

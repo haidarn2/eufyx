@@ -82,12 +82,17 @@ internal class P2PSession(
 ) : AutoCloseable {
     private val level1Key = P2PWire.level1Key(stationSn, p2pDid)
     private val socket = DatagramSocket(null as java.net.SocketAddress?).apply {
-        reuseAddress = false
-        try { receiveBufferSize = 4 * 1024 * 1024 } catch (_: Exception) {}
-        bind(InetSocketAddress(0))
-        NetworkBinder.pin(this)
-        try { this.broadcast = true } catch (_: Exception) {}
-        soTimeout = 20
+        try {
+            reuseAddress = false
+            try { receiveBufferSize = 4 * 1024 * 1024 } catch (_: Exception) {}
+            bind(InetSocketAddress(0))
+            NetworkBinder.pin(this)
+            try { this.broadcast = true } catch (_: Exception) {}
+            soTimeout = 20
+        } catch (e: Exception) {
+            close() // the session never gets made, so nothing else would
+            throw e
+        }
     }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val closed = AtomicBoolean(false)

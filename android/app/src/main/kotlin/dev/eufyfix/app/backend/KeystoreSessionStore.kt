@@ -21,6 +21,8 @@ import javax.crypto.spec.GCMParameterSpec
 class KeystoreSessionStore(context: Context, private val name: String = "session.bin") : SessionStore {
     private val file = File(context.filesDir, name)
     private val import = File(context.filesDir, "session.import.json")
+    /** The import hook is for testing: a release build ignores the file. */
+    private val importAllowed = context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
 
     private fun key(): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
@@ -38,7 +40,7 @@ class KeystoreSessionStore(context: Context, private val name: String = "session
 
     @Synchronized
     override fun load(): String? {
-        if (import.exists()) {
+        if (importAllowed && import.exists()) {
             val text = runCatching { import.readText() }.getOrNull()
             import.delete()
             if (!text.isNullOrBlank()) save(text)
@@ -57,9 +59,15 @@ class KeystoreSessionStore(context: Context, private val name: String = "session
         val c = Cipher.getInstance("AES/GCM/NoPadding")
         c.init(Cipher.ENCRYPT_MODE, key())
         val out = c.iv + c.doFinal(json.toByteArray(Charsets.UTF_8))
-        val tmp = File(file.parentFile, "$name.tmp")
-        tmp.writeBytes(out)
-        tmp.renameTo(file)
+        // A temp file of its own: the backend, sign-in and push each hold a store for this file, and two saves
+        // sharing one temp name could rename a half-written file into place.
+        val tmp = File.createTempFile(name, ".tmp", file.parentFile)
+        try {
+            tmp.writeBytes(out)
+            if (!tmp.renameTo(file)) { file.delete(); tmp.renameTo(file) }
+        } finally {
+            tmp.delete()
+        }
     }
 
     @Synchronized

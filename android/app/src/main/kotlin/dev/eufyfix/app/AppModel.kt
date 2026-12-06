@@ -263,7 +263,10 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         (backend as? dev.eufyfix.core.direct.DirectBackend)?.resume()
         if (_auth.value?.let { it is AuthState.SignedIn } != false) {
             viewModelScope.launch {
-                for (sn in pictureFailed.toList()) launch { loadPicture(sn) }
+                // Back after a while (the process lives on behind the notification service, for days): the list,
+                // on/off states and card pictures are re-read; loadPicture skips a picture that hasn't changed.
+                if (homeAt > 0 && System.currentTimeMillis() - homeAt > 5 * 60_000) refresh(quiet = true)
+                else for (sn in pictureFailed.toList()) launch { loadPicture(sn) }
                 if (eventsWatched && System.currentTimeMillis() - eventsAt > 60_000) loadEvents()
             }
         }
@@ -333,6 +336,18 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     fun verify(code: String) = authStep { it.verify(code) }
 
     fun signOut() = viewModelScope.launch {
+        dropSession()
+        _auth.value = AuthState.SignedOut
+    }
+
+    /** eufy rejected the token (another sign-in took this slot, a password change): back to sign-in, with a reason. */
+    private fun sessionExpired(why: String) = viewModelScope.launch {
+        android.util.Log.w("eufy-app", "session rejected: $why")
+        dropSession()
+        _auth.value = AuthState.Failed("eufy signed this phone out. Sign in again.")
+    }
+
+    private suspend fun dropSession() {
         settings.notifyEnabled = false
         dev.eufyfix.app.push.PushService.forget(getApplication())
         runCatching { authApi?.signOut() }
@@ -347,7 +362,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
             eventDir.listFiles()?.forEach { it.delete() }
             runCatching { Backends.remoteKeyStore(getApplication()).clear() }
         }
-        _auth.value = AuthState.SignedOut
+        homeAt = 0L
         _home.value = HomeState()
     }
 
@@ -357,16 +372,27 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { onAuth(runCatching { step(a) }.getOrElse { AuthState.Failed(it.message ?: it.toString()) }) }
     }
 
-    fun refresh() {
+    /** When the device list was last read (0: not yet). */
+    private var homeAt = 0L
+
+    /** `quiet`: a background freshen (coming back to the app): no spinner, and a failure keeps what's shown. */
+    fun refresh(quiet: Boolean = false) {
         refreshJob?.cancel()
         refreshJob = viewModelScope.launch {
-            _home.update { it.copy(loading = true, error = null) }
+            if (!quiet) _home.update { it.copy(loading = true, error = null) }
             val devices = try {
                 backend.devices(refresh = true)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e // a newer refresh replaced this one; it reports for itself
+            } catch (e: dev.eufyfix.core.direct.SessionExpiredException) {
+                _home.update { it.copy(loading = false) }
+                sessionExpired(e.message ?: "token rejected")
+                return@launch
             } catch (e: Exception) {
-                _home.update { it.copy(loading = false, error = e.message ?: e.toString()) }
+                _home.update { if (quiet && it.cameras.isNotEmpty()) it.copy(loading = false) else it.copy(loading = false, error = e.message ?: e.toString()) }
                 return@launch
             }
+            homeAt = System.currentTimeMillis()
             val sorted = devices.sortedBy { it.name.lowercase() }
             withContext(Dispatchers.IO) { cache.saveDevices(sorted) }
             _home.update {
@@ -571,7 +597,8 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         eventPics.get(key)?.let { return it }
         val f = java.io.File(eventDir, "$key.jpg")
         val jpeg = withContext(Dispatchers.IO) { if (f.exists()) runCatching { f.readBytes() }.getOrNull() else null }
-            ?: (runCatching { backend.eventPicture(e.sn, e.id) }.getOrNull()?.jpeg ?: return null).also { bytes ->
+            ?: (try { backend.eventPicture(e.sn, e.id) } catch (c: kotlinx.coroutines.CancellationException) { throw c } catch (_: Exception) { null }
+                ?.jpeg ?: return null).also { bytes ->
                 withContext(Dispatchers.IO) {
                     runCatching {
                         eventDir.mkdirs()
@@ -631,6 +658,10 @@ class Settings(context: Context) {
 
     fun lensView(sn: String): String = prefs.getString("lens.$sn", "both") ?: "both"
     fun setLensView(sn: String, v: String) = prefs.edit().putString("lens.$sn", v).apply()
+
+    /** The PTZ zoom last set from this phone (the camera doesn't report it). */
+    fun ptzZoom(sn: String): Int = prefs.getInt("ptzZoom.$sn", 1)
+    fun setPtzZoom(sn: String, v: Int) = prefs.edit().putInt("ptzZoom.$sn", v).apply()
 
     var playbackSpeed: Int
         get() = prefs.getInt("pbSpeed", 1)

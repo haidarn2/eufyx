@@ -5,6 +5,7 @@ import dev.eufyfix.core.api.RecordedEvent
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonElement
 import java.util.concurrent.ConcurrentHashMap
 
@@ -27,6 +28,12 @@ internal class StationDb(private val backend: DirectBackend) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>?) = size > 40
     }
     private val queues = ConcurrentHashMap<String, Mutex>()
+    /**
+     * Event pictures take this first, waiting in the caller's coroutine: a row flung past gives up its place (the
+     * read itself, once started, still runs to the end in [scope]), and only one picture at a time stands in the
+     * station queue, so a clip or a day read asked for meanwhile goes next instead of after every thumbnail.
+     */
+    private val pictureGates = ConcurrentHashMap<String, Mutex>()
 
     /**
      * Reads in flight, by what they read. A read runs in our own scope, so a caller that goes away (a day changed
@@ -85,6 +92,8 @@ internal class StationDb(private val backend: DirectBackend) {
         fun table(name: String) = groups.firstOrNull { it["table_name"].str == name }?.get("payload").arr ?: emptyList()
         val d = Day(System.currentTimeMillis(), table("history_record_info"), table("record_crop_picture_info"))
         dayCache[key] = d
+        // Each entry is a whole station-day of rows: keep the newest dozen reads, not every day ever looked at.
+        if (dayCache.size > 12) dayCache.entries.sortedBy { it.value.at }.take(dayCache.size - 12).forEach { dayCache.remove(it.key, it.value) }
         return d
     }
 
@@ -196,7 +205,9 @@ internal class StationDb(private val backend: DirectBackend) {
         noPicture[file]?.let { if (System.currentTimeMillis() - it < 600_000) return null }
         val stationSn = backend.info(sn).stationSn
         val jpeg = synchronized(images) { images[file] } ?: try {
-            shared("img|$file") { queued(stationSn) { backend.controlSession(sn).requestImage(file, timeoutMs = 6_000) } }
+            pictureGates.getOrPut(stationSn) { Mutex() }.withLock {
+                shared("img|$file") { queued(stationSn) { backend.controlSession(sn).requestImage(file, timeoutMs = 6_000) } }
+            }
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {

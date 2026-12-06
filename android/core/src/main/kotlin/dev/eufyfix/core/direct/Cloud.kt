@@ -277,12 +277,15 @@ class EufyCloud(
         val okHost = Regex("^security-app(-(eu|ie))?\\.eufylife\\.com$").matches(u.host) ||
             Regex("^zhixin-security-[a-z0-9-]+\\.s3(\\.[a-z0-9-]+)?\\.amazonaws\\.com$").matches(u.host)
         if (u.scheme != "https" || !okHost) return@withContext null
-        val req = Request.Builder().url(u)
-            .header("x-auth-token", s.authToken)
-            .header("gtoken", Crypto.md5Hex(s.accountUserId.ifEmpty { s.userId }))
-            .header("app-name", "eufy_mega")
-            .header("model-type", "PHONE")
-            .get().build()
+        // The session's token goes only to eufy's own hosts; the S3 links are presigned and need none.
+        val req = Request.Builder().url(u).apply {
+            if (u.host.endsWith(".eufylife.com")) {
+                header("x-auth-token", s.authToken)
+                header("gtoken", Crypto.md5Hex(s.accountUserId.ifEmpty { s.userId }))
+                header("app-name", "eufy_mega")
+                header("model-type", "PHONE")
+            }
+        }.get().build()
         http.newCall(req).execute().use { res ->
             if (!res.isSuccessful) return@withContext null
             val b = res.body.bytes()

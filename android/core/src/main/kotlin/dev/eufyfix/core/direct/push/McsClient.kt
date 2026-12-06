@@ -144,7 +144,8 @@ class McsClient(
                     send(TAG_HEARTBEAT_ACK, ProtoWriter().apply { m.long(2)?.let { int(2, it) } }.toByteArray())
                 }
                 TAG_CLOSE -> throw java.io.IOException("Google closed the connection")
-                TAG_DATA_MESSAGE -> onData(ProtoMessage.parse(body))
+                // One message we can't read mustn't drop the connection (it would come again on every reconnect).
+                TAG_DATA_MESSAGE -> try { onData(ProtoMessage.parse(body)) } catch (e: Exception) { log("[push] unreadable message skipped: ${e.message}") }
                 else -> Unit // acks, iq stanzas, presence: nothing to do
             }
         }
@@ -218,7 +219,13 @@ class McsClient(
     private fun readFully(i: InputStream, b: ByteArray) {
         var n = 0
         while (n < b.size) {
-            val r = try { i.read(b, n, b.size - n) } catch (_: SocketTimeoutException) { continue }
+            val r = try {
+                i.read(b, n, b.size - n)
+            } catch (e: SocketTimeoutException) {
+                // A link that stalls mid-frame is as dead as a silent one.
+                if (System.currentTimeMillis() - lastRxMs > 6 * 60_000) throw java.io.IOException("stalled mid-frame")
+                continue
+            }
             if (r < 0) throw java.io.IOException("closed mid-frame")
             n += r
         }

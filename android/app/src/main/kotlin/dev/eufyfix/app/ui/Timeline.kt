@@ -117,7 +117,7 @@ fun Timeline(
      */
     snapToEvents: Boolean = false,
 ) {
-    val text = rememberTextMeasurer()
+    val text = rememberTextMeasurer(cacheSize = 64) // every tick label, redrawn each frame while it moves
     val scrubNow by rememberUpdatedState(scrubbable)
     val snapNow by rememberUpdatedState(snapToEvents)
     // The three days joined in this day's seconds, once per change (not on every draw).

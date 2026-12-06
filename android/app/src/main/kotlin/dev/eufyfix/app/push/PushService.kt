@@ -58,7 +58,9 @@ class PushService : Service() {
         if (Build.VERSION.SDK_INT >= 34) startForeground(ID_SERVICE, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         else startForeground(ID_SERVICE, n)
 
-        val log: (String) -> Unit = { Log.d("eufy-push", it) }
+        // Push payloads carry camera and people's names: logged only in a debuggable build.
+        val debuggable = applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
+        val log: (String) -> Unit = { if (debuggable) Log.d("eufy-push", it) }
         val r = PushReceiver(
             Backends.sessionStore(this),
             KeystoreSessionStore(applicationContext, "push.bin"),
@@ -135,13 +137,22 @@ class PushService : Service() {
         )
         // The picture, when eufy sent one and it arrives quickly; otherwise the notification goes out without it.
         val pic = withTimeoutOrNull(6_000) { receiver?.picture(e, d) }
-        val bmp = pic?.let { runCatching { BitmapFactory.decodeByteArray(it, 0, it.size) }.getOrNull() }
+        val bmp = pic?.let { decodeForNotification(it) }
         if (bmp != null) {
             b.setLargeIcon(bmp)
             b.setStyle(Notification.BigPictureStyle().bigPicture(bmp).setSummaryText(text))
         }
         getSystemService(NotificationManager::class.java).notify(id, b.build())
     }
+
+    /** A push picture can be a full-size 4K JPEG: decoded at about 1024 px wide, plenty for a notification. */
+    private fun decodeForNotification(jpeg: ByteArray): android.graphics.Bitmap? = runCatching {
+        val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, o)
+        var sample = 1
+        while (o.outWidth / (sample * 2) >= 1024) sample *= 2
+        BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, BitmapFactory.Options().apply { inSampleSize = sample })
+    }.getOrNull()
 
     companion object {
         const val CH_SERVICE = "service"

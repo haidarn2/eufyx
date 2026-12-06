@@ -435,6 +435,7 @@ internal fun EventRow(model: AppModel, e: RecordedEvent, camera: String?, select
     var tried by remember(e.sn, e.id) { mutableStateOf(pic != null) }
     LaunchedEffect(e.sn, e.id) {
         if (pic == null) {
+            kotlinx.coroutines.delay(150) // a row flung straight past never asks the HomeBase at all
             pic = model.eventPicture(e)
             tried = true
         }

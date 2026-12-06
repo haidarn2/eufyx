@@ -25,6 +25,10 @@ internal object EventPlayback {
     private const val MISSING = -111
     private const val FIRST_FRAME_WAIT_MS = 20_000L
     private const val IDLE_END_MS = 15_000L
+    /** After backing out mid-transfer: the station carries on sending (there's no known cancel), so hold the queue
+     *  until it finishes or goes quiet, or the next clip on this channel would get the rest of this one. */
+    private const val DRAIN_QUIET_MS = 1_500L
+    private const val DRAIN_MAX_MS = 8_000L
 
     fun open(b: DirectBackend, scope: CoroutineScope, sn: String, eventId: String, sink: MediaSink, log: (String) -> Unit): StreamHandle {
         val h = object : StreamHandle {
@@ -40,6 +44,7 @@ internal object EventPlayback {
                 val channel = b.cameraChannel(sn)
                 val stationSn = b.info(sn).stationSn
                 b.db.queued(stationSn) {
+                    if (h.closed) return@queued // backed out while waiting in the queue: don't ask for it at all
                     val session = b.controlSession(sn)
                     download(session, channel, path, sink, { h.closed }, log)
                 }
@@ -99,8 +104,14 @@ internal object EventPlayback {
             session.sendStringPair(Cmd.DOWNLOAD_VIDEO, path, session.adminUserId, channel)
             while (!done.isCompleted) {
                 delay(250)
-                // Closed (backed out, another clip): stop waiting so the station's queue is free for the next read.
-                if (closed()) { done.complete(null); break }
+                // Closed (backed out, another clip): let the rest of this transfer run out first (see DRAIN_*).
+                if (closed()) {
+                    val since = System.currentTimeMillis()
+                    while (!done.isCompleted && receivedFlag.get() && session.isConnected &&
+                        System.currentTimeMillis() - lastFrame.get() < DRAIN_QUIET_MS && System.currentTimeMillis() - since < DRAIN_MAX_MS) delay(100)
+                    done.complete(null)
+                    break
+                }
                 val now = System.currentTimeMillis()
                 val received = receivedFlag.get()
                 val lastFrameAt = lastFrame.get()
