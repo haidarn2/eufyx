@@ -12,7 +12,7 @@ pub enum Icon {
     Check, Close, Back, Live, Joystick, Replay, History, Refresh, Camera, Sound, Mute, Up, Down, Left, Right, Home,
     Minus, Plus, Expand, Collapse, Moon, Settings, Play, PrevClip, NextClip, FastForward, Edit, Pause, Calendar, Lock,
     Base, Plug, Person, Vehicle, Pet, Motion, Wifi, Cell, Globe, Bell, Cams, Eye, EyeOff, Mail, Search, Key, Power,
-    Target, Grid, Record, Download, Trash, More, Folder,
+    Target, Grid, Record, Download, Trash, More, Folder, Star, StarFill, Unlock,
 }
 
 struct Sub {
@@ -83,6 +83,9 @@ fn def(i: Icon) -> (&'static [&'static str], &'static [usize], f32) {
         Trash => (&["M4.5 7h15", "M9.5 7V4.5h5V7", "M6.5 7l1 12.5h9l1-12.5", "M10 11v5M14 11v5"], &[], 2.0),
         More => (&["M6 12h.01M12 12h.01M18 12h.01"], &[], 3.2),
         Folder => (&["M3.5 7A1.5 1.5 0 0 1 5 5.5h4.2l2 2.2H19A1.5 1.5 0 0 1 20.5 9.2v8.3A1.5 1.5 0 0 1 19 19H5a1.5 1.5 0 0 1-1.5-1.5z"], &[], 2.0),
+        Star => (&["M12 3.8l2.5 5.1 5.6.8-4.05 3.95.95 5.6L12 16.6l-5 2.65.95-5.6L3.9 9.7l5.6-.8z"], &[], 1.8),
+        StarFill => (&["M12 3.8l2.5 5.1 5.6.8-4.05 3.95.95 5.6L12 16.6l-5 2.65.95-5.6L3.9 9.7l5.6-.8z"], &[0], 1.8),
+        Unlock => (&["M7.5 10.5h9A2.5 2.5 0 0 1 19 13v5a2.5 2.5 0 0 1-2.5 2.5h-9A2.5 2.5 0 0 1 5 18v-5a2.5 2.5 0 0 1 2.5-2.5z", "M8 10.5V8a4 4 0 0 1 7.75-1.4M12 14.5v2"], &[], 2.0),
     }
 }
 

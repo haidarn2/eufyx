@@ -38,6 +38,10 @@ pub enum Screen {
     Camera(String),
     /// Live from several cameras at once.
     Grid(Box<crate::grid::GridScreen>),
+    /// A smart lock's page.
+    Lock(String),
+    /// The face roster.
+    People,
 }
 
 /// What a page asks the navigation to do.
@@ -48,6 +52,10 @@ pub enum Nav {
     HomeBase(String),
     Camera(String),
     Grid,
+    Lock(String),
+    People,
+    /// The Events tab showing one person's events: (person id, label, when their face pictures were taken).
+    PersonEvents(String, String, Vec<String>),
 }
 
 pub struct Media {
@@ -65,7 +73,11 @@ pub struct App {
     events: crate::events::EventsUi,
     homebase: Option<crate::homebase::HomeBaseUi>,
     camera: Option<crate::camera::CameraUi>,
-    /// Tests: `EUFYX_START` = "grid" | "live:<serial>" opens that once the cameras are known.
+    lock: Option<crate::lock_page::LockUi>,
+    people: Option<crate::people::PeopleUi>,
+    edits: crate::event_edit::EventEdits,
+    /// Tests: `EUFYX_START` = "grid" | "live:<serial>" | "lock:<serial>" | "people" | "events" opens that once the
+    /// cameras are known.
     start: Option<String>,
 }
 
@@ -74,7 +86,8 @@ impl App {
         let model = Model::new(ctx);
         let signin = crate::signin::SignIn::new(&model);
         let start = std::env::var("EUFYX_START").ok().filter(|s| !s.is_empty());
-        App { model, screen: Screen::Home, tab: Tab::Cameras, media, signin, events: crate::events::EventsUi::default(), homebase: None, camera: None, start }
+        let edits = crate::event_edit::EventEdits::new(ctx);
+        App { model, screen: Screen::Home, tab: Tab::Cameras, media, signin, events: crate::events::EventsUi::default(), homebase: None, camera: None, lock: None, people: None, edits, start }
     }
 
     pub fn in_player(&self) -> bool { matches!(self.screen, Screen::Player(..)) }
@@ -142,6 +155,14 @@ impl App {
                         g.close(&mut self.model);
                         Back::Home
                     }
+                    Screen::Lock(_) => {
+                        self.lock = None;
+                        Back::Home
+                    }
+                    Screen::People => {
+                        self.people = None;
+                        Back::Home
+                    }
                     Screen::Home => {
                         if self.tab != Tab::Cameras {
                             self.tab = Tab::Cameras;
@@ -190,6 +211,25 @@ impl App {
                 }
                 self.screen = Screen::Grid(Box::new(crate::grid::GridScreen::new(&mut self.model, &self.media)));
             }
+            Nav::Lock(sn) => {
+                self.lock = None;
+                self.screen = Screen::Lock(sn);
+            }
+            Nav::People => {
+                self.people = None;
+                self.screen = Screen::People;
+            }
+            Nav::PersonEvents(id, label, seen) => {
+                self.people = None;
+                self.screen = Screen::Home;
+                self.model.events_camera = None;
+                self.events.person = Some((id, label));
+                self.events.person_seen = seen.iter().filter_map(|t| chrono::NaiveDateTime::parse_from_str(t.get(..19).unwrap_or(""), "%Y-%m-%d %H:%M:%S").ok()).collect();
+                self.model.events_scroll_top += 1;
+                if self.tab != Tab::Events {
+                    self.select_tab(Tab::Events);
+                }
+            }
         }
     }
 
@@ -213,9 +253,15 @@ impl App {
                 self.go(Nav::Grid);
             } else if let Some(sn) = s.strip_prefix("live:") {
                 self.go(Nav::Player { sn: sn.to_string(), tab: "live", event: None });
+            } else if let Some(sn) = s.strip_prefix("lock:") {
+                self.go(Nav::Lock(sn.to_string()));
+            } else if s == "people" {
+                self.go(Nav::People);
+            } else if s == "events" {
+                self.select_tab(Tab::Events);
             }
         }
-        let esc = root.input(|i| i.key_pressed(Key::Escape)) && !root.ctx().egui_wants_keyboard_input();
+        let esc = root.input(|i| i.key_pressed(Key::Escape)) && !root.ctx().egui_wants_keyboard_input() && !self.edits.dialog_open();
         let f5 = root.input(|i| i.key_pressed(Key::F5));
         let mut nav: Option<Nav>;
         match &mut self.screen {
@@ -247,6 +293,22 @@ impl App {
                     nav = Some(Nav::Back);
                 }
             }
+            Screen::Lock(sn) => {
+                let sn = sn.clone();
+                let l = self.lock.get_or_insert_with(|| crate::lock_page::LockUi::new(&self.model, &sn));
+                nav = l.show(root, &mut self.model, f5);
+                if esc && nav.is_none() && !l.consumed_escape() {
+                    nav = Some(Nav::Back);
+                }
+            }
+            Screen::People => {
+                let p = self.people.get_or_insert_with(|| crate::people::PeopleUi::new(&self.model));
+                let (n, pick) = p.show(root, &mut self.model, f5);
+                nav = n.or(pick.map(|(id, label, seen)| Nav::PersonEvents(id, label, seen)));
+                if esc && nav.is_none() {
+                    nav = Some(Nav::Back);
+                }
+            }
             Screen::Home => {
                 nav = self.tabs(root, f5);
                 if esc && nav.is_none() && self.tab != Tab::Cameras {
@@ -254,6 +316,8 @@ impl App {
                 }
             }
         }
+        // Favourites and deletes asked for by an event row (the Events tab or the player's list).
+        self.edits.show(root, &mut self.model);
         if let Some(n) = nav {
             self.go(n);
             root.ctx().request_repaint();
@@ -284,12 +348,16 @@ impl App {
                         HomeAction::Details(sn) => Nav::Camera(sn),
                         HomeAction::HomeBase(sn) => Nav::HomeBase(sn),
                         HomeAction::Grid => Nav::Grid,
+                        HomeAction::Lock(sn) => Nav::Lock(sn),
                     });
                 }
             }
             Tab::Events => {
                 if let Some(e) = self.events.show(&mut child, &mut self.model, f5) {
                     nav = Some(Nav::Player { sn: e.sn.clone(), tab: "playback", event: Some(e) });
+                }
+                if std::mem::take(&mut self.events.open_people) {
+                    nav = Some(Nav::People);
                 }
             }
             Tab::Settings => crate::settings_page::show(&mut child, &mut self.model),

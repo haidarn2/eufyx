@@ -48,16 +48,47 @@ struct Feed {
     paused: bool,
 }
 
-fn build_feed(st: &EventsState, camera: Option<&str>, kind: Option<&str>, resume_at: usize) -> Feed {
+/// The feed's filters beyond the camera: what was detected, favourites only, one person.
+#[derive(Clone, Copy, Default)]
+struct Filters<'a> {
+    kind: Option<&'a str>,
+    favourites: bool,
+    person: Option<&'a str>,
+    /// When the person's face pictures were taken: an event during one of them (±5 s) is theirs too.
+    seen: &'a [chrono::NaiveDateTime],
+}
+
+impl Filters<'_> {
+    fn any(&self) -> bool { self.kind.is_some() || self.favourites || self.person.is_some() }
+    fn keep(&self, e: &RecordedEvent) -> bool {
+        self.kind.map(|k| if e.types.is_empty() { k == "motion" } else { e.types.iter().any(|t| t == k) }).unwrap_or(true)
+            && (!self.favourites || e.favorite)
+            && self.person.map(|p| e.person_ids.iter().any(|x| x == p) || seen_during(self.seen, e)).unwrap_or(true)
+    }
+}
+
+fn stamp(s: &str) -> Option<chrono::NaiveDateTime> { chrono::NaiveDateTime::parse_from_str(s.trim().get(..19)?, "%Y-%m-%d %H:%M:%S").ok() }
+
+/// One of the times falls within the event (5 s either side).
+fn seen_during(seen: &[chrono::NaiveDateTime], e: &RecordedEvent) -> bool {
+    if seen.is_empty() {
+        return false;
+    }
+    let (Some(a), Some(b)) = (stamp(&e.start), stamp(&e.end)) else { return false };
+    let slack = chrono::Duration::seconds(5);
+    seen.iter().any(|t| *t >= a - slack && *t <= b.max(a) + slack)
+}
+
+fn build_feed(st: &EventsState, camera: Option<&str>, f: Filters, resume_at: usize) -> Feed {
     let mut rows = Vec::new();
     let mut counts = std::collections::HashMap::new();
-    let filtered = camera.is_some() || kind.is_some();
+    let filtered = camera.is_some() || f.any();
     let mut empty_run = 0;
     let mut empty_newest: Option<NaiveDate> = None;
     for (i, d) in st.days.iter().enumerate() {
         let shown: Option<Vec<&RecordedEvent>> = d.events.as_ref().map(|all| {
             all.iter()
-                .filter(|e| camera.map(|c| e.sn == c).unwrap_or(true) && kind.map(|k| if e.types.is_empty() { k == "motion" } else { e.types.iter().any(|t| t == k) }).unwrap_or(true))
+                .filter(|e| camera.map(|c| e.sn == c).unwrap_or(true) && f.keep(e))
                 .collect()
         });
         rows.push(Row::Day { day: d.day, count: shown.as_ref().map(|s| s.len()), first: i == 0 });
@@ -110,6 +141,16 @@ pub struct EventsUi {
     camera_menu: Option<u64>,
     calendar: Option<(u64, NaiveDate)>,
     offset: f32,
+    /// Favourites only.
+    favourites: bool,
+    /// One person's events: (person id, how to call them), and when their face pictures were taken.
+    pub person: Option<(String, String)>,
+    pub person_seen: Vec<chrono::NaiveDateTime>,
+    /// Choosing events to delete, and the ones chosen (serial, id).
+    selecting: bool,
+    chosen: Vec<(String, String)>,
+    /// The People page was asked for (the app opens it).
+    pub open_people: bool,
 }
 
 impl EventsUi {
@@ -120,14 +161,23 @@ impl EventsUi {
             m.load_events(None);
         }
         let camera = m.events_camera.clone();
-        let feed = build_feed(&m.events, camera.as_deref(), self.kind.as_deref(), self.resume_at);
+        let filters = Filters { kind: self.kind.as_deref(), favourites: self.favourites, person: self.person.as_ref().map(|p| p.0.as_str()), seen: &self.person_seen };
+        let feed = build_feed(&m.events, camera.as_deref(), filters, self.resume_at);
+        // The chosen events still listed (a delete takes them out of the feed).
+        if self.selecting {
+            let had = !self.chosen.is_empty();
+            self.chosen.retain(|(sn, id)| feed.rows.iter().any(|r| matches!(r, Row::Event { e, .. } if &e.sn == sn && &e.id == id)));
+            if had && self.chosen.is_empty() {
+                self.selecting = false;
+            }
+        }
         // A new feed starts at the top; a filter change restarts the empty-day count.
         if m.events_scroll_top != self.seen_top {
             self.seen_top = m.events_scroll_top;
             self.pending_day = None;
             self.scroll_to = Some(0.0);
         }
-        let key = format!("{:?}|{:?}", camera, self.kind);
+        let key = format!("{:?}|{:?}|{}|{:?}", camera, self.kind, self.favourites, self.person.as_ref().map(|p| &p.0));
         if key != self.seen_key {
             if !self.seen_key.is_empty() {
                 self.resume_at = 0;
@@ -157,8 +207,37 @@ impl EventsUi {
         let short = ui.available_height() < 480.0;
         let refresh = f5 || {
             let (hr, _) = ui.allocate_exact_size(Vec2::new(full, 56.0), Sense::hover());
-            text(ui, Pos2::new(x0 + 20.0, hr.center().y), Align2::LEFT_CENTER, "Events", bold(20.0), TEXT);
-            icon_button(ui, Pos2::new(x0 + col - 28.0, hr.center().y), 40.0, Icon::Refresh, 20.0, TEXT, Id::unique("ev-refresh"), true).on_hover_text("Refresh (F5)").clicked()
+            if self.selecting {
+                if icon_button(ui, Pos2::new(x0 + 28.0, hr.center().y), 40.0, Icon::Close, 20.0, TEXT, Id::unique("ev-sel-cancel"), true).on_hover_text("Stop choosing").clicked() {
+                    self.selecting = false;
+                    self.chosen.clear();
+                }
+                let n = self.chosen.len();
+                text(ui, Pos2::new(x0 + 56.0, hr.center().y), Align2::LEFT_CENTER, if n == 0 { "Choose events".to_string() } else { format!("{n} chosen") }, bold(18.0), TEXT);
+                let can = n > 0 && n <= 50;
+                let del = icon_button(ui, Pos2::new(x0 + col - 28.0, hr.center().y), 40.0, Icon::Trash, 20.0, BAD, Id::unique("ev-sel-delete"), can)
+                    .on_hover_text(if n > 50 { "At most 50 at a time" } else { "Delete the chosen events" });
+                if del.clicked() {
+                    let mut list = Vec::new();
+                    for (sn, id) in &self.chosen {
+                        if let Some(e) = m.events.days.iter().flat_map(|d| d.events.iter().flatten()).find(|e| &e.sn == sn && &e.id == id) {
+                            list.push(e.clone());
+                        }
+                    }
+                    crate::event_edit::request(ui.ctx(), crate::event_edit::Request::Delete(list));
+                }
+                false
+            } else {
+                text(ui, Pos2::new(x0 + 20.0, hr.center().y), Align2::LEFT_CENTER, "Events", bold(20.0), TEXT);
+                if icon_button(ui, Pos2::new(x0 + col - 116.0, hr.center().y), 40.0, Icon::Person, 20.0, TEXT, Id::unique("ev-people"), true).on_hover_text("People").clicked() {
+                    self.open_people = true;
+                }
+                if icon_button(ui, Pos2::new(x0 + col - 72.0, hr.center().y), 40.0, Icon::Check, 20.0, TEXT, Id::unique("ev-select"), true).on_hover_text("Choose events to delete").clicked() {
+                    self.selecting = true;
+                    self.chosen.clear();
+                }
+                icon_button(ui, Pos2::new(x0 + col - 28.0, hr.center().y), 40.0, Icon::Refresh, 20.0, TEXT, Id::unique("ev-refresh"), true).on_hover_text("Refresh (F5)").clicked()
+            }
         };
         if refresh {
             m.load_events(None);
@@ -216,6 +295,29 @@ impl EventsUi {
                 filter_changed = true;
             }
         }
+        // Second row: favourites, and the person being followed.
+        let (fr2, _) = ui.allocate_exact_size(Vec2::new(full, 40.0), Sense::hover());
+        let mut fc2 = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(Pos2::new(x0 + 16.0, fr2.top() + 3.0), Vec2::new(col - 32.0, 34.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        fc2.spacing_mut().item_spacing.x = 8.0;
+        if chip(&mut fc2, "Favourites", self.favourites, Some((if self.favourites { Icon::StarFill } else { Icon::Star }, WARN)), false, Id::unique("ev-fav")).clicked() {
+            self.favourites = !self.favourites;
+            filter_changed = true;
+        }
+        if let Some((_, label)) = self.person.clone() {
+            if chip(&mut fc2, &format!("{label}  ×"), true, Some((Icon::Person, PERSON)), false, Id::unique("ev-person")).on_hover_text("Show everyone").clicked() {
+                self.person = None;
+                self.person_seen.clear();
+                filter_changed = true;
+            }
+            // The days their face was seen (newest first): a jump to each.
+            let mut days: Vec<NaiveDate> = self.person_seen.iter().map(|t| t.date()).collect();
+            days.dedup();
+            for d in days.into_iter().take(5) {
+                if small_chip(&mut fc2, &short_date(d), d == top_day, Id::unique(("ev-seen", d))) {
+                    goto = Some(d);
+                }
+            }
+        }
         ui.add_space(4.0);
 
         // The feed.
@@ -259,7 +361,20 @@ impl EventsUi {
                             text(ui, Pos2::new(r.left() + 8.0, r.bottom() - 11.0), Align2::LEFT_CENTER, util::hour_label(*hour), bold(12.0), MUTED);
                         }
                         Row::Event { e, .. } => {
-                            if event_row(ui, m, e, names.get(&e.sn).map(String::as_str).or(Some(e.sn.as_str())), Rect::from_min_size(r.min, Vec2::new(r.width(), 88.0)), false) {
+                            let rr = Rect::from_min_size(r.min, Vec2::new(r.width(), 88.0));
+                            let clicked = event_row(ui, m, e, names.get(&e.sn).map(String::as_str).or(Some(e.sn.as_str())), rr, false);
+                            if self.selecting {
+                                let k = (e.sn.clone(), e.id.clone());
+                                let on = self.chosen.contains(&k);
+                                check_mark(ui, Pos2::new(rr.left() + 22.0, rr.top() + 22.0), on);
+                                if clicked {
+                                    if on {
+                                        self.chosen.retain(|x| *x != k);
+                                    } else {
+                                        self.chosen.push(k);
+                                    }
+                                }
+                            } else if clicked {
                                 play = Some(e.clone());
                             }
                         }
@@ -425,7 +540,7 @@ pub fn event_row(ui: &mut Ui, m: &mut Model, e: &RecordedEvent, camera: Option<&
         text(ui, br.center(), Align2::CENTER_CENTER, s, bold(10.0), Color32::WHITE);
     }
     let x = th.right() + 12.0;
-    let maxw = r.right() - x - 8.0;
+    let maxw = r.right() - x - 44.0; // the star sits at the right
     let mut ix = x;
     let y1 = r.center().y - (if camera.is_some() { 20.0 } else { 10.0 });
     for t in &types {
@@ -445,7 +560,33 @@ pub fn event_row(ui: &mut Ui, m: &mut Model, e: &RecordedEvent, camera: Option<&
         tx += 15.0;
     }
     text(ui, Pos2::new(tx, y), Align2::LEFT_CENTER, clock12(e.start_sec, false), font(12.0), if selected { TEXT } else { MUTED });
-    resp.clicked()
+    // The star (favourite), and on the clip being played, delete.
+    let star = Pos2::new(r.right() - 22.0, r.top() + 22.0);
+    let sr = icon_button(ui, star, 34.0, if e.favorite { Icon::StarFill } else { Icon::Star }, 18.0, if e.favorite { WARN } else { MUTED }, Id::unique(("ev-star", &e.sn, &e.id)), true)
+        .on_hover_text(if e.favorite { "Remove from favourites" } else { "Add to favourites" });
+    if sr.clicked() {
+        crate::event_edit::request(ui.ctx(), crate::event_edit::Request::Favorite(e.clone(), !e.favorite));
+    }
+    let mut other = sr.clicked();
+    if selected {
+        let tr = icon_button(ui, Pos2::new(r.right() - 22.0, r.bottom() - 22.0), 34.0, Icon::Trash, 17.0, MUTED, Id::unique(("ev-trash", &e.sn, &e.id)), true).on_hover_text("Delete this event");
+        if tr.clicked() {
+            crate::event_edit::request(ui.ctx(), crate::event_edit::Request::Delete(vec![e.clone()]));
+            other = true;
+        }
+    }
+    resp.clicked() && !other
+}
+
+/// A round check box (choosing events).
+fn check_mark(ui: &Ui, c: Pos2, on: bool) {
+    if on {
+        ui.painter().circle_filled(c, 11.0, ACCENT);
+        icons::paint_at(ui.painter(), Icon::Check, c, 15.0, Color32::WHITE);
+    } else {
+        ui.painter().circle_filled(c, 11.0, black(0x80));
+        ui.painter().circle_stroke(c, 10.0, Stroke::new(1.5, Color32::WHITE));
+    }
 }
 
 enum CalendarResult {
@@ -499,4 +640,30 @@ fn calendar(ui: &mut Ui, month: NaiveDate, selected: NaiveDate) -> CalendarResul
         }
     }
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ev(start: &str, end: &str, fav: bool, people: &[&str]) -> RecordedEvent {
+        RecordedEvent {
+            id: "1".into(), sn: "s".into(), start: start.into(), end: end.into(), start_sec: 0, end_sec: 0, types: vec!["person".into()],
+            favorite: fav, person_ids: people.iter().map(|p| p.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn filters() {
+        let seen = vec![stamp("2026-09-19 18:33:28").unwrap()];
+        let f = Filters { kind: None, favourites: false, person: Some("7"), seen: &seen };
+        assert!(f.keep(&ev("2026-09-19 18:33:30", "2026-09-19 18:34:00", false, &[])));
+        assert!(f.keep(&ev("2026-09-19 18:32:00", "2026-09-19 18:33:24", false, &[])));
+        assert!(!f.keep(&ev("2026-09-19 18:34:00", "2026-09-19 18:35:00", false, &[])));
+        assert!(f.keep(&ev("2026-10-01 10:00:00", "2026-10-01 10:01:00", false, &["7"])));
+        let fav = Filters { favourites: true, ..Default::default() };
+        assert!(fav.keep(&ev("2026-10-01 10:00:00", "2026-10-01 10:01:00", true, &[])));
+        assert!(!fav.keep(&ev("2026-10-01 10:00:00", "2026-10-01 10:01:00", false, &[])));
+        assert!(!Filters::default().any());
+    }
 }
