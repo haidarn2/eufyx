@@ -39,7 +39,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
+import androidx.lifecycle.viewModelScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -290,8 +290,9 @@ fun PtzMoreButton(modifier: Modifier = Modifier, onClick: () -> Unit) {
 @Composable
 fun PtzMoreSheet(ctl: PlayerController, onDismiss: () -> Unit) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val x = remember(ctl.sn) { PtzExtras(ctl, context, scope) }
+    // The player's model's scope, not the sheet's: an action under way (make home, calibrate) finishes even if the
+    // sheet is closed meanwhile.
+    val x = remember(ctl.sn) { PtzExtras(ctl, context, ctl.model.viewModelScope) }
     LaunchedEffect(x) { x.load() }
     var confirmDelete by remember { mutableStateOf<PtzPreset?>(null) }
     var confirmCalibrate by remember { mutableStateOf(false) }

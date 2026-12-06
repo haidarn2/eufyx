@@ -42,6 +42,7 @@ import dev.eufyfix.core.api.RecordedEvent
 import dev.eufyfix.core.api.StreamHandle
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -55,8 +56,13 @@ import kotlinx.coroutines.withContext
  *  - save an event clip: downloads the event's recording from the HomeBase (as the player does) into an MP4 in
  *    Movies/eufyX, then offers the share sheet.
  */
-class MediaActions(private val ctl: PlayerController, context: Context, private val scope: CoroutineScope) {
+class MediaActions(private val ctl: PlayerController, context: Context) {
     private val app = context.applicationContext
+    /**
+     * Its own scope, not the screen's: a recording or clip still has to be finished and saved after the player has
+     * closed (that's what closing it does).
+     */
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val main = Handler(Looper.getMainLooper())
 
     var recording by mutableStateOf(false)

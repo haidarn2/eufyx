@@ -92,7 +92,7 @@ fun PlayerScreen(
     val activity = LocalContext.current as? Activity
     val appContext = LocalContext.current
     // Snapshot / record live / save a clip (MediaActions.kt).
-    val media = remember(sn) { MediaActions(ctl, appContext, scope) }
+    val media = remember(sn) { MediaActions(ctl, appContext) }
 
     LaunchedEffect(sn) { ctl.open(startTab, event, at, record) }
     DisposableEffect(sn) { onDispose { ctl.close() } }

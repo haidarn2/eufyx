@@ -110,9 +110,9 @@ private class Tile(val sn: String, private val model: AppModel) {
         player.stopStream()
     }
 
-    /** The stream ended or failed: start it again, at most 3 times a minute. */
+    /** The stream ended or failed: start it again, at most 3 times a minute (false: giving up). */
     fun retry(): Boolean {
-        if (!running) return false
+        if (!running) return true // stopped on purpose (background): it starts again on the way back
         val now = System.currentTimeMillis()
         while (retries.isNotEmpty() && now - retries.first() > 60_000) retries.removeFirst()
         if (retries.size >= 3) return false
