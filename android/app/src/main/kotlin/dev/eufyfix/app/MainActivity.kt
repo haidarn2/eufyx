@@ -127,7 +127,8 @@ class MainActivity : ComponentActivity() {
                                     // A card's Events button: the Events page, today, this camera only.
                                     "events" -> {
                                         model.eventsCamera = sn
-                                        if (model.events.value.day != java.time.LocalDate.now()) model.loadEvents(java.time.LocalDate.now())
+                                        // From the top of today (even if the feed was scrolled back to older days).
+                                        model.loadEvents(java.time.LocalDate.now())
                                         tab = "events"
                                     }
                                     else -> screen = Screen.Player(sn, t, ev)
