@@ -316,6 +316,9 @@ pub struct Person {
     pub faces: usize,
     /// Whether a face picture can be fetched ([`crate::Backend::face_picture`]).
     pub has_picture: bool,
+    /// When each kept face picture was taken ("yyyy-MM-dd HH:mm:ss", station local, newest first): the moments the
+    /// station saw them, to find their events by (an event's crops rarely name the person on this firmware).
+    pub seen_at: Vec<String>,
 }
 
 impl Person {

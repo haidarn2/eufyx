@@ -42,6 +42,15 @@ pub(crate) fn face_file_ok(p: &str) -> bool {
     RE.get_or_init(|| regex_lite::Regex::new(r"^/[A-Za-z0-9_./-]+\.(jpg|jpeg|JPG|JPEG)$").unwrap()).is_match(p) && !p.contains("..")
 }
 
+/// When a face picture was taken: the 14-digit `yyyyMMddHHmmss` its file name starts with
+/// (`…/facepic/<n>/20260919183328_0_904_…jpg`), as "yyyy-MM-dd HH:mm:ss".
+pub(crate) fn file_time(path: &str) -> Option<String> {
+    let name = path.rsplit('/').next()?;
+    let d = name.get(..14)?;
+    if !d.bytes().all(|c| c.is_ascii_digit()) || name.as_bytes().get(14).map(|c| c.is_ascii_digit()).unwrap_or(false) { return None; }
+    Some(format!("{}-{}-{} {}:{}:{}", &d[..4], &d[4..6], &d[6..8], &d[8..10], &d[10..12], &d[12..14]))
+}
+
 fn full_table_query() -> Value {
     j::json!({
         "count": 2000, "start_date": "", "end_date": "", "start_id": 0, "end_id": 1, "flag": 0,
@@ -61,12 +70,15 @@ pub(crate) fn table_rows(rows: &[Value], table: &str) -> Vec<Value> {
 
 /// Build the roster from the two tables: named people first (by name), then the others, most recently seen first.
 pub(crate) fn roster_of(persons: &[Value], faces: &[Value]) -> (Vec<Person>, HashMap<String, String>) {
-    struct Acc { count: usize, newest: Option<String>, file: Option<(String, String)> }
+    struct Acc { count: usize, newest: Option<String>, file: Option<(String, String)>, seen: Vec<String> }
     let mut by: HashMap<String, Acc> = HashMap::new();
     for f in faces {
         let Some(id) = j::plain_text(f.get("person_id")).filter(|s| s != "0" && s != "-1") else { continue };
-        let a = by.entry(id).or_insert(Acc { count: 0, newest: None, file: None });
+        let a = by.entry(id).or_insert(Acc { count: 0, newest: None, file: None, seen: Vec::new() });
         a.count += 1;
+        if let Some(t) = j::sr(f.get("face_picture_content")).and_then(file_time).or_else(|| j::s(f.get("create_time")).filter(|t| t.len() >= 19 && !t.starts_with("0000"))) {
+            a.seen.push(t);
+        }
         let when = j::s(f.get("create_time")).or_else(|| j::s(f.get("update_time"))).unwrap_or_default();
         if a.newest.as_ref().map(|n| when > *n).unwrap_or(true) { a.newest = Some(when.clone()); }
         if let Some(file) = j::s(f.get("face_picture_content")).filter(|p| face_file_ok(p)) {
@@ -85,7 +97,10 @@ pub(crate) fn roster_of(persons: &[Value], faces: &[Value]) -> (Vec<Person>, Has
             (x, y) => x.or(y),
         };
         if let Some((_, f)) = a.and_then(|a| a.file.clone()) { files.insert(id.clone(), f); }
-        people.push(Person { has_picture: files.contains_key(&id), faces: a.map(|a| a.count).unwrap_or(0), id, name, last_seen });
+        let mut seen = a.map(|a| a.seen.clone()).unwrap_or_default();
+        seen.sort_by(|x, y| y.cmp(x));
+        seen.dedup();
+        people.push(Person { has_picture: files.contains_key(&id), faces: a.map(|a| a.count).unwrap_or(0), id, name, last_seen, seen_at: seen });
     }
     people.sort_by(|a, b| match (&a.name, &b.name) {
         (Some(x), Some(y)) => x.to_lowercase().cmp(&y.to_lowercase()),
@@ -188,6 +203,9 @@ mod tests {
         assert_eq!(people[2].last_seen.as_deref(), Some("2026-12-06 10:00:00"));
         assert!(!people[3].has_picture);
         assert!(is_stranger_name("STRANGER12") && is_stranger_name("") && !is_stranger_name("Strangers Inc"));
+        assert_eq!(file_time("/zx/aidata/ai_feature_picture/facepic/3/20260919183328_0_904_1758321208_123456_cor-1-2-3-4.jpg").as_deref(), Some("2026-09-19 18:33:28"));
+        assert_eq!(file_time("/x/APPF_1700000000000_0_cor-1.jpg"), None);
+        assert_eq!(people[1].seen_at, vec!["2026-11-03 10:00:00".to_string(), "2026-11-02 10:00:00".to_string()]);
         assert!(face_file_ok("/zx/hdd_data1/face/2026/a_b-1.jpg") && !face_file_ok("/zx/../a.jpg") && !face_file_ok("a.jpg"));
         let grouped = vec![j::json!({"table_name": "person_basic_info", "payload": [{"person_id": 1}]})];
         assert_eq!(table_rows(&grouped, "person_basic_info").len(), 1);
