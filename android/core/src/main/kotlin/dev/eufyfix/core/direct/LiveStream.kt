@@ -1,6 +1,7 @@
 package dev.eufyfix.core.direct
 
 import dev.eufyfix.core.api.AudioCodec
+import dev.eufyfix.core.api.Lens
 import dev.eufyfix.core.api.MediaSink
 import dev.eufyfix.core.api.VideoCodec
 import java.util.concurrent.Executors
@@ -15,6 +16,13 @@ import java.util.concurrent.TimeUnit
  * fresh P-256 public point (X‖Y hex, "IOS") — or, if the station answers with plaintext keyframes, a 1024-bit RSA
  * modulus ("Android") on the next start. It is re-sent every 3 s until video flows, then only after 6 s of
  * silence. Stop: 1350/1004. Frames are delivered on the session's receive thread.
+ *
+ * Dual-lens S4 (`lens` non-null; research/probes-2.md §1): the camera remembers the last lens a start asked for and
+ * gives it to starts that don't say, so every start says. One lens or picture-in-picture are start fields
+ * ([lensFields]); both lenses stacked need the plain start followed by `1350/6202 {camera_id:0, channel_id,
+ * msgType:16}` once its media flows (~0.35 s later the stacked picture comes, often 2688×3040 for ~2 s, then
+ * 1280×1440). Until a stacked keyframe has come after that switch, nothing is passed on, so the picture doesn't show
+ * one lens and then jump to two (after 2 s without one, the next keyframe of any shape opens it).
  */
 internal class LiveStream(
     private val session: P2PSession,
@@ -22,8 +30,39 @@ internal class LiveStream(
     private val sink: MediaSink,
     @Volatile var audio: Boolean,
     private val log: (String) -> Unit,
+    /** What a dual-lens camera should send; null for every other camera (today's start, untouched). */
+    private val lens: Lens? = null,
     private val onStopped: () -> Unit = {},
 ) {
+    companion object {
+        /** Cameras that take the lens fields: the S4 (T8172). */
+        fun isDualLens(model: String?) = model?.startsWith("T8172") == true
+
+        /** The start fields that pick a lens (measured on the S4, firmware 1.1.1.6). BOTH: none (see 6202). */
+        fun lensFields(lens: Lens): Map<String, Any?> = when (lens) {
+            Lens.BOTH -> emptyMap()
+            Lens.WIDE -> linkedMapOf("camera_type" to 0, "stitch_mode" to 1, "chn_list" to listOf(linkedMapOf("sensor" to 0, "cameraType" to 0)))
+            Lens.PTZ -> linkedMapOf("camera_type" to 1, "stitch_mode" to 1, "chn_list" to listOf(linkedMapOf("sensor" to 1, "cameraType" to 1)))
+            Lens.PIP_WIDE -> linkedMapOf(
+                "stitch_mode" to 7, "station_video_type" to 2, "chn_list" to emptyList<Any>(),
+                "pip_cord" to linkedMapOf("x1" to 650, "y1" to 650, "x2" to 1000, "y2" to 1000),
+            )
+            Lens.PIP_PTZ -> linkedMapOf("stitch_mode" to 7, "station_video_type" to 0, "chn_list" to emptyList<Any>())
+        }
+
+        /** Both lenses stacked: wide over PTZ, so the frame is about as tall as wide or taller (1280×1440, 2688×3040). */
+        fun stacked(w: Int, h: Int) = w > 0 && h > w * 0.9f
+
+        const val SWITCH_CMD = 6202
+        /** How long to wait for the stacked picture after asking for it before showing whatever comes. */
+        const val BOTH_WAIT_MS = 2_000L
+    }
+
+    /** BOTH: the 6202 is due at the next video unit (after each start). */
+    @Volatile private var switchDue = false
+    /** BOTH: output held until a stacked keyframe after the switch; `switchSentAt` 0 = not asked yet. */
+    @Volatile private var bothGate = lens == Lens.BOTH
+    private var switchSentAt = 0L
     private val ecc = Crypto.generateEc()
     private val decoder = VideoFrameDecoder(ecc.privateKey)
     private var rsa: Crypto.RsaPair? = null
@@ -34,6 +73,11 @@ internal class LiveStream(
     private val assembler = AccessUnitAssembler(intArrayOf(AccessUnitAssembler.HB2_CHUNK, AccessUnitAssembler.HB3_CHUNK)) { awaitingKeyframe = true }
     @Volatile private var awaitingKeyframe = false
     private var params: AnnexB.ParamSets? = null
+    /** The latest keyframe's picture size from its SPS (null: none parsed yet). */
+    private var spsSize: Pair<Int, Int>? = null
+    /** Units held back waiting for the stacked picture (BOTH). */
+    var gatedUnits = 0L
+        private set
     private var codec: VideoCodec = VideoCodec.H264
     private var width = 0
     private var height = 0
@@ -100,7 +144,42 @@ internal class LiveStream(
             "ClientOS" to clientOs, "accountId" to session.adminUserId, "camera_type" to 0, "entrytype" to 0,
             "key" to key, "streamtype" to 2,
         )
+        lens?.let { payload.putAll(lensFields(it)) }
+        if (lens == Lens.BOTH) {
+            // A (re)start goes back to the remembered lens: ask for both again once it flows, and hold the output.
+            switchDue = true
+            synchronized(this) { bothGate = true; switchSentAt = 0L }
+        }
         if (!session.sendMediaPayloadLevel2(Cmd.START_REALTIME_MEDIA, channel, payload)) log("[live ch$channel] start not sent (no level-2 key)")
+        else if (lens != null && lastLoggedLens != lens) { lastLoggedLens = lens; log("[live ch$channel] lens ${lens.id}") }
+    }
+
+    private var lastLoggedLens: Lens? = null
+
+    /** BOTH: the start's media flows: ask for both lenses (on this session: the switch is per stream). */
+    private fun sendSwitch() {
+        switchDue = false
+        val ok = session.sendControlLevel2(SWITCH_CMD, channel, linkedMapOf("camera_id" to 0, "channel_id" to channel, "msgType" to 16), mValue3 = 0)
+        synchronized(this) { switchSentAt = System.currentTimeMillis() }
+        log("[live ch$channel] both lenses asked for (6202)${if (ok) "" else ": not sent"} at +${System.currentTimeMillis() - startedAt} ms")
+    }
+
+    /** BOTH: whether this unit opens (or is past) the gate; logs how it opened. */
+    private fun passesBothGate(keyframe: Boolean, w: Int, h: Int): Boolean = synchronized(this) {
+        if (!bothGate) return true
+        if (switchSentAt == 0L || !keyframe) return false
+        val waited = System.currentTimeMillis() - switchSentAt
+        if (stacked(w, h)) {
+            bothGate = false
+            log("[live ch$channel] both lenses on screen ${w}x$h, $waited ms after asking")
+            return true
+        }
+        if (waited >= BOTH_WAIT_MS) {
+            bothGate = false
+            log("[live ch$channel] no stacked picture $waited ms after asking: showing ${w}x$h")
+            return true
+        }
+        false
     }
 
     private fun onFrame(f: P2PFrame) {
@@ -156,6 +235,7 @@ internal class LiveStream(
             }
         }
         val u = assembler.push(f.raw) { annexbOf(it, f.signCode) } ?: return
+        if (switchDue) sendSwitch()
         if (awaitingKeyframe) {
             if (!u.keyframe) return
             awaitingKeyframe = false
@@ -166,14 +246,18 @@ internal class LiveStream(
             val found = AnnexB.paramSets(data)
             if (found != null) params = found
             else params?.let { data = AnnexB.prefix(it, data) } // keyframes must carry their parameter sets
+            // The size is the keyframe's own SPS (a start can open with the recording's 2688×3040 keyframe before
+            // the layout asked for; the S4 also steps 1280→1920 wide by itself): delta frames inherit it.
+            params?.sps?.lastOrNull()?.let { AnnexB.geometry(codec, it) }.let { spsSize = it }
             settleKey()
         }
         if (!u.keyframe && params == null) return // nothing decodable before the first keyframe
-        var w = u.width
-        var h = u.height
-        if (w <= 0 || h <= 0) params?.sps?.lastOrNull()?.let { AnnexB.geometry(codec, it) }?.let { (gw, gh) -> w = gw; h = gh }
-        width = w; height = h
+        var w = spsSize?.first ?: u.width
+        var h = spsSize?.second ?: u.height
+        if (w <= 0 || h <= 0) { w = u.width; h = u.height }
         flowing = true
+        if (!passesBothGate(u.keyframe, w, h)) { gatedUnits++; return }
+        width = w; height = h
         if (firstFrameMs == null) {
             firstFrameMs = System.currentTimeMillis() - startedAt
             log("[live ch$channel] first frame after ${firstFrameMs} ms (${codec.name} ${w}x$h, key via $unitOpenedBy)")
@@ -210,7 +294,7 @@ internal class LiveStream(
         val c = Audio.codecOf(frame) ?: return
         val body = if (Audio.isSealed(frame) && decoder.mediaKey != null) decoder.openAudio(frame) else if (frame.size > Audio.HEADER) frame.copyOfRange(Audio.HEADER, frame.size) else null
         if (body == null || body.isEmpty()) return
-        if (params == null) return
+        if (params == null || bothGate) return
         audioFrames++
         sink.onAudio(if (lastVideoTs > 0) lastVideoTs else System.currentTimeMillis(), body, c)
     }
@@ -225,7 +309,7 @@ internal class LiveStream(
         try {
             if (session.isConnected) session.sendMediaPayloadLevel2(Cmd.STOP_REALTIME_MEDIA, channel, emptyMap<String, Any>())
         } catch (_: Exception) {}
-        log("[live ch$channel] stopped: ${videoUnits} video, ${audioFrames} audio, first frame ${firstFrameMs} ms${error?.let { ", error: ${it.message}" } ?: ""}")
+        log("[live ch$channel] stopped: ${videoUnits} video${if (gatedUnits > 0) " (+$gatedUnits held for the stacked picture)" else ""}, ${audioFrames} audio, first frame ${firstFrameMs} ms${error?.let { ", error: ${it.message}" } ?: ""}")
         if (notify) try { sink.onEnd(error) } catch (_: Exception) {}
         onStopped()
     }

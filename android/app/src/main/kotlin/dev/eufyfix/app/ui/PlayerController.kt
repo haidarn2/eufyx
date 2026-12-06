@@ -8,6 +8,7 @@ import dev.eufyfix.app.AppModel
 import dev.eufyfix.app.media.RealtimeSink
 import dev.eufyfix.app.media.StreamPlayer
 import dev.eufyfix.core.api.CameraState
+import dev.eufyfix.core.api.Lens
 import dev.eufyfix.core.api.MediaSink
 import dev.eufyfix.core.api.PtzOp
 import dev.eufyfix.core.api.StreamHandle
@@ -55,8 +56,11 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     /** The kind of stream on screen: "live" | "cont" | "clip" | null. */
     private var onScreen: String? = null
     private var switchSeq = 0
+    /** "both" | "wide" | "ptz" | "pip" | "pipptz" (see Lens): what the S4 sends live; recordings are cropped by it. */
     var lens by mutableStateOf(model.settings.lensView(sn))
         private set
+    /** A dual-lens camera (the S4): live takes the lens choice at the stream (see Lens). */
+    val dualLens: Boolean get() = device?.model?.startsWith("T8172") == true
     var muted by mutableStateOf(model.settings.muted)
         private set
     var message by mutableStateOf<String?>(null)
@@ -308,7 +312,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         }
     }
 
-    private fun openLive(sink: MediaSink) = model.backend.live(sn, sink, audio = true)
+    private fun openLive(sink: MediaSink) = model.backend.live(sn, sink, audio = true, lens = Lens.of(lens))
 
     private fun startLive() = direct("live") { player.play(open = ::openLive) }
 
@@ -464,8 +468,15 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     }
 
     fun chooseLens(v: String) {
+        if (v == lens) return
         lens = v
         model.settings.setLensView(sn, v)
+        // Live on the S4 the camera sends the lens chosen: a stream asking for the new one takes over, the picture
+        // on screen staying until it has its first one. (Recordings hold both lenses: just cropped differently.)
+        if (tab == "live" && dualLens && !backgrounded && pending == null) {
+            val st = player.state.value
+            if (onScreen == "live" && hasPicture(st)) liveHandover() else if (onScreen == "live") startLive()
+        }
     }
 
     /** The aim crosshair's look, and a counter that bumps each time an aim is sent (the crosshair pulses). */

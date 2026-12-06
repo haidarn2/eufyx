@@ -3,6 +3,7 @@ package dev.eufyfix.core.direct
 import dev.eufyfix.core.api.Device
 import dev.eufyfix.core.api.DeviceKind
 import dev.eufyfix.core.api.EufyBackend
+import dev.eufyfix.core.api.Lens
 import dev.eufyfix.core.api.MediaSink
 import dev.eufyfix.core.api.Picture
 import dev.eufyfix.core.api.PtzOp
@@ -324,7 +325,7 @@ class DirectBackend(
     // ---------------------------------------------------------------------------------------------
     // Live
 
-    override fun live(sn: String, sink: MediaSink, audio: Boolean): StreamHandle {
+    override fun live(sn: String, sink: MediaSink, audio: Boolean, lens: Lens): StreamHandle {
         val handle = LiveHandle(audio)
         handle.job = scope.launch {
             try {
@@ -336,7 +337,8 @@ class DirectBackend(
                 val session = stations.mediaSession(stationAddr(sn), "${sn.takeLast(4)}/live")
                 log("[live ${sn.takeLast(4)}] media session ready in ${System.currentTimeMillis() - t0} ms")
                 if (handle.closed) { session.close("live closed before it started"); return@launch }
-                val ls = LiveStream(session, channel, sink, handle.wantAudio, log) {
+                // Only the dual-lens S4 takes lens fields (and needs them: it remembers the last choice).
+                val ls = LiveStream(session, channel, sink, handle.wantAudio, log, if (LiveStream.isDualLens(i.model)) lens else null) {
                     // Let the stop be acknowledged before the session ends.
                     scope.launch { delay(400); session.close("live stream ended") }
                 }

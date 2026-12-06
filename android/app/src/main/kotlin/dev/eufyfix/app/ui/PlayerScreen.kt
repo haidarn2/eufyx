@@ -101,8 +101,7 @@ fun PlayerScreen(
     LaunchedEffect(ctl.tab) { if (ctl.tab != "live") media.stopRecording() }
     // Picture-in-picture on leaving the app while there's a picture (Pip.kt).
     val pipShape = if (st.width > 0 && st.height > 0) {
-        val dual = st.height > st.width * 0.9f && ctl.lens != "both"
-        Pip.aspect(st.width, if (dual) st.height / 2 else st.height)
+        Pip.aspect(st.width, LensView.shownHeight(ctl.lens, st.width, st.height).toInt())
     } else null
     PipRequest(activity, pipShape)
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
@@ -163,7 +162,7 @@ fun PlayerScreen(
         val minPanel = 300.dp
         val below = list && !inPip && boxH - headerH - boxW * (9f / 16f) >= minPanel
         val side = list && !inPip && !below && boxW >= 1000.dp
-        val shownH = if (st.width > 0 && st.height > st.width * 0.9f && ctl.lens != "both") st.height / 2f else st.height.toFloat()
+        val shownH = LensView.shownHeight(ctl.lens, st.width, st.height)
         val aspect = if (st.width > 0 && st.height > 0) (shownH / st.width).coerceIn(0.4f, 1.2f) else 9f / 16f
         val videoH = minOf(boxW * aspect, boxH - headerH - minPanel)
         // The picture is fitted and centred: what's left under it. When that holds the strip with its transport on
@@ -178,7 +177,10 @@ fun PlayerScreen(
         Row(Modifier.fillMaxSize()) {
             Box(Modifier.weight(1f).fillMaxHeight()) {
                 Box(if (below) Modifier.padding(top = headerH).fillMaxWidth().height(videoH) else Modifier.fillMaxSize()) {
-                    val canAim = live && ctl.device?.hasPtz == true && st.width > 0 && st.height > st.width * 0.9f && ctl.lens != "ptz"
+                    // Aiming needs the wide lens on screen (stacked, wide alone, or the main picture of PiP): LensView.
+                    val canAim = live && ctl.device?.hasPtz == true && (ctl.dualLens || LensView.stacked(st.width, st.height)) && LensView.wideVisible(ctl.lens, st.width, st.height)
+                    fun aimableAt(p: androidx.compose.ui.geometry.Offset, r: androidx.compose.ui.geometry.Rect) =
+                        r.contains(p) && LensView.aimable(ctl.lens, st.width, st.height, (p.x - r.left) / r.width, (p.y - r.top) / r.height)
                     // Double-tap either side to skip 10 s: in 24/7 playback (live has nothing ahead, clips can't seek).
                     val canSkip = !live && ctl.mode == "cont"
                     val skipScope = androidx.compose.runtime.rememberCoroutineScope()
@@ -191,7 +193,7 @@ fun PlayerScreen(
                         onTap = { p, w ->
                             // Live on a PTZ camera: a tap on the wide lens puts the crosshair there and aims.
                             val r = wideRect.value
-                            if (canAim && ctl.crosshair != CrosshairStyle.OFF && r != null && r.contains(p)) {
+                            if (canAim && ctl.crosshair != CrosshairStyle.OFF && r != null && aimableAt(p, r)) {
                                 haptics.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
                                 aimPos.value = androidx.compose.ui.geometry.Offset((p.x - r.left) / r.width, (p.y - r.top) / r.height)
                                 ctl.aimAt(aimPos.value.x, aimPos.value.y)
@@ -204,7 +206,7 @@ fun PlayerScreen(
                         onLongPress = { p ->
                             // Long-press on the wide lens: put the crosshair there and aim.
                             val r = wideRect.value
-                            if (canAim && ctl.crosshair != CrosshairStyle.OFF && r != null && r.contains(p)) {
+                            if (canAim && ctl.crosshair != CrosshairStyle.OFF && r != null && aimableAt(p, r)) {
                                 haptics.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
                                 aimPos.value = androidx.compose.ui.geometry.Offset((p.x - r.left) / r.width, (p.y - r.top) / r.height)
                                 ctl.aimAt(aimPos.value.x, aimPos.value.y)
@@ -278,7 +280,7 @@ fun PlayerScreen(
                     val gapRight = with(density) { pr?.let { (boxW.toPx() - it.right).coerceAtLeast(0f).toDp() } ?: 0.dp }
                     val lift = if (below) panelH else if (side) 0.dp else stripH
                     // The PTZ lens's zoom rides above the joystick (or the pad), map-style, whenever that lens is in view.
-                    val zoomable = st.width > 0 && st.height > st.width * 0.9f && ctl.lens != "wide"
+                    val zoomable = (ctl.dualLens || LensView.stacked(st.width, st.height)) && LensView.ptzVisible(ctl.lens, st.width, st.height)
                     Column(
                         Modifier.align(Alignment.BottomEnd).padding(bottom = lift).clearOfCutout()
                             .padding(end = gapRight + 10.dp, bottom = 4.dp).fadeUnderCrosshair(),
@@ -864,15 +866,25 @@ private fun MoreMenu(
         }
         androidx.compose.material3.DropdownMenu(open, onDismissRequest = { open = false; onOpen(false) }, containerColor = C.panel) {
             Column(Modifier.padding(horizontal = 14.dp, vertical = 6.dp).width(270.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                val dual = st.width > 0 && st.height > st.width * 0.9f
-                if (dual) MenuRow("Lens") { Segmented(listOf("both" to "Both", "wide" to "Wide", "ptz" to "PTZ"), ctl.lens, small = true) { ctl.chooseLens(it); onAny() } }
+                val dual = ctl.dualLens || LensView.stacked(st.width, st.height)
+                // Live, the S4 sends the lens chosen (picture-in-picture too); recordings are both lenses, cropped here.
+                val pipOk = ctl.tab == "live" && ctl.dualLens
+                val inPip = ctl.lens == "pip" || ctl.lens == "pipptz"
+                if (dual) MenuRow("Lens") {
+                    val opts = listOf("both" to "Both", "wide" to "Wide", "ptz" to "PTZ") + (if (pipOk) listOf("pip" to "PiP") else emptyList())
+                    val sel = if (inPip) (if (pipOk) "pip" else "both") else ctl.lens
+                    Segmented(opts, sel, small = true) { if (!(it == "pip" && inPip)) ctl.chooseLens(it); onAny() }
+                }
+                if (dual && pipOk && inPip) MenuRow("Main picture") {
+                    Segmented(listOf("pip" to "Wide", "pipptz" to "PTZ"), ctl.lens, small = true) { ctl.chooseLens(it); onAny() }
+                }
                 if (ctl.tab == "playback" && ctl.timelineView && ctl.mode != "clip") MenuRow("Speed") {
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) { for (sp in listOf(1, 2, 4, 8, 16)) Chip("$sp×", ctl.speed == sp, small = true) { ctl.changeSpeed(sp); onAny() } }
                 }
                 if (!ctl.timelineView) MenuRow("When a clip ends") {
                     Segmented(listOf("next" to "Next", "loop" to "Loop", "stop" to "Stop"), ctl.clipEnd, small = true) { ctl.chooseClipEnd(it); onAny() }
                 }
-                if (ctl.tab == "live" && dual && ctl.device?.hasPtz == true) MenuRow("Aim crosshair") {
+                if (ctl.tab == "live" && dual && ctl.device?.hasPtz == true && LensView.wideVisible(ctl.lens, st.width, st.height)) MenuRow("Aim crosshair") {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         for (s in CrosshairStyle.entries) CrosshairSwatch(s, ctl.crosshair == s) { ctl.chooseCrosshair(s); onAny() }
                     }

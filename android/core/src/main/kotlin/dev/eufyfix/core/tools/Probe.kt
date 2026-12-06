@@ -65,7 +65,8 @@ fun main(args: Array<String>) {
                     val sink = CaptureSink(if (i == 1) out else null)
                     val t0 = System.currentTimeMillis()
                     sink.t0 = t0
-                    val h = b.live(sn, sink, audio = true)
+                    // EUFY_LENS=both|wide|ptz|pip|pipptz (dual-lens cameras; default both)
+                    val h = b.live(sn, sink, audio = true, lens = dev.eufyfix.core.api.Lens.of(System.getenv("EUFY_LENS")))
                     Thread.sleep(secs * 1000L)
                     h.close()
                     Thread.sleep(800)
