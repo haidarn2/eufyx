@@ -56,6 +56,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -125,34 +126,45 @@ fun PlayerScreen(
     val pictureRect = remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
     val aimPos = remember(sn) { mutableStateOf(androidx.compose.ui.geometry.Offset(0.5f, 0.5f)) }
     val haptics = androidx.compose.ui.platform.LocalHapticFeedback.current
+    // Now, ticking each second (read only by the strip): the live edge, how far behind it the picture is.
+    val now = remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            now.longValue = System.currentTimeMillis()
+            delay(1000 - now.longValue % 1000)
+        }
+    }
     androidx.compose.runtime.CompositionLocalProvider(LocalCrosshair provides crosshairAt) {
     androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
-        val playback = ctl.tab == "playback"
+        val live = ctl.tab == "live"
         val chrome = !pinching
         val narrow = maxWidth < 560.dp
         val tiny = maxWidth < 420.dp
         val boxH = maxHeight
         val boxW = maxWidth
-        // A camera without 24/7: Playback is the day's events as clips. Where to put the list: under the picture when
-        // there's room (portrait), beside it on a big landscape screen, else a strip over the picture's foot.
-        val clips = playback && !ctl.timelineView
+        // A camera without 24/7: its day's events as a list of clips where there's room for one: under the picture
+        // (portrait), beside it on a big landscape screen; elsewhere the timeline strip (with the clips on it) does.
+        val list = !ctl.timelineView
         val headerH = WindowInsets.displayCutout.asPaddingValues().calculateTopPadding() + 64.dp
         val minPanel = 300.dp
-        val below = clips && boxH - headerH - boxW * (9f / 16f) >= minPanel
-        val side = clips && !below && boxW >= 1000.dp
+        val below = list && boxH - headerH - boxW * (9f / 16f) >= minPanel
+        val side = list && !below && boxW >= 1000.dp
         val shownH = if (st.width > 0 && st.height > st.width * 0.9f && ctl.lens != "both") st.height / 2f else st.height.toFloat()
         val aspect = if (st.width > 0 && st.height > 0) (shownH / st.width).coerceIn(0.4f, 1.2f) else 9f / 16f
         val videoH = minOf(boxW * aspect, boxH - headerH - minPanel)
-        // The picture is fitted and centred: what's left under it. When that holds the playback strip with its
-        // transport on a row of its own (~170 dp), use it, so the timeline gets the full width without covering the
-        // picture (e.g. the S4's two lenses stacked in portrait).
+        // The picture is fitted and centred: what's left under it. When that holds the strip with its transport on
+        // a row of its own (~170 dp), use it, so the timeline gets the full width without covering the picture
+        // (e.g. the S4's two lenses stacked in portrait).
         val pictureH = if (st.width > 0 && st.height > 0) minOf(boxH, boxW * (shownH / st.width)) else boxW * 9f / 16f
         val roomyStrip = (boxH - pictureH) / 2 >= 170.dp
+        val panelH = boxH - headerH - videoH
+        val density = androidx.compose.ui.platform.LocalDensity.current
+        var stripH by remember { mutableStateOf(0.dp) }
 
         Row(Modifier.fillMaxSize()) {
             Box(Modifier.weight(1f).fillMaxHeight()) {
                 Box(if (below) Modifier.padding(top = headerH).fillMaxWidth().height(videoH) else Modifier.fillMaxSize()) {
-                    val canAim = ctl.tab == "live" && ctl.device?.hasPtz == true && st.width > 0 && st.height > st.width * 0.9f && ctl.lens != "ptz"
+                    val canAim = live && ctl.device?.hasPtz == true && st.width > 0 && st.height > st.width * 0.9f && ctl.lens != "ptz"
                     VideoSurface(
                         ctl.player, st.width, st.height, ctl.lens, Modifier.fillMaxSize(), onTwoFinger = { pinching = it },
                         wideRect = wideRect,
@@ -171,8 +183,13 @@ fun PlayerScreen(
                     if (canAim && chrome && wr != null) AimCrosshair(wr, aimPos, ctl.crosshair, ctl.aimSent) { p -> ctl.aimAt(p.x, p.y) }
                     else androidx.compose.runtime.SideEffect { crosshairAt.value = null }
                     StatusOverlay(st, ctl, Modifier.align(Alignment.Center))
+                    if (below || side) Hint(ctl, Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp))
                 }
-                if (below) ClipPanel(ctl, st, Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(boxH - headerH - videoH))
+                if (below) Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(panelH).background(C.bg)) {
+                    PlayerStrip(ctl, st, now, roomy = false, wide = !narrow, panel = true, modifier = Modifier.padding(start = 8.dp, end = 8.dp, top = 8.dp, bottom = 4.dp))
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(C.line))
+                    ClipList(ctl, st, Modifier.weight(1f).fillMaxWidth())
+                }
                 if (chrome) {
                     Row(
                         Modifier.align(Alignment.TopStart).fillMaxWidth()
@@ -194,18 +211,8 @@ fun PlayerScreen(
                             }
                             Spacer(Modifier.width(8.dp))
                         }
-                        val actions = playerActions(
-                            on = ctl.device?.state.let { it == null || it == CameraState.ON },
-                            continuous = ctl.timelineView,
-                            showingLive = ctl.tab == "live",
-                        )
-                        Box(Modifier.fadeUnderCrosshair()) { PlayerTabs(actions, ctl.tab, narrow) {
-                            when (it) {
-                                "live" -> ctl.showLive()
-                                "playback" -> ctl.showPlayback()
-                                else -> onEvents(sn, ctl.day) // the Events page, this camera, this day
-                            }
-                        } }
+                        // Live and the recordings are this one view; beside it, the Events page (this camera, this day).
+                        Box(Modifier.fadeUnderCrosshair()) { PlayerTabs(playerActions(), selected = "", narrow = tiny) { onEvents(sn, ctl.day) } }
                         Spacer(Modifier.width(2.dp))
                         Box(Modifier.fadeUnderCrosshair()) { MoreMenu(ctl, st, onAny = poke) }
                     }
@@ -213,85 +220,32 @@ fun PlayerScreen(
                 if (stats && chrome) StatsPanel(
                     ctl, st,
                     Modifier.align(Alignment.TopStart).windowInsetsPadding(WindowInsets.displayCutout).padding(start = 6.dp, top = 64.dp)
-                        .width(minOf(320.dp, boxW - 12.dp)).heightIn(max = boxH - 64.dp - (if (playback) 118.dp else 12.dp)),
+                        .width(minOf(320.dp, boxW - 12.dp)).heightIn(max = (boxH - 64.dp - (if (below) panelH else if (side) 0.dp else stripH) - 12.dp).coerceAtLeast(120.dp)),
                 ) { stats = false }
                 ctl.message?.let {
                     Text(it, color = Color.White, fontSize = 13.sp, modifier = Modifier.align(Alignment.TopCenter).padding(top = 72.dp).fadeUnderCrosshair()
                         .background(Color(0x99000000), RoundedCornerShape(8.dp)).padding(horizontal = 10.dp, vertical = 6.dp))
                 }
-                if (clips && chrome && !below && !side) ClipOverlay(ctl, st, short = boxH < 480.dp, modifier = Modifier.align(Alignment.BottomCenter))
-                if (playback && !clips && chrome) {
-                    Column(
-                        Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-                            .background(androidx.compose.ui.graphics.Brush.verticalGradient(listOf(Color.Transparent, Color(0xC0000000))))
-                            .windowInsetsPadding(WindowInsets.displayCutout).padding(start = 8.dp, end = 8.dp, top = 18.dp, bottom = 10.dp),
-                    ) {
-                        // Clock and day on one slim line over the picture.
-                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(start = 4.dp)) {
-                            Text(playClock(ctl, st), color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                            Spacer(Modifier.width(8.dp))
-                            SmallIcon(Ic.left, "Previous day", small = true) { ctl.setDay(ctl.day.minusDays(1), auto = "latest") }
-                            Text(dayLabel(ctl.day), color = Color(0xCCFFFFFF), fontSize = 12.sp, maxLines = 1)
-                            if (!ctl.isToday()) SmallIcon(Ic.right, "Next day", small = true) { ctl.setDay(ctl.day.plusDays(1), auto = "latest") }
-                            if (ctl.loading) CircularProgressIndicator(Modifier.padding(start = 8.dp).size(12.dp), strokeWidth = 2.dp, color = Color.White)
-                            Spacer(Modifier.weight(1f))
-                            if (ctl.mode != "clip") {
-                                val speeds = listOf(1, 2, 4, 8, 16)
-                                Text(
-                                    "${ctl.speed}×", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 12.sp,
-                                    modifier = Modifier.clip(RoundedCornerShape(50)).background(Color(0x55FFFFFF))
-                                        .clickable { ctl.changeSpeed(speeds[(speeds.indexOf(ctl.speed) + 1) % speeds.size]) }
-                                        .padding(horizontal = 12.dp, vertical = 7.dp),
-                                )
-                            }
-                        }
-                        if (roomyStrip) {
-                            // Dead space under the picture (portrait): transport centred on its own row, the timeline
-                            // the full width under it.
-                            Row(
-                                Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 2.dp),
-                                horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                SmallIcon(Ic.prevClip, "Previous event", small = true) { ctl.nextEvent(false) }
-                                Spacer(Modifier.width(14.dp))
-                                SkipButton(-10) { ctl.skip(-10) }
-                                Spacer(Modifier.width(14.dp))
-                                Box(Modifier.size(46.dp).clip(CircleShape).background(Color.White).clickable { ctl.togglePlay() }, contentAlignment = Alignment.Center) {
-                                    Icon(if (ctl.paused || ctl.mode == null) Ic.play else Ic.pause, "Play or pause", tint = Color(0xFF111111), modifier = Modifier.size(20.dp))
-                                }
-                                Spacer(Modifier.width(14.dp))
-                                SkipButton(10) { ctl.skip(10) }
-                                Spacer(Modifier.width(14.dp))
-                                SmallIcon(Ic.nextClip, "Next event", small = true) { ctl.nextEvent(true) }
-                            }
-                            ThinTimeline(ctl, st, onTouch = {})
-                        } else {
-                            // Transport inline with the timeline: compact, always there.
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                SmallIcon(Ic.prevClip, "Previous event", small = true) { ctl.nextEvent(false) }
-                                SmallIcon(Ic.left, "Back 10 s") { ctl.skip(-10) }
-                                Box(Modifier.size(38.dp).clip(CircleShape).background(Color.White).clickable { ctl.togglePlay() }, contentAlignment = Alignment.Center) {
-                                    Icon(if (ctl.paused || ctl.mode == null) Ic.play else Ic.pause, "Play or pause", tint = Color(0xFF111111), modifier = Modifier.size(18.dp))
-                                }
-                                SmallIcon(Ic.right, "Forward 10 s") { ctl.skip(10) }
-                                SmallIcon(Ic.nextClip, "Next event", small = true) { ctl.nextEvent(true) }
-                                Spacer(Modifier.width(4.dp))
-                                Box(Modifier.weight(1f)) { ThinTimeline(ctl, st, onTouch = {}) }
-                            }
-                        }
-                    }
-                }
-                if (!playback && chrome && ctl.device?.hasPtz == true) {
+                if (chrome && !below && !side) PlayerStrip(
+                    ctl, st, now, roomy = roomyStrip, wide = !narrow,
+                    modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                        .onSizeChanged { stripH = with(density) { it.height.toDp() } }
+                        .background(androidx.compose.ui.graphics.Brush.verticalGradient(listOf(Color.Transparent, Color(0xC0000000))))
+                        .windowInsetsPadding(WindowInsets.displayCutout).padding(start = 8.dp, end = 8.dp, top = 18.dp, bottom = 10.dp),
+                )
+                if (live && chrome && ctl.device?.hasPtz == true) {
                     // Open by default where there's room for it beside the picture; on a phone it folds into one
-                    // button so it doesn't sit over a third of the view.
+                    // button so it doesn't sit over a third of the view. Above the strip (or the clip list).
                     val roomy = boxW >= 600.dp && boxH >= 520.dp
                     var ptzOpen by rememberSaveable(roomy) { mutableStateOf(roomy) }
-                    // Its right edge just inside the picture's (not the screen's: unfolded, the picture is narrower).
+                    // Its right edge just inside the picture's (not the screen's: unfolded, the picture is narrower),
+                    // above the timeline strip / clip panel.
                     val density = androidx.compose.ui.platform.LocalDensity.current
                     val pr = pictureRect.value
                     val gapRight = with(density) { pr?.let { (boxW.toPx() - it.right).coerceAtLeast(0f).toDp() } ?: 0.dp }
+                    val lift = if (below) panelH else if (side) 0.dp else stripH
                     Box(
-                        Modifier.align(Alignment.BottomEnd).windowInsetsPadding(WindowInsets.displayCutout)
+                        Modifier.align(Alignment.BottomEnd).padding(bottom = lift).windowInsetsPadding(WindowInsets.displayCutout)
                             .padding(end = gapRight + 10.dp, bottom = 14.dp).fadeUnderCrosshair(),
                     ) {
                         androidx.compose.animation.AnimatedContent(
@@ -320,9 +274,189 @@ fun PlayerScreen(
                     }
                 }
             }
-            if (side) ClipPanel(ctl, st, Modifier.width(360.dp).fillMaxHeight().windowInsetsPadding(WindowInsets.displayCutout))
+            if (side) Column(Modifier.width(360.dp).fillMaxHeight().background(C.bg).windowInsetsPadding(WindowInsets.displayCutout)) {
+                PlayerStrip(ctl, st, now, roomy = false, wide = false, panel = true, modifier = Modifier.padding(start = 8.dp, end = 8.dp, top = 12.dp, bottom = 4.dp))
+                Box(Modifier.fillMaxWidth().height(1.dp).background(C.line))
+                ClipList(ctl, st, Modifier.weight(1f).fillMaxWidth())
+            }
         }
     }
+    }
+}
+
+/**
+ * Over the picture's foot (or atop the clip list): LIVE, or how far behind live the picture is (tap to go live);
+ * the clock and the day; the transport while behind live; and the timeline, whose right end is live.
+ */
+@Composable
+private fun PlayerStrip(
+    ctl: PlayerController, st: StreamPlayer.State, now: androidx.compose.runtime.State<Long>, roomy: Boolean, wide: Boolean, modifier: Modifier,
+    /** Atop the clip list (anchored at its top): nothing may appear above the timeline, or it would move under a finger. */
+    panel: Boolean = false,
+) {
+    val live = ctl.tab == "live"
+    val nowMs = now.value
+    val clipStyle = ctl.mode == "clip" || (ctl.mode == null && !ctl.timelineView)
+    val speed = !live && ctl.mode != "clip" && ctl.timelineView
+    val inlineTransport = wide && !roomy
+    Column(modifier) {
+        // A passing note (e.g. why it went live rather than to a time not saved yet), centred over the strip.
+        if (!panel) Hint(ctl, Modifier.align(Alignment.CenterHorizontally).padding(bottom = 8.dp))
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(start = 4.dp)) {
+            Text(
+                if (live) clock12(ctl.nowSec(nowMs).coerceIn(0, DAY - 1), seconds = true) else playClock(ctl, st),
+                color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 1,
+            )
+            Spacer(Modifier.width(6.dp))
+            SmallIcon(Ic.left, "Previous day", small = true) { ctl.setDay(ctl.day.minusDays(1), auto = "latest") }
+            Text(dayLabel(ctl.day), color = Color(0xCCFFFFFF), fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+            if (!ctl.isToday()) SmallIcon(Ic.right, "Next day", small = true) {
+                val next = ctl.day.plusDays(1)
+                // Back to today: its right end, live.
+                if (next == java.time.LocalDate.now() && ctl.canLive) ctl.goLive() else ctl.setDay(next, auto = "latest")
+            }
+            if (ctl.loading) CircularProgressIndicator(Modifier.padding(start = 8.dp).size(12.dp), strokeWidth = 2.dp, color = Color.White)
+            Spacer(Modifier.weight(1f))
+            if (inlineTransport && !live) {
+                Transport(ctl, st, clipStyle, big = false)
+                Spacer(Modifier.weight(1f))
+            }
+            if (inlineTransport && speed) SpeedChip(ctl, Modifier.padding(end = 8.dp))
+            LivePill(ctl, st, nowMs)
+        }
+        val ownRow: @Composable () -> Unit = {
+            // Transport centred on a row of its own (the speed at its end).
+            Box(Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 2.dp)) {
+                Row(Modifier.align(Alignment.Center), verticalAlignment = Alignment.CenterVertically) { Transport(ctl, st, clipStyle, big = roomy) }
+                if (speed) SpeedChip(ctl, Modifier.align(Alignment.CenterEnd))
+            }
+        }
+        // Over the picture the strip grows upwards (the timeline stays put at the foot); atop a panel, downwards.
+        if (!live && !inlineTransport && !panel) ownRow()
+        ThinTimeline(ctl, st, nowMs)
+        if (!live && !inlineTransport && panel) ownRow()
+    }
+}
+
+/** [PlayerController.hint], fading in and out. */
+@Composable
+private fun Hint(ctl: PlayerController, modifier: Modifier) {
+    androidx.compose.animation.AnimatedVisibility(
+        ctl.hint != null, modifier,
+        enter = androidx.compose.animation.fadeIn() + androidx.compose.animation.expandVertically(),
+        exit = androidx.compose.animation.fadeOut() + androidx.compose.animation.shrinkVertically(),
+    ) {
+        var last by remember { mutableStateOf("") }
+        ctl.hint?.let { last = it }
+        HintPill(last, Modifier)
+    }
+}
+
+/** Previous / back 10 s / play-pause / forward 10 s / next; clips can't be skipped through, so just previous / play / next. */
+@Composable
+private fun Transport(ctl: PlayerController, st: StreamPlayer.State, clipStyle: Boolean, big: Boolean) {
+    val gap = if (big) 14.dp else 2.dp
+    val ended = ctl.mode == "clip" && (st.phase == StreamPlayer.Phase.ENDED || st.phase == StreamPlayer.Phase.ERROR)
+    SmallIcon(Ic.prevClip, if (clipStyle) "Previous clip" else "Previous event", small = true) { ctl.nextEvent(false) }
+    Spacer(Modifier.width(gap))
+    if (!clipStyle) {
+        if (big) SkipButton(-10) { ctl.skip(-10) } else SmallIcon(Ic.left, "Back 10 s") { ctl.skip(-10) }
+        Spacer(Modifier.width(gap))
+    }
+    val size = if (big) 46.dp else 38.dp
+    Box(
+        Modifier.size(size).clip(CircleShape).background(Color.White).clickable { if (clipStyle) ctl.clipPlayPause() else ctl.togglePlay() },
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(if (ctl.paused || ctl.mode == null || ended) Ic.play else Ic.pause, "Play or pause", tint = Color(0xFF111111), modifier = Modifier.size(if (big) 20.dp else 18.dp))
+    }
+    if (!clipStyle) {
+        Spacer(Modifier.width(gap))
+        if (big) SkipButton(10) { ctl.skip(10) } else SmallIcon(Ic.right, "Forward 10 s") { ctl.skip(10) }
+    }
+    Spacer(Modifier.width(gap))
+    SmallIcon(Ic.nextClip, if (clipStyle) "Next clip" else "Next event", small = true) { ctl.nextEvent(true) }
+}
+
+@Composable
+private fun SpeedChip(ctl: PlayerController, modifier: Modifier = Modifier) {
+    val speeds = listOf(1, 2, 4, 8, 16)
+    Text(
+        "${ctl.speed}×", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 12.sp,
+        modifier = modifier.clip(RoundedCornerShape(50)).background(Color(0x55FFFFFF))
+            .clickable { ctl.changeSpeed(speeds[(speeds.indexOf(ctl.speed) + 1) % speeds.size]) }
+            .padding(horizontal = 12.dp, vertical = 7.dp),
+    )
+}
+
+/**
+ * Where the picture is relative to live: a red LIVE pill at the live edge (its dot pulsing while live is on its way;
+ * tap to try again if it failed); behind it, "2 min behind · Go live" (tap to go live). Nothing while live can't be
+ * shown (the camera is off).
+ */
+@Composable
+private fun LivePill(ctl: PlayerController, st: StreamPlayer.State, nowMs: Long) {
+    if (!ctl.canLive) return
+    val shape = RoundedCornerShape(50)
+    if (ctl.tab == "live") {
+        Row(
+            Modifier.clip(shape).background(LIVE_RED).clickable { ctl.goLive() }.padding(horizontal = 10.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (ctl.pending == "live") PulsingDot() else Box(Modifier.size(7.dp).background(Color.White, CircleShape))
+            Spacer(Modifier.width(5.dp))
+            Text("LIVE", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.6.sp, maxLines = 1)
+        }
+    } else {
+        val behind = ctl.behindSec(st, nowMs)
+        Row(
+            Modifier.clip(shape).background(Color(0x33FFFFFF)).border(1.dp, Color(0x40FFFFFF), shape).clickable { ctl.goLive() }
+                .padding(horizontal = 10.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(Modifier.size(7.dp).background(Color(0xFFB4BAC4), CircleShape))
+            Spacer(Modifier.width(5.dp))
+            Text(listOfNotNull(behind?.let(::behindLabel), "Go live").joinToString(" · "), color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        }
+    }
+}
+
+@Composable
+private fun PulsingDot() {
+    val t = androidx.compose.animation.core.rememberInfiniteTransition(label = "live")
+    val a by t.animateFloat(
+        0.3f, 1f,
+        androidx.compose.animation.core.infiniteRepeatable(androidx.compose.animation.core.tween(650), androidx.compose.animation.core.RepeatMode.Reverse),
+        label = "dot",
+    )
+    Box(Modifier.size(7.dp).graphicsLayer { alpha = a }.background(Color.White, CircleShape))
+}
+
+/** "45 s behind", "2 min behind", "1 h 5 min behind". */
+private fun behindLabel(s: Int): String = when {
+    s < 60 -> "$s s behind"
+    s < 3600 -> "${s / 60} min behind"
+    else -> (s / 3600).let { h -> ((s % 3600) / 60).let { m -> if (m == 0) "$h h behind" else "$h h $m min behind" } }
+}
+
+/** A passing note over the strip: about the stretch still being saved (with its hatching), or about live. */
+@Composable
+private fun HintPill(text: String, modifier: Modifier) {
+    val shape = RoundedCornerShape(50)
+    Row(
+        modifier.clip(shape).background(Color(0xE015181E)).border(1.dp, Color(0x33FFFFFF), shape).padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (text.startsWith("Still")) androidx.compose.foundation.Canvas(Modifier.size(12.dp).clip(RoundedCornerShape(3.dp))) {
+            drawRect(C.accent.copy(alpha = 0.18f))
+            var gx = -size.height
+            while (gx < size.width) {
+                drawLine(C.accent.copy(alpha = 0.8f), androidx.compose.ui.geometry.Offset(gx, size.height), androidx.compose.ui.geometry.Offset(gx + size.height, 0f), 1.2.dp.toPx())
+                gx += 4.dp.toPx()
+            }
+        } else Box(Modifier.size(7.dp).background(LIVE_RED, CircleShape))
+        Spacer(Modifier.width(8.dp))
+        Text(text, color = Color(0xE6FFFFFF), fontSize = 12.5.sp, maxLines = 1)
     }
 }
 
@@ -556,18 +690,27 @@ private fun EventList(ctl: PlayerController, st: StreamPlayer.State, modifier: M
     }
 }
 
+/**
+ * The day's timeline: the playhead follows the picture (live: the live edge; while switching to a recording, where
+ * it's going), and today its right end is live.
+ */
 @Composable
-private fun ThinTimeline(ctl: PlayerController, st: StreamPlayer.State, onTouch: () -> Unit) {
-    val nowSec = if (ctl.isToday()) ((System.currentTimeMillis() / 1000) - ctl.dayStartSec()).toInt() else null
+private fun ThinTimeline(ctl: PlayerController, st: StreamPlayer.State, nowMs: Long) {
+    val nowSec = if (ctl.isToday()) ctl.nowSec(nowMs) else null
+    val live = ctl.tab == "live"
+    val head = if (live) nowSec else ctl.headSec(st)
     Timeline(
         ranges = ctl.ranges,
         events = ctl.events,
         nowSec = nowSec,
-        playheadSec = ctl.playheadSec(st.positionMs),
+        playheadSec = head,
         span = ctl.span,
-        onSpan = { ctl.span = it; onTouch() },
-        onSeek = { ctl.seekNear(it); onTouch() },
+        onSpan = { ctl.span = it },
+        onSeek = { ctl.seekNear(it) },
         compact = true,
+        live = live,
+        pendingFrom = nowSec?.let { ctl.pendingFrom(it) },
+        onLive = if (nowSec != null && ctl.canLive) { band -> ctl.goLive(band) } else null,
     )
 }
 
@@ -586,14 +729,14 @@ private fun MoreMenu(ctl: PlayerController, st: StreamPlayer.State, onAny: () ->
                 if (ctl.tab == "playback" && ctl.timelineView && ctl.mode != "clip") MenuRow("Speed") {
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) { for (sp in listOf(1, 2, 4, 8, 16)) Chip("$sp×", ctl.speed == sp, small = true) { ctl.changeSpeed(sp); onAny() } }
                 }
-                if (ctl.tab == "playback" && !ctl.timelineView) Row(
+                if (!ctl.timelineView) Row(
                     Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable { ctl.toggleAutoNext(); onAny() }.padding(vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text("Play the next clip automatically", color = C.text, fontSize = 14.sp, modifier = Modifier.weight(1f))
                     androidx.compose.material3.Switch(ctl.autoNext, onCheckedChange = { ctl.toggleAutoNext(); onAny() })
                 }
-                if (ctl.tab == "playback" && ctl.timelineView) MenuRow("Timeline") {
+                MenuRow("Timeline") {
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         for ((span, label) in listOf(86400f to "24h", 21600f to "6h", 3600f to "1h", 600f to "10m", 60f to "1m")) {
                             Chip(label, kotlin.math.abs(ctl.span - span) < 1f, small = true) { ctl.span = span; onAny() }
@@ -628,7 +771,7 @@ private fun MoreMenu(ctl: PlayerController, st: StreamPlayer.State, onAny: () ->
                     "first frame ${"%.1f".format(st.firstFrameMs / 1000.0)} s · buffer ${st.jitterMs} ms · ${"%.0f".format(st.fps)} fps · ${st.width}×${st.height}",
                     color = C.muted, fontSize = 12.sp,
                 )
-                if (ctl.tab == "playback") Text(
+                Text(
                     plural(ctl.events.size, "event") + if (ctl.ranges.isNotEmpty()) " · 24/7 ${"%.1f".format(ctl.ranges.sumOf { it.second - it.first } / 3600.0)} h" else "",
                     color = C.muted, fontSize = 12.sp,
                 )
@@ -656,6 +799,19 @@ private fun androidx.compose.foundation.layout.BoxScope.StatusOverlay(st: Stream
         SwitchingOverlay(kind, ctl.switchStage)
     }
     if (ctl.switching != null) return // (instead of "Seeking to…" for the restart)
+    if ((ctl.pending == "live" || ctl.pending == "clip") && st.handingOver) {
+        // On the way back to live (or from live to a clip): the picture plays on under a light note until the other
+        // stream has one.
+        Row(
+            modifier.clip(RoundedCornerShape(50)).background(Color(0x99000000)).padding(horizontal = 14.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            CircularProgressIndicator(Modifier.size(14.dp), color = Color.White, strokeWidth = 2.dp)
+            Spacer(Modifier.width(8.dp))
+            Text(if (ctl.pending == "live") "Going live" else "Opening the clip", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        }
+        return
+    }
     val seeking = st.seekingTo
     if (seeking != null && st.phase != StreamPlayer.Phase.ERROR) {
         // The old picture stays, dimmed, under a clear "going there" so a seek never looks like a freeze.
@@ -863,7 +1019,7 @@ private fun PadButton(icon: ImageVector, desc: String, onClick: () -> Unit) {
 }
 
 private fun playClock(ctl: PlayerController, st: StreamPlayer.State): String {
-    val sec = ctl.playheadSec(st.positionMs) ?: return "–:––:––"
+    val sec = ctl.headSec(st) ?: return "–:––:––"
     return clock12(sec, seconds = true)
 }
 

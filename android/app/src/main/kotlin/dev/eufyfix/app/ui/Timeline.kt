@@ -31,6 +31,7 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
@@ -49,6 +50,10 @@ import kotlin.math.min
 const val DAY = 86400
 const val MIN_SPAN = 60f
 private const val STILL_MS = 280L
+/** [Timeline]'s "seek sent" marker for going live. */
+private const val SENT_LIVE = -1_000_000
+/** Live: the red of the LIVE pill and the live edge. */
+val LIVE_RED = Color(0xFFFF3B30)
 
 /**
  * One day of a camera's recordings, touch-first: the white playhead stays fixed in the centre and the day
@@ -56,6 +61,9 @@ private const val STILL_MS = 280L
  * tap a moment to jump to it. Nothing is seeked while a finger is down: one seek goes out when the timeline
  * comes to rest, so the HomeBase isn't asked to restart its feed on every drag movement. While playing, the
  * timeline follows the picture. Times are seconds since the day's midnight.
+ *
+ * Today its right end is now, the live edge: coming to rest there (or in the stretch just before it that the
+ * HomeBase hasn't saved yet, drawn hatched) goes live, and while live the playhead rides the edge.
  */
 @Composable
 fun Timeline(
@@ -69,13 +77,26 @@ fun Timeline(
     modifier: Modifier = Modifier,
     /** A slim strip (under or over the video) instead of the full-height timeline. */
     compact: Boolean = false,
+    /** Showing live: the playhead rides the live edge (`nowSec`). */
+    live: Boolean = false,
+    /** Today: where the stretch the HomeBase hasn't saved yet starts (it runs to `nowSec`). */
+    pendingFrom: Int? = null,
+    /**
+     * Live is on offer (today, camera on): coming to rest at the live edge or in the stretch not saved yet calls
+     * this instead of [onSeek] (`band`: it came to rest in that stretch, rather than at the edge).
+     */
+    onLive: ((band: Boolean) -> Unit)? = null,
 ) {
     val text = rememberTextMeasurer()
     val scope = rememberCoroutineScope()
     val touchSlop = LocalViewConfiguration.current.touchSlop
+    val snapPx = with(LocalDensity.current) { 14.dp.toPx() }
     val spanNow by rememberUpdatedState(span)
     val maxSec by rememberUpdatedState((nowSec ?: DAY).toFloat().coerceIn(0f, DAY.toFloat()))
     val seek by rememberUpdatedState(onSeek)
+    val now by rememberUpdatedState(nowSec)
+    val pending by rememberUpdatedState(pendingFrom)
+    val toLive by rememberUpdatedState(onLive)
 
     var center by remember { mutableFloatStateOf((playheadSec ?: nowSec ?: DAY / 2).toFloat()) }
     var touching by remember { mutableStateOf(false) } // a finger is down or the timeline is still moving
@@ -91,6 +112,19 @@ fun Timeline(
 
     /** Ask for `sec` (once per distinct second), and hold the timeline there until the picture arrives. */
     fun send(sec: Float) {
+        val n = now
+        val goLive = toLive
+        if (n != null && goLive != null) {
+            // Within a finger's width of the live edge, or in the stretch not saved yet: live.
+            val edge = n - snapPx / widthPx * spanNow
+            if (sec >= min(edge, (pending ?: n).toFloat())) {
+                target = null
+                if (sentSec == SENT_LIVE) return
+                sentSec = SENT_LIVE
+                goLive(sec < edge)
+                return
+            }
+        }
         val s = sec.toInt().coerceIn(0, DAY - 1)
         target = s
         targetAt = System.currentTimeMillis()
@@ -105,9 +139,21 @@ fun Timeline(
     }
 
     // Follow the picture, unless the user is moving the timeline or a seek hasn't landed yet.
-    LaunchedEffect(playheadSec, touching) {
+    LaunchedEffect(playheadSec, touching, live) {
         val p = playheadSec ?: return@LaunchedEffect
         if (touching) return@LaunchedEffect
+        if (live) {
+            // Ride the live edge; coming back to it from the past, glide there.
+            target = null
+            val to = p.toFloat()
+            val d = abs(to - center)
+            when {
+                d <= 10f -> animate(center, to, animationSpec = tween(260, easing = LinearEasing)) { v, _ -> center = v }
+                d < spanNow -> animate(center, to, animationSpec = tween(360)) { v, _ -> center = v }
+                else -> center = to
+            }
+            return@LaunchedEffect
+        }
         target?.let { t ->
             if (abs(p - t) > 6 && System.currentTimeMillis() - targetAt < 10_000) return@LaunchedEffect
             target = null
@@ -199,7 +245,7 @@ fun Timeline(
         },
     ) {
         widthPx = size.width
-        drawTimeline(ranges, events, nowSec, center, span, touching, text, compact)
+        drawTimeline(ranges, events, nowSec, center, span, touching, text, compact, live, pendingFrom, onLive != null)
     }
 }
 
@@ -212,6 +258,9 @@ private fun DrawScope.drawTimeline(
     touching: Boolean,
     text: TextMeasurer,
     compact: Boolean,
+    live: Boolean,
+    pendingFrom: Int?,
+    liveOffered: Boolean,
 ) {
     val a = center - s / 2
     val w = size.width
@@ -241,6 +290,35 @@ private fun DrawScope.drawTimeline(
             while (gx < xe) {
                 drawLine(Color(0x22FFFFFF), Offset(gx, bandTop + bandH), Offset(gx + bandH, bandTop), 1.dp.toPx())
                 gx += step
+            }
+        }
+    }
+    // Not saved yet (today, from the end of the 24/7 footage to now): soft accent stripes, labelled where there's
+    // room. At least a few dp wide, so it reads as a stretch even zoomed right out.
+    if (nowSec != null && pendingFrom != null && pendingFrom < nowSec) {
+        val xn = x(nowSec.toFloat())
+        val xp = min(x(pendingFrom.toFloat()), xn - 8.dp.toPx())
+        val x0 = max(0f, xp)
+        val x1 = min(w, xn)
+        if (x1 > x0) {
+            drawRect(C.accent.copy(alpha = 0.10f), Offset(x0, bandTop), Size(x1 - x0, bandH))
+            clipRect(x0, bandTop, x1, bandTop + bandH) {
+                val step = 6.dp.toPx()
+                var gx = xp - bandH
+                while (gx < x1) {
+                    drawLine(C.accent.copy(alpha = 0.42f), Offset(gx, bandTop + bandH), Offset(gx + bandH, bandTop), 1.5.dp.toPx())
+                    gx += step
+                }
+                val style = TextStyle(color = Color(0xE6FFFFFF), fontSize = if (compact) 9.5.sp else 10.5.sp, fontWeight = FontWeight.Medium)
+                val pad = 8.dp.toPx()
+                val label = listOf(pendingMessage(nowSec - pendingFrom), "Still being saved").map { text.measure(it, style) }
+                    .firstOrNull { it.size.width + pad * 2 <= xn - xp }
+                if (label != null) {
+                    val lx = ((xp + xn) / 2 - label.size.width / 2f).coerceIn(x0 + pad / 2, max(x0 + pad / 2, x1 - label.size.width - pad / 2))
+                    val ly = bandTop + (bandH - label.size.height) / 2
+                    drawRoundRect(Color(0xB3101318), Offset(lx - 4.dp.toPx(), ly - 1.dp.toPx()), Size(label.size.width + 8.dp.toPx(), label.size.height + 2.dp.toPx()), CornerRadius(4.dp.toPx()))
+                    drawText(label, topLeft = Offset(lx, ly))
+                }
             }
         }
     }
@@ -287,16 +365,33 @@ private fun DrawScope.drawTimeline(
         }
         t += major
     }
-    // the fixed playhead
+    // the live edge (now): a red line with a dot on top
+    if (nowSec != null && liveOffered) {
+        val xn = x(nowSec.toFloat())
+        if (xn in -4f..w + 4f) {
+            drawLine(LIVE_RED.copy(alpha = 0.9f), Offset(xn, bandTop), Offset(xn, bandTop + bandH), 2.dp.toPx())
+            drawCircle(LIVE_RED, 3.5.dp.toPx(), Offset(xn, bandTop - 1.dp.toPx()))
+        }
+    }
+    // the fixed playhead (red while live: it's on the live edge)
     val px = w / 2
-    drawLine(Color.White, Offset(px, bandTop - 6.dp.toPx()), Offset(px, size.height), 2.dp.toPx())
-    // while moving the timeline, the time under the playhead
+    drawLine(if (live) LIVE_RED else Color.White, Offset(px, bandTop - 6.dp.toPx()), Offset(px, size.height), 2.dp.toPx())
+    // while moving the timeline, what's under the playhead: the time, LIVE at the live edge, or that it's not saved yet
     if (touching) {
-        val layout = text.measure(clock12(center.toInt().coerceIn(0, DAY - 1), seconds = s <= 1800f), TextStyle(color = Color(0xFF111111), fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold))
+        val edge = if (nowSec != null && liveOffered) nowSec - 14.dp.toPx() / w * s else null
+        val atLive = edge != null && center >= edge
+        val inPending = !atLive && nowSec != null && pendingFrom != null && center >= pendingFrom
+        val label = when {
+            atLive -> "LIVE"
+            inPending -> "Still being saved"
+            else -> clock12(center.toInt().coerceIn(0, DAY - 1), seconds = s <= 1800f)
+        }
+        val layout = text.measure(label, TextStyle(color = if (atLive) Color.White else Color(0xFF111111), fontSize = 11.5.sp, fontWeight = if (atLive) FontWeight.Bold else FontWeight.SemiBold))
         val pad = 6.dp.toPx()
         val bw = layout.size.width + pad * 2
         val bh = layout.size.height + 4.dp.toPx()
-        drawRoundRect(Color.White, Offset(px - bw / 2, 0f), Size(bw, bh), CornerRadius(bh / 2))
-        drawText(layout, topLeft = Offset(px - layout.size.width / 2f, 2.dp.toPx()))
+        val bx = (px - bw / 2).coerceIn(0f, max(0f, w - bw))
+        drawRoundRect(if (atLive) LIVE_RED else Color.White, Offset(bx, 0f), Size(bw, bh), CornerRadius(bh / 2))
+        drawText(layout, topLeft = Offset(bx + pad, 2.dp.toPx()))
     }
 }
