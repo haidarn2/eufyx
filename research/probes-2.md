@@ -70,6 +70,11 @@ and echoed to every session as a 1351 notify `{cmd:6202, mChannel, mValue3, payl
 > after; only `db_bypass_str` gained the last 6202 and 1427 payloads). Ways back, all needing the user: open the S4's
 > live view in the eufy app and pick the dual view there (the app sends its own start), or restart the S4 (not done:
 > power commands are off limits). Until then the apps show the wide lens where they expect the stacked picture.
+>
+> **Since then (branch r2-stream):** every S4 live start in the three apps names its lens, and "both" is the plain
+> start followed by `6202 camera_id:0`, so the apps no longer depend on what the camera remembers. Older builds (and
+> the eufy app's own default) still get the remembered lens: the hardware tests ended on a wide-only start, as the
+> probe had left it.
 
 **Use this in the apps**
 - Always send the lens fields explicitly; never rely on the default start for the S4 again:
