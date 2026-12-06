@@ -145,7 +145,7 @@ fun HomeBaseScreen(model: AppModel, sn: String, onClose: () -> Unit, onOpenCamer
 
     val facts = remember(details, device, sn) { HbFacts.of(sn, device, details) }
 
-    Column(Modifier.fillMaxSize().background(C.bg).windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))) {
+    Column(Modifier.fillMaxSize().background(C.bg).insetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))) {
         Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onClose) { Icon(Ic.back, "Back", tint = C.text, modifier = Modifier.size(22.dp)) }
             Text("HomeBase", fontWeight = FontWeight.SemiBold, fontSize = 18.sp, color = C.text, modifier = Modifier.weight(1f))
@@ -156,7 +156,7 @@ fun HomeBaseScreen(model: AppModel, sn: String, onClose: () -> Unit, onOpenCamer
                 Modifier.fillMaxSize().verticalScroll(rememberScrollState())
                     .wrapContentWidth(Alignment.CenterHorizontally).widthIn(max = 720.dp)
                     .padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 16.dp)
-                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom)),
+                    .insetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom)),
             ) {
                 Header(facts, device?.name ?: details?.record?.get("device_name") ?: "HomeBase", route, stage, attached.count { it.kind == DeviceKind.CAMERA }, storage)
                 detailsError?.let { Text("Couldn't load the cloud details: $it", color = C.bad, fontSize = 13.sp, modifier = Modifier.padding(top = 12.dp, start = 6.dp)) }

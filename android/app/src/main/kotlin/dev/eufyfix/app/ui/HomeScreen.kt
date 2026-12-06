@@ -231,7 +231,7 @@ fun HomeScreen(model: AppModel, onOpen: (sn: String, tab: String, event: Recorde
             }
         }
     }
-    Column(Modifier.fillMaxSize().background(C.bg).windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))) {
+    Column(Modifier.fillMaxSize().background(C.bg).insetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))) {
         TopBar(onRefresh = model::refresh)
         LazyVerticalGrid(
             state = gridState,

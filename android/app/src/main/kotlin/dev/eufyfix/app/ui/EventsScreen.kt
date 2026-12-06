@@ -173,7 +173,7 @@ fun EventsScreen(model: AppModel, onPlay: (RecordedEvent) -> Unit) {
     val dayCount = feed.counts[topDay]
 
     androidx.compose.foundation.layout.BoxWithConstraints(
-        Modifier.fillMaxSize().background(C.bg).windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)),
+        Modifier.fillMaxSize().background(C.bg).insetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)),
     ) {
     // A phone on its side: title and day share one row so the list keeps most of the height.
     val short = maxHeight < 480.dp

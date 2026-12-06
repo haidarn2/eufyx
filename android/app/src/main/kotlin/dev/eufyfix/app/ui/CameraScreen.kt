@@ -106,7 +106,7 @@ fun CameraScreen(model: AppModel, sn: String, onClose: () -> Unit, onOpen: (Stri
     val facts = remember(details, device, sn) { CamFacts.of(sn, device, details) }
     val name = device?.name ?: details?.record?.get("device_name") ?: "Camera"
 
-    Column(Modifier.fillMaxSize().background(C.bg).windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))) {
+    Column(Modifier.fillMaxSize().background(C.bg).insetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))) {
         Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onClose) { Icon(Ic.back, "Back", tint = C.text, modifier = Modifier.size(22.dp)) }
             Text("Camera", fontWeight = FontWeight.SemiBold, fontSize = 18.sp, color = C.text, modifier = Modifier.weight(1f))
@@ -117,7 +117,7 @@ fun CameraScreen(model: AppModel, sn: String, onClose: () -> Unit, onOpen: (Stri
                 Modifier.fillMaxSize().verticalScroll(rememberScrollState())
                     .wrapContentWidth(Alignment.CenterHorizontally).widthIn(max = 720.dp)
                     .padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 16.dp)
-                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom)),
+                    .insetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom)),
             ) {
                 DisableSelection { Header(device, name, facts, pic, onRename = { renaming = true }, onOpen = onOpen) }
                 detailsError?.let { Text("Couldn't load the cloud details: $it", color = C.bad, fontSize = 13.sp, modifier = Modifier.padding(top = 12.dp, start = 6.dp)) }

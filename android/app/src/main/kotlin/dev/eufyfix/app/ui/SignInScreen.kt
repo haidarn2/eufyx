@@ -215,7 +215,7 @@ fun SignInScreen(model: AppModel, state: AuthState) {
     val failure = (state as? AuthState.Failed)?.message?.let { friendlyError(it, step) }
 
     Box(Modifier.fillMaxSize().background(C.bg)) {
-        BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+        BoxWithConstraints(Modifier.fillMaxSize().insetsPadding(WindowInsets.safeDrawing)) {
             val wide = maxWidth >= 700.dp && maxWidth > maxHeight * 1.15f
             val minHeight = maxHeight
             roomy.value = maxHeight >= 340.dp
@@ -549,7 +549,7 @@ private fun CountryPicker(selected: String, suggested: List<String>, onPick: (St
         Box(
             Modifier.fillMaxSize()
                 .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = onDismiss)
-                .windowInsetsPadding(WindowInsets.safeDrawing).padding(16.dp),
+                .insetsPadding(WindowInsets.safeDrawing).padding(16.dp),
             contentAlignment = Alignment.Center,
         ) {
             Column(

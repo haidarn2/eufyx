@@ -93,8 +93,9 @@ fun MainTabs(
         if (maxWidth >= 600.dp) {
             Row(Modifier.fillMaxSize()) {
                 Rail(tab, onTab)
-                CompositionLocalProvider(LocalBottomClearance provides nav) {
-                    page(Modifier.weight(1f).fillMaxHeight().consumeWindowInsets(WindowInsets.safeDrawing.only(WindowInsetsSides.Start)))
+                // (The rail makes room for the start edge's insets: the page doesn't again.)
+                CompositionLocalProvider(LocalBottomClearance provides nav, LocalConsumedInsets provides WindowInsets.safeDrawing.only(WindowInsetsSides.Start)) {
+                    page(Modifier.weight(1f).fillMaxHeight())
                 }
             }
         } else {
@@ -109,7 +110,7 @@ fun MainTabs(
             FloatingBar(
                 tab, onTab,
                 Modifier.align(Alignment.BottomCenter)
-                    .windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
+                    .insetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
                     .padding(start = 16.dp, end = 16.dp, bottom = BAR_GAP),
             )
         }
@@ -161,8 +162,11 @@ private fun FloatingBar(tab: String, onTab: (String) -> Unit, modifier: Modifier
 @Composable
 private fun Rail(tab: String, onTab: (String) -> Unit) {
     Column(
-        Modifier.fillMaxHeight().width(84.dp).background(C.panel)
-            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Vertical + WindowInsetsSides.Start))
+        // The panel runs under the cutout / bars; the 84 dp of tabs start after them (padding before the width,
+        // so the rail grows by the inset instead of squeezing the labels).
+        Modifier.fillMaxHeight().background(C.panel)
+            .insetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Vertical + WindowInsetsSides.Start))
+            .width(84.dp)
             .padding(vertical = 16.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {

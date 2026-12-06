@@ -213,7 +213,7 @@ fun PlayerScreen(
                 if (chrome) {
                     Row(
                         Modifier.align(Alignment.TopStart).fillMaxWidth()
-                            .windowInsetsPadding(WindowInsets.displayCutout).padding(top = 6.dp).height(52.dp).padding(horizontal = 6.dp),
+                            .insetsPadding(WindowInsets.displayCutout).padding(top = 6.dp).height(52.dp).padding(horizontal = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         // Back, the camera's name and how it's reached: one see-through pill.
@@ -239,7 +239,7 @@ fun PlayerScreen(
                 }
                 if (stats && chrome) StatsPanel(
                     ctl, st,
-                    Modifier.align(Alignment.TopStart).windowInsetsPadding(WindowInsets.displayCutout).padding(start = 6.dp, top = 64.dp)
+                    Modifier.align(Alignment.TopStart).insetsPadding(WindowInsets.displayCutout).padding(start = 6.dp, top = 64.dp)
                         .width(minOf(320.dp, boxW - 12.dp)).heightIn(max = (boxH - 64.dp - (if (below) panelH else if (side) 0.dp else stripH) - 12.dp).coerceAtLeast(120.dp)),
                 ) { stats = false }
                 ctl.message?.let {
@@ -251,7 +251,7 @@ fun PlayerScreen(
                     modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                         .onSizeChanged { stripH = with(density) { it.height.toDp() } }
                         .background(androidx.compose.ui.graphics.Brush.verticalGradient(listOf(Color.Transparent, Color(0xC0000000))))
-                        .windowInsetsPadding(WindowInsets.displayCutout).padding(start = 8.dp, end = 8.dp, top = 18.dp, bottom = 10.dp),
+                        .insetsPadding(WindowInsets.displayCutout).padding(start = 8.dp, end = 8.dp, top = 18.dp, bottom = 10.dp),
                 )
                 if (live && chrome && ctl.device?.hasPtz == true) {
                     // Folded into one button to start with (tap it to open the pad), sitting just above the strip (or
@@ -266,7 +266,7 @@ fun PlayerScreen(
                     // The PTZ lens's zoom rides above the joystick (or the pad), map-style, whenever that lens is in view.
                     val zoomable = st.width > 0 && st.height > st.width * 0.9f && ctl.lens != "wide"
                     Column(
-                        Modifier.align(Alignment.BottomEnd).padding(bottom = lift).windowInsetsPadding(WindowInsets.displayCutout)
+                        Modifier.align(Alignment.BottomEnd).padding(bottom = lift).insetsPadding(WindowInsets.displayCutout)
                             .padding(end = gapRight + 10.dp, bottom = 4.dp).fadeUnderCrosshair(),
                         horizontalAlignment = Alignment.End,
                     ) {
@@ -300,7 +300,7 @@ fun PlayerScreen(
                     }
                 }
             }
-            if (side) Column(Modifier.width(360.dp).fillMaxHeight().background(C.bg).windowInsetsPadding(WindowInsets.displayCutout)) {
+            if (side) Column(Modifier.width(360.dp).fillMaxHeight().background(C.bg).insetsPadding(WindowInsets.displayCutout)) {
                 PlayerStrip(ctl, st, now, roomy = false, wide = false, panel = true, modifier = Modifier.padding(start = 8.dp, end = 8.dp, top = 12.dp, bottom = 4.dp))
                 Box(Modifier.fillMaxWidth().height(1.dp).background(C.line))
                 ClipList(ctl, st, Modifier.weight(1f).fillMaxWidth())

@@ -49,7 +49,7 @@ fun SettingsPage(model: AppModel) {
     }
     Column(
         Modifier.fillMaxSize().background(C.bg)
-            .windowInsetsPadding(WindowInsets.safeDrawing.only(androidx.compose.foundation.layout.WindowInsetsSides.Top + androidx.compose.foundation.layout.WindowInsetsSides.Horizontal)),
+            .insetsPadding(WindowInsets.safeDrawing.only(androidx.compose.foundation.layout.WindowInsetsSides.Top + androidx.compose.foundation.layout.WindowInsetsSides.Horizontal)),
     ) {
         // Same centred column as the cards below (on a wide screen the title sits over them, not at the far left).
         Row(
