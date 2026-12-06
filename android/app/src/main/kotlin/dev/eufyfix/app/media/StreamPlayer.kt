@@ -88,7 +88,8 @@ class StreamPlayer {
             }
             // The seek has landed once a picture near its target is on screen (not one from before it).
             val target = _state.value.seekingTo
-            if (target != null && kotlin.math.abs(timestampMs - target) < 20_000) {
+            // (Not while a handover is under way: the outgoing stream's pictures aren't the ones being waited for.)
+            if (target != null && !_state.value.handingOver && kotlin.math.abs(timestampMs - target) < 20_000) {
                 android.util.Log.d("eufy-app", "seek shown ${(now - seekAskedNs) / 1_000_000} ms after it was asked (keyframe in ${(lastKeyInNs - seekAskedNs) / 1_000_000} ms)")
                 _state.update { it.copy(seekingTo = null, positionMs = timestampMs) }
                 lastUi = now
@@ -152,12 +153,17 @@ class StreamPlayer {
      * the current stream keeps playing meanwhile, and is closed at the switch. If the current one dies first, the
      * last picture stays until the replacement arrives. If the replacement fails, the current one carries on (or,
      * if it's gone too, the error shows). A [play] or [stopStream] meanwhile abandons it.
+     *
+     * Switching to a different kind of stream (live to a recording and back): `speed` is the replacement's pace,
+     * `seekingTo` the recorded time it starts at (shown as a seek until a picture from there is on screen), and
+     * `onResult` hears (on a stream thread) whether it took over (`true`) or failed before its first picture.
      */
-    fun handover(open: (MediaSink) -> StreamHandle) {
+    fun handover(speed: Int? = null, seekingTo: Long? = null, onResult: ((Boolean) -> Unit)? = null, open: (MediaSink) -> StreamHandle) {
         val gen = generation.get()
-        val feed = Feed()
+        val feed = Feed().also { it.speed = speed; it.seekingTo = seekingTo; it.onResult = onResult }
         synchronized(swapLock) { pendingFeed = feed }
-        _state.update { it.copy(handingOver = true) }
+        if (seekingTo != null) seekAskedNs = System.nanoTime()
+        _state.update { it.copy(handingOver = true, seekingTo = seekingTo ?: it.seekingTo) }
         runCatching {
             control.execute {
                 if (generation.get() != gen || pendingFeed !== feed) return@execute
@@ -167,10 +173,23 @@ class StreamPlayer {
                 } catch (e: Exception) {
                     android.util.Log.w("eufy-app", "handover: the replacement stream didn't open: ${e.message}")
                     synchronized(swapLock) { if (pendingFeed === feed) pendingFeed = null }
-                    _state.update { it.copy(handingOver = false) }
+                    _state.update { it.copy(handingOver = false, seekingTo = if (feed.seekingTo != null) null else it.seekingTo) }
                     if (activeFeed?.ended == true) _state.update { it.copy(phase = Phase.ERROR, error = e.message ?: e.toString()) }
+                    feed.onResult?.invoke(false)
                     null
                 }
+            }
+        }
+    }
+
+    /** Give up on a [handover] under way: the current stream carries on. */
+    fun cancelHandover() {
+        val feed = synchronized(swapLock) { pendingFeed.also { pendingFeed = null } } ?: return
+        _state.update { it.copy(handingOver = false, seekingTo = if (feed.seekingTo != null) null else it.seekingTo) }
+        runCatching {
+            control.execute {
+                candidate?.let { runCatching { it.close() } }
+                candidate = null
             }
         }
     }
@@ -189,6 +208,7 @@ class StreamPlayer {
         }
         startedNs = System.nanoTime()
         lastVideoNs = 0L
+        feed.speed?.let { speed = it.toDouble() }
         synchronized(pacer) { pacer.reset(speed) } // new timeline: the first frame shows at once
         audio.flush()
         runCatching {
@@ -200,6 +220,7 @@ class StreamPlayer {
             }
         }
         android.util.Log.d("eufy-app", "handover: switched to the new stream")
+        feed.onResult?.invoke(true)
         return true
     }
 
@@ -213,7 +234,8 @@ class StreamPlayer {
         runCatching {
             control.execute {
                 val (t, h) = pendingSeek.getAndSet(null) ?: return@execute
-                handle?.let { runCatching { it.seek(t, h) } }
+                // During a handover to a recording the seek is for the replacement, still opening.
+                (candidate ?: handle)?.let { runCatching { it.seek(t, h) } }
             }
         }
     }
@@ -221,12 +243,20 @@ class StreamPlayer {
     fun setSpeed(value: Int) {
         speed = value.toDouble()
         synchronized(pacer) { pacer.reset(speed) }
+        pendingFeed?.let { if (it.speed != null) it.speed = value }
         onControl { it.setSpeed(value) }
+        onCandidate { it.setSpeed(value) }
     }
 
     fun setAudio(on: Boolean) {
         muted = !on
         onControl { it.setAudio(on) }
+        onCandidate { it.setAudio(on) }
+    }
+
+    /** The same for a [handover]'s replacement, if one is opening. */
+    private fun onCandidate(op: (StreamHandle) -> Unit) = runCatching {
+        control.execute { candidate?.let { h -> runCatching { op(h) } } }
     }
 
     fun pause() = onControl { it.pause() }
@@ -264,6 +294,10 @@ class StreamPlayer {
     /** One stream's way in: only the active feed reaches the decoder; a pending one waits for its first keyframe. */
     private inner class Feed : MediaSink {
         @Volatile var ended = false
+        /** A [handover]'s replacement: its pace, where it starts, and who hears how it went. */
+        @Volatile var speed: Int? = null
+        @Volatile var seekingTo: Long? = null
+        @Volatile var onResult: ((Boolean) -> Unit)? = null
 
         private fun active() = activeFeed === this
 
@@ -291,9 +325,10 @@ class StreamPlayer {
                 ended(error)
             } else if (pendingFeed === this) {
                 synchronized(swapLock) { if (pendingFeed === this) pendingFeed = null }
-                _state.update { it.copy(handingOver = false) }
+                _state.update { it.copy(handingOver = false, seekingTo = if (seekingTo != null) null else it.seekingTo) }
                 android.util.Log.w("eufy-app", "handover: the replacement stream ended before its first picture: ${error?.message}")
                 if (activeFeed?.ended == true) ended(error)
+                onResult?.invoke(false)
             }
         }
     }
