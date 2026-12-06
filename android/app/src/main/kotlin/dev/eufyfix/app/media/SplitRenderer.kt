@@ -192,6 +192,58 @@ class SplitRenderer(output: Surface) {
         EGL14.eglSwapBuffers(display, surface)
     }
 
+    /**
+     * The frame on screen at full size as a picture: rows `t0`..`t1` of it (texture space, t=1 at the top; 0..1 is the
+     * whole frame, 0.5..1 the top lens of a stacked dual-lens frame), `w` x `h` pixels. `done` gets it (null when
+     * there's no frame yet or GL failed), on the renderer's thread.
+     */
+    fun capture(t0: Float, t1: Float, w: Int, h: Int, done: (android.graphics.Bitmap?) -> Unit) {
+        val posted = handler.post {
+            val bmp = try { if (released || !haveFrame || w <= 0 || h <= 0) null else readFrame(t0, t1, w, h) } catch (e: Exception) { Log.w(TAG, "capture failed", e); null }
+            done(bmp)
+        }
+        if (!posted) done(null)
+    }
+
+    private fun readFrame(t0: Float, t1: Float, w: Int, h: Int): android.graphics.Bitmap? {
+        val st = texture ?: return null
+        val fb = IntArray(1)
+        val tx = IntArray(1)
+        GLES20.glGenFramebuffers(1, fb, 0)
+        GLES20.glGenTextures(1, tx, 0)
+        try {
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tx[0])
+            GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, w, h, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null)
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fb[0])
+            GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0, GLES20.GL_TEXTURE_2D, tx[0], 0)
+            if (GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER) != GLES20.GL_FRAMEBUFFER_COMPLETE) return null
+            st.getTransformMatrix(matrix)
+            GLES20.glUseProgram(program)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, tex)
+            if (uTexLoc < 0) { uTexLoc = GLES20.glGetUniformLocation(program, "uTex"); aPosLoc = GLES20.glGetAttribLocation(program, "aPos"); aUvLoc = GLES20.glGetAttribLocation(program, "aUv") }
+            GLES20.glUniformMatrix4fv(uTexLoc, 1, false, matrix, 0)
+            quad(0, 0, w, h, t0, t1)
+            val buf = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.nativeOrder())
+            GLES20.glReadPixels(0, 0, w, h, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buf)
+            // GL's rows run bottom-up.
+            val row = w * 4
+            val flipped = ByteBuffer.allocate(w * h * 4)
+            val line = ByteArray(row)
+            for (y in h - 1 downTo 0) {
+                buf.position(y * row)
+                buf.get(line)
+                flipped.put(line)
+            }
+            flipped.rewind()
+            return android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888).apply { copyPixelsFromBuffer(flipped) }
+        } finally {
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+            GLES20.glDeleteFramebuffers(1, fb, 0)
+            GLES20.glDeleteTextures(1, tx, 0)
+        }
+    }
+
     // Looked up once (the program never changes), and scratch arrays reused: draw runs for every frame.
     private val query = IntArray(1)
     private val uvScratch = FloatArray(8)

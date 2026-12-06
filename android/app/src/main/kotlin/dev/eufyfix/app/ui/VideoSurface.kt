@@ -238,6 +238,7 @@ fun VideoSurface(
                                     }
                                     renderer = r
                                     rendererRef[0] = r
+                                    player.renderer = r
                                     if (!split) r.setCrop(crop[0], crop[1], crop[2], crop[3])
                                     r.setTarget(rect[0], rect[1], rect[2], rect[3], viewSize[0], viewSize[1])
                                     player.setSurface(r.input)
@@ -247,6 +248,7 @@ fun VideoSurface(
                                     val r = renderer ?: run { player.releaseSurface(h.surface); return }
                                     renderer = null
                                     if (rendererRef[0] === r) rendererRef[0] = null
+                                    if (player.renderer === r) player.renderer = null
                                     player.releaseSurface(r.input) { r.release() }
                                 }
                             })

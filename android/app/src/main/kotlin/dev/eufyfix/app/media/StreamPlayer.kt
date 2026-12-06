@@ -132,6 +132,15 @@ class StreamPlayer {
         set(v) { audio.muted = v }
 
     fun setSurface(surface: Surface?) = video.setSurface(surface)
+
+    /** The renderer showing this player's pictures (set by the view while it's on screen): for snapshots. */
+    @Volatile var renderer: SplitRenderer? = null
+
+    /**
+     * Also gets every frame of the stream on screen, as it arrives (e.g. a recording). Called on the network thread:
+     * must not block.
+     */
+    @Volatile var tap: MediaSink? = null
     fun releaseSurface(surface: Surface, then: () -> Unit = {}) = video.releaseSurface(surface, then)
 
     /** Start showing a stream: `open` is given this player as the sink and returns the backend's handle. */
@@ -325,6 +334,7 @@ class StreamPlayer {
                 if (!keyframe || pendingFeed !== this || !promote(this)) return
             }
             rxBytes.addAndGet(data.size.toLong())
+            tap?.onVideo(codec, keyframe, timestampMs, width, height, data)
             video(codec, keyframe, timestampMs, width, height, data)
         }
 
@@ -336,6 +346,7 @@ class StreamPlayer {
                 soundPacer.onArrival(timestampMs, System.nanoTime())
                 audio.targetDelayMs = soundPacer.jitterMs
             }
+            tap?.onAudio(timestampMs, data, codec)
             audio.submit(codec, data, timestampMs)
         }
 

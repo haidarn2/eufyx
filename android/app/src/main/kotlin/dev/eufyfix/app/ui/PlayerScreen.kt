@@ -90,9 +90,21 @@ fun PlayerScreen(
     val ctl = remember(sn) { PlayerController(model, sn, scope) }
     val st by ctl.player.state.collectAsStateWithLifecycle()
     val activity = LocalContext.current as? Activity
+    val appContext = LocalContext.current
+    // Snapshot / record live / save a clip (MediaActions.kt).
+    val media = remember(sn) { MediaActions(ctl, appContext, scope) }
 
     LaunchedEffect(sn) { ctl.open(startTab, event, at, record) }
     DisposableEffect(sn) { onDispose { ctl.close() } }
+    DisposableEffect(media) { onDispose { media.close() } }
+    // A live recording ends when the view leaves live.
+    LaunchedEffect(ctl.tab) { if (ctl.tab != "live") media.stopRecording() }
+    // Picture-in-picture on leaving the app while there's a picture (Pip.kt).
+    val pipShape = if (st.width > 0 && st.height > 0) {
+        val dual = st.height > st.width * 0.9f && ctl.lens != "both"
+        Pip.aspect(st.width, if (dual) st.height / 2 else st.height)
+    } else null
+    PipRequest(activity, pipShape)
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
     DisposableEffect(lifecycle, ctl) {
         // A fold/unfold (or a quick trip through the lock screen) stops and restarts the activity within a second
@@ -138,7 +150,8 @@ fun PlayerScreen(
     androidx.compose.runtime.CompositionLocalProvider(LocalCrosshair provides crosshairAt) {
     androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
         val live = ctl.tab == "live"
-        val chrome = !pinching
+        val inPip = Pip.active
+        val chrome = !pinching && !inPip
         val narrow = maxWidth < 560.dp
         val tiny = maxWidth < 420.dp
         val boxH = maxHeight
@@ -148,8 +161,8 @@ fun PlayerScreen(
         val list = !ctl.timelineView
         val headerH = WindowInsets.displayCutout.asPaddingValues().calculateTopPadding() + 64.dp
         val minPanel = 300.dp
-        val below = list && boxH - headerH - boxW * (9f / 16f) >= minPanel
-        val side = list && !below && boxW >= 1000.dp
+        val below = list && !inPip && boxH - headerH - boxW * (9f / 16f) >= minPanel
+        val side = list && !inPip && !below && boxW >= 1000.dp
         val shownH = if (st.width > 0 && st.height > st.width * 0.9f && ctl.lens != "both") st.height / 2f else st.height.toFloat()
         val aspect = if (st.width > 0 && st.height > 0) (shownH / st.width).coerceIn(0.4f, 1.2f) else 9f / 16f
         val videoH = minOf(boxW * aspect, boxH - headerH - minPanel)
@@ -234,7 +247,7 @@ fun PlayerScreen(
                         // Live and the recordings are this one view; beside it, the Events page (this camera, this day).
                         Box(Modifier.fadeUnderCrosshair()) { PlayerTabs(playerActions(), selected = "", narrow = tiny) { onEvents(sn, ctl.day) } }
                         Spacer(Modifier.width(2.dp))
-                        Box(Modifier.fadeUnderCrosshair()) { MoreMenu(ctl, st, onAny = poke) }
+                        Box(Modifier.fadeUnderCrosshair()) { MoreMenu(ctl, st, onAny = poke, media = media, pip = if (Pip.supported(activity)) ({ Pip.enter(activity) }) else null) }
                     }
                 }
                 if (stats && chrome) StatsPanel(
@@ -242,7 +255,8 @@ fun PlayerScreen(
                     Modifier.align(Alignment.TopStart).clearOfCutout().padding(start = 6.dp, top = 64.dp)
                         .width(minOf(320.dp, boxW - 12.dp)).heightIn(max = (boxH - 64.dp - (if (below) panelH else if (side) 0.dp else stripH) - 12.dp).coerceAtLeast(120.dp)),
                 ) { stats = false }
-                ctl.message?.let {
+                if (chrome) RecordingPill(media, Modifier.align(Alignment.TopEnd).clearOfCutout().padding(top = 64.dp, end = 10.dp))
+                if (!inPip) ctl.message?.let {
                     Text(it, color = Color.White, fontSize = 13.sp, modifier = Modifier.align(Alignment.TopCenter).padding(top = 72.dp).fadeUnderCrosshair()
                         .background(Color(0x99000000), RoundedCornerShape(8.dp)).padding(horizontal = 10.dp, vertical = 6.dp))
                 }
@@ -839,7 +853,10 @@ private fun shortDay(d: java.time.LocalDate): String {
 
 /** The menu: lens, speed, timeline zoom, sound, and the day's totals. */
 @Composable
-private fun MoreMenu(ctl: PlayerController, st: StreamPlayer.State, onAny: () -> Unit, eventsInMenu: Boolean = false, onOpen: (Boolean) -> Unit = {}) {
+private fun MoreMenu(
+    ctl: PlayerController, st: StreamPlayer.State, onAny: () -> Unit, eventsInMenu: Boolean = false, onOpen: (Boolean) -> Unit = {},
+    media: MediaActions? = null, pip: (() -> Unit)? = null,
+) {
     var open by remember { mutableStateOf(false) }
     Box {
         Box(Modifier.size(40.dp).clip(CircleShape).background(Color(0x59000000)).border(1.dp, Color(0x33FFFFFF), CircleShape).clickable { open = true; onOpen(true); onAny() }, contentAlignment = Alignment.Center) {
@@ -864,6 +881,7 @@ private fun MoreMenu(ctl: PlayerController, st: StreamPlayer.State, onAny: () ->
                 if (ctl.tab == "live" && nv != null) MenuRow("Night vision") {
                     Segmented(NV_OPTIONS.map { it.first.toString() to it.second }, nv.toString(), small = true) { ctl.setNightVision(it.toInt()); onAny() }
                 }
+                if (media != null) MediaMenuItems(media, ctl, st, pip) { open = false; onOpen(false) }
                 Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable { ctl.toggleMute(); onAny() }.padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                     Icon(if (ctl.muted) Ic.mute else Ic.sound, null, tint = C.text, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(10.dp))

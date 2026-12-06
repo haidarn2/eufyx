@@ -85,6 +85,17 @@ class MainActivity : ComponentActivity() {
         if (!isChangingConfigurations) main.postDelayed(goBackground, dev.eufyfix.app.ui.BACKGROUND_GRACE_MS)
     }
 
+    // Picture-in-picture for the player (see ui/Pip.kt).
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        dev.eufyfix.app.ui.Pip.onUserLeaveHint(this)
+    }
+
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: android.content.res.Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        dev.eufyfix.app.ui.Pip.active = isInPictureInPictureMode
+    }
+
     override fun onStart() {
         super.onStart()
         main.removeCallbacks(goBackground)
