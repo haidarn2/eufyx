@@ -48,7 +48,30 @@ class DirectBackend(
 
     override suspend fun devices(refresh: Boolean): List<Device> = io { deviceInfos(refresh).map { it.device } }
 
-    internal suspend fun deviceInfos(refresh: Boolean = false): List<DeviceInfo> {
+    /**
+     * On/off switches the station confirmed but the cloud list doesn't show yet (the HomeBase reports the change in
+     * its own time). Shown over the cloud value until the cloud agrees, the cloud value changes some other way (the
+     * eufy app), or 10 minutes pass.
+     */
+    private class PowerOverride(val on: Boolean, val cloudAtWrite: Any?, val at: Long)
+    private val powerOverrides = java.util.concurrent.ConcurrentHashMap<String, PowerOverride>()
+
+    private fun withPower(list: List<DeviceInfo>): List<DeviceInfo> {
+        if (powerOverrides.isEmpty()) return list
+        val now = System.currentTimeMillis()
+        return list.map { i ->
+            val o = powerOverrides[i.sn] ?: return@map i
+            val cloud = i.device.props["enabled"]
+            if (cloud == o.on || cloud != o.cloudAtWrite || now - o.at > 600_000L) {
+                powerOverrides.remove(i.sn, o)
+                i
+            } else i.withProps(i.device.props + ("enabled" to o.on))
+        }
+    }
+
+    internal suspend fun deviceInfos(refresh: Boolean = false): List<DeviceInfo> = withPower(cloudInfos(refresh))
+
+    private suspend fun cloudInfos(refresh: Boolean): List<DeviceInfo> {
         if (!refresh && infos.isNotEmpty()) return infos
         return listLock.withLockCompat {
             if (!refresh && infos.isNotEmpty()) return@withLockCompat infos
@@ -313,7 +336,15 @@ class DirectBackend(
 
     override suspend fun ptz(sn: String, op: PtzOp) = io { Control.ptz(this, sn, op) }
 
-    override suspend fun setProperty(sn: String, name: String, value: Any) = io { Control.setProperty(this, sn, name, value) }
+    override suspend fun setProperty(sn: String, name: String, value: Any) = io {
+        Control.setProperty(this, sn, name, value)
+        if (name == "enabled") {
+            val on = Control.asOn(value)
+            val cloud = cloudInfos(false).firstOrNull { it.sn == sn }?.device?.props?.get("enabled")
+            powerOverrides[sn] = PowerOverride(on, cloud, System.currentTimeMillis())
+            log("[control ${sn.takeLast(4)}] switched ${if (on) "on" else "off"}")
+        }
+    }
 
     /** All network work runs off the caller's thread (Android forbids sockets on the main thread). */
     private suspend inline fun <T> io(crossinline block: suspend () -> T): T = kotlinx.coroutines.withContext(Dispatchers.IO) { block() }

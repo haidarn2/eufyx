@@ -23,6 +23,8 @@ class CommandRefusedException(message: String, val code: Int?) : Exception(messa
  *  - aim: 1350 / 6475 `{func:1, id:0, x, y, w:0, h:0, camera_id:0}` on the wide lens, after server.mjs's measured
  *    landing-error correction for the S4.
  * Settings: `nightVision` → 1350 / 1277 `{channel, night_sion}` (or 1013 as an int pair when the camera reports 2002).
+ * On/off (`enabled`, see [powerWire]): 1350 / 6250 `{switch: 0 on | 1 off}` (S4), or the direct binary 1035 frame with
+ * value 0 on | 1 off (battery cameras), as eufy's plugins send `camera_on_off` for a HomeBase camera.
  * Each command waits for the station's 4-byte result for (command id, channel); 0 = done.
  */
 internal object Control {
@@ -36,6 +38,68 @@ internal object Control {
     private const val PTZ_PRESET_SAVE = 6032 // = "goto" on other cameras; on the S4 it stores the slot
     private const val NIGHT_VISION_TYPE = 1277
     private const val IC_NIGHT_VISION_TYPE = 1013
+    private const val CAMERA_SWITCH = 1035 // CMD_DEVS_SWITCH: a disable bit (0 = on) on these cameras
+    private const val APP_PRIVACY = 6250 // COMMAND_APP_PRIVACY: `{switch}`, 1 = privacy = off
+
+    /**
+     * SDK `POWER_WIRE` (index.js ~6060, from the vendor bundles): the param a camera's on/off is written to, per
+     * model, `standalone/HomeBase` ("-" = the app offers no switch). Models not listed use 1035.
+     */
+    private val POWER_WIRE: Map<String, String> = buildMap {
+        fun group(wires: String, models: String) = models.split(' ').forEach { put(it, wires) }
+        group("1035/6250", "T6310 T8352 T8354 T8400 T8401 T8410 T8411 T8416 T8417 T8419 T8441 T8442 T85M0 T85V0 T8W11 T8W11C")
+        group("6250", "T8162 T8172 T817L")
+        group("6250/1035", "T8110 T8110E T814X")
+        group("6090/6250", "T8410C T8414")
+        group("1035/-", "T8452 T8453")
+        group("-/1035", "T81A0")
+        group("-", "T7401 T84A1 T8790")
+    }
+
+    /**
+     * The param that switches this camera on/off on its HomeBase (6250 or 1035), or null when the control isn't
+     * offered: not a HomeBase camera, a model eufy gives no switch, an indoor/floodlight model whose 1035 is an
+     * enable bit (SDK `isEnableBitPolarity`, not handled here), or an S350 on a HomeBase (SDK: a multi-frame
+     * privacy burst, not ported). Checked against eufy's T8172 (`camera_on_off` → SET_PAYLOAD / COMMAND_APP_PRIVACY
+     * `{switch: !on}`), T8160 and T8600 (`CameraOnOffParser` v4 → CAMERA_SWITCH `{switch: !on}`) plugins.
+     */
+    fun powerWire(model: String, attached: Boolean, deviceType: Int?): Int? {
+        if (!attached || deviceType == 104) return null
+        val m = model.trim().uppercase()
+        val arms = (POWER_WIRE[m] ?: "1035").split('/')
+        return when (arms.last()) { // the HomeBase arm
+            "6250" -> APP_PRIVACY
+            "1035" -> if (m.startsWith("T84")) null else CAMERA_SWITCH
+            else -> null // "-", and 6090 (a standalone indoor camera's)
+        }
+    }
+
+    fun asOn(value: Any): Boolean = when (value) {
+        is Boolean -> value
+        is Number -> value.toInt() != 0
+        is String -> value.toBooleanStrictOrNull() ?: throw IllegalArgumentException("enabled takes true or false")
+        else -> throw IllegalArgumentException("enabled takes true or false")
+    }
+
+    /**
+     * Switch a HomeBase camera on or off, and wait for the station's result code (0 = done). Level-2 only: on a
+     * HomeBase the eufy app always sends these sealed, and an unanswered level-1 copy couldn't be checked.
+     */
+    suspend fun setPower(b: DirectBackend, sn: String, on: Boolean) {
+        val info = b.info(sn)
+        val wire = powerWire(info.model, info.attached, info.raw["device_type"].int)
+            ?: throw UnsupportedOperationException("${info.device.name} can't be switched on/off from here")
+        val ch = b.cameraChannel(sn)
+        val s = b.controlSession(sn)
+        if (!s.hasLevel2Key && !s.awaitLevel2(8_000)) throw IllegalStateException("the HomeBase session isn't ready (no level-2 key)")
+        val off = if (on) 0 else 1
+        when (wire) {
+            // SDK powerCommand → setPayload(6250, {switch}, mValue3 0, camera channel), answered under 1350.
+            APP_PRIVACY -> answered(s, Cmd.SET_PAYLOAD, ch, 15_000) { s.sendControlLevel2(APP_PRIVACY, ch, linkedMapOf("switch" to off), mValue3 = 0) }
+            // SDK sendDirectBinary: `[channel][value][account_id]` at signCode 8, outer command 1035, answered under 1035.
+            else -> answered(s, CAMERA_SWITCH, ch, 15_000) { s.sendRawLevel2(P2PWire.directBinaryBody(off, s.adminUserId, ch), ch, CAMERA_SWITCH) }
+        }
+    }
 
     /** Send, then wait for the result code of (commandId, channel); one retry on codes 1–20 (SDK `WRITE_ANSWER`). */
     private suspend fun answered(session: P2PSession, commandId: Int, channel: Int, timeoutMs: Long = 10_000, send: () -> Boolean) {
@@ -173,7 +237,8 @@ internal object Control {
                     setPayload(b, sn, NIGHT_VISION_TYPE, linkedMapOf("channel" to b.cameraChannel(sn), "night_sion" to nv), channel = 0)
                 }
             }
-            else -> throw UnsupportedOperationException("setting $name is not supported by the native backend (supported: nightVision)")
+            "enabled" -> setPower(b, sn, asOn(value))
+            else -> throw UnsupportedOperationException("setting $name is not supported by the native backend (supported: nightVision, enabled)")
         }
     }
 }

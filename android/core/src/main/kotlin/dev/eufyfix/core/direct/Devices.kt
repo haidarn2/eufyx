@@ -22,6 +22,8 @@ internal class DeviceInfo(
     val sn get() = device.sn
     val model get() = device.model
     val attached get() = stationSn != device.sn
+
+    fun withProps(props: Map<String, Any?>) = DeviceInfo(device.copy(props = props), raw, stationSn, channel, p2pDid, adminUserId, params)
 }
 
 internal object DeviceMapper {
@@ -69,7 +71,9 @@ internal object DeviceMapper {
         val channel = raw["device_channel"].int
         val codec = Properties.codecOf(model)
         val kind = CLASS_BY_CODEC[codec] ?: guessKind(model, parent, sn)
-        val caps = Properties.specsFor(model)?.capabilities ?: emptySet()
+        val specCaps = Properties.specsFor(model)?.capabilities ?: emptySet()
+        // "power": the card's on/off switch is offered (see Control.powerWire).
+        val caps = if (kind == DeviceKind.CAMERA && Control.powerWire(model, station != sn, raw["device_type"].int) != null) specCaps + "power" else specCaps
         val name = raw["device_name"].str?.takeIf { it.isNotEmpty() } ?: raw["device_alias_name"].str?.takeIf { it.isNotEmpty() } ?: sn
         val props = Properties.resolve(model, params)
         val dev = Device(

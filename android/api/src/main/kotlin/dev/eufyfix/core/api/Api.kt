@@ -30,6 +30,8 @@ data class Device(
             else -> CameraState.ON
         }
     val hasPtz: Boolean get() = "ptz" in capabilities
+    /** The camera can be switched on/off from the app (`setProperty(sn, "enabled", Boolean)`). */
+    val canSwitchPower: Boolean get() = "power" in capabilities
 }
 
 enum class VideoCodec(val mime: String) { H264("video/avc"), H265("video/hevc") }
@@ -238,6 +240,10 @@ interface EufyBackend : AutoCloseable {
 
     suspend fun ptz(sn: String, op: PtzOp)
 
+    /**
+     * Change a device setting and wait until the station confirms it. `nightVision` (Int), `enabled` (Boolean: switch
+     * a camera on/off, where [Device.canSwitchPower]).
+     */
     suspend fun setProperty(sn: String, name: String, value: Any)
 }
 
