@@ -1,0 +1,952 @@
+//! The player screen (Android's PlayerScreen.kt): the picture fills the window; over it the header (back, name,
+//! connection badge, Events, the menu), the strip at the foot (clock, day, transport, LIVE / "behind · Go live", the
+//! timeline), the PTZ pad and zoom, the aim crosshair, the stats panel. A camera without 24/7 gets its day's clips
+//! as a list (under the picture, or beside it in a wide window).
+
+use std::time::{Duration, Instant};
+
+use egui::{Align2, Color32, Id, Key, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
+use eufy_core::{PtzOp, RecordedEvent};
+use eufy_media::{Phase, PlayerState};
+
+use crate::app::{Media, Nav};
+use crate::icons::{self, Icon};
+use crate::model::Model;
+use crate::player::Controller;
+use crate::theme::*;
+use crate::timeline::{self, Timeline, LIVE_RED};
+use crate::util::{self, clock12, day_label, now_ms, plural, DAY};
+use crate::video::VideoView;
+use crate::widgets::*;
+
+const NV_OPTIONS: [(&str, &str); 3] = [("1", "Infrared"), ("2", "Spotlight"), ("0", "Off")];
+const CROSSHAIRS: [(&str, &str); 5] = [("RING", "Ring"), ("BRACKETS", "Brackets"), ("CROSS", "Cross"), ("RETICLE", "Scope"), ("OFF", "Off")];
+
+struct Stats {
+    rate: [f32; 120],
+    buffer: [f32; 120],
+    fps: [f32; 120],
+    audio: [f32; 120],
+    count: usize,
+    window: std::collections::VecDeque<(Instant, u64)>,
+    kbps: f32,
+    link: Option<eufy_core::LinkStats>,
+    next: Instant,
+}
+
+impl Default for Stats {
+    fn default() -> Self { Stats { rate: [0.0; 120], buffer: [0.0; 120], fps: [0.0; 120], audio: [0.0; 120], count: 0, window: Default::default(), kbps: 0.0, link: None, next: Instant::now() } }
+}
+
+pub struct PlayerScreen {
+    pub ctl: Controller,
+    view: VideoView,
+    timeline: Timeline,
+    stats: Option<Stats>,
+    menu: Option<u64>,
+    ptz_open: bool,
+    aim: Vec2,
+    aim_drag: bool,
+    aim_pulse: Option<Instant>,
+    skip: Option<(i32, Instant)>,
+    skip_shown: Option<(i32, Instant)>,
+    escape_used: bool,
+    preset_press: Option<(i32, Instant)>,
+}
+
+impl PlayerScreen {
+    pub fn new(m: &mut Model, media: &Media, sn: &str, tab: &str, event: Option<RecordedEvent>) -> PlayerScreen {
+        let mut ctl = Controller::new(m, media, sn);
+        let view = VideoView::new(ctl.player.clone(), media.renderer.clone());
+        ctl.open(m, tab, event);
+        PlayerScreen { ctl, view, timeline: Timeline::default(), stats: None, menu: None, ptz_open: false, aim: Vec2::new(0.5, 0.5), aim_drag: false, aim_pulse: None, skip: None, skip_shown: None, escape_used: false, preset_press: None }
+    }
+
+    /// Esc closed something in the player this frame (it shouldn't also go back).
+    pub fn consumed_escape(&self) -> bool { self.escape_used }
+
+    pub fn show(&mut self, ui: &mut Ui, m: &mut Model) -> Option<Nav> {
+        self.escape_used = false;
+        let mut nav = None;
+        if let Some(next) = self.ctl.tick(m) {
+            ui.ctx().request_repaint_after(next.saturating_duration_since(Instant::now()));
+        }
+        let st = self.ctl.state();
+        let now = now_ms();
+        // The clock ticks each second.
+        ui.ctx().request_repaint_after(Duration::from_millis((1000 - now % 1000) as u64 + 5));
+        let full = ui.max_rect();
+        ui.painter().rect_filled(full, 0, Color32::BLACK);
+        let live = self.ctl.tab == "live";
+        let list = !self.ctl.timeline_view();
+        let header_h = 64.0;
+        let narrow = full.width() < 560.0;
+        let tiny = full.width() < 420.0;
+        let shown_h = if st.width > 0 && st.height as f32 > st.width as f32 * 0.9 && self.ctl.lens != "both" { st.height as f32 / 2.0 } else { st.height as f32 };
+        let aspect = if st.width > 0 && st.height > 0 { (shown_h / st.width as f32).clamp(0.4, 1.2) } else { 9.0 / 16.0 };
+        let min_panel = 300.0;
+        let below = list && full.height() - header_h - full.width() * (9.0 / 16.0) >= min_panel;
+        let side = list && !below && full.width() >= 1000.0;
+        let video_h = (full.width() * aspect).min(full.height() - header_h - min_panel);
+        let main = if side { Rect::from_min_max(full.min, Pos2::new(full.right() - 360.0, full.bottom())) } else { full };
+        let video_rect = if below { Rect::from_min_size(Pos2::new(full.left(), full.top() + header_h), Vec2::new(full.width(), video_h)) } else { main };
+
+        // Keyboard.
+        self.keys(ui, m, &st);
+
+        // The picture.
+        let can_aim = live && self.ctl.has_ptz() && st.width > 0 && st.height as f32 > st.width as f32 * 0.9 && self.ctl.lens != "ptz" && self.ctl.crosshair != "OFF";
+        let vo = self.view.show(ui, video_rect, st.width, st.height, &self.ctl.lens, true);
+        let can_skip = !live && self.ctl.mode == Some("cont");
+        if vo.response.double_clicked() && can_skip {
+            if let Some(p) = vo.response.interact_pointer_pos() {
+                let dir = if p.x < video_rect.center().x { -1 } else { 1 };
+                let total = match self.skip { Some((t, _)) if t.signum() == dir => t + 10 * dir, _ => 10 * dir };
+                self.skip = Some((total, Instant::now()));
+                self.skip_shown = Some((total, Instant::now()));
+            }
+        } else if vo.response.clicked() && !self.view.zoomed() {
+            // Live on a PTZ camera: a click on the wide lens puts the crosshair there and aims.
+            if let (true, Some(w), Some(p)) = (can_aim, vo.wide, vo.response.interact_pointer_pos()) {
+                if w.contains(p) {
+                    self.aim = Vec2::new((p.x - w.left()) / w.width(), (p.y - w.top()) / w.height());
+                    self.ctl.aim_at(self.aim.x, self.aim.y);
+                    self.aim_pulse = Some(Instant::now());
+                }
+            }
+        }
+        // Skips add up while clicks keep coming; one seek once they stop.
+        if let Some((t, at)) = self.skip {
+            if at.elapsed() > Duration::from_millis(650) {
+                self.skip = None;
+                self.ctl.skip(t);
+            } else {
+                ui.ctx().request_repaint_after(Duration::from_millis(100));
+            }
+        }
+        if let Some((t, at)) = self.skip_shown {
+            let age = at.elapsed().as_secs_f32();
+            if age > 1.0 {
+                self.skip_shown = None;
+            } else {
+                let a = (1.0 - (age - 0.6).max(0.0) / 0.4).clamp(0.0, 1.0);
+                let c = if t < 0 { Pos2::new(video_rect.left() + video_rect.width() * 0.2, video_rect.center().y) } else { Pos2::new(video_rect.right() - video_rect.width() * 0.2, video_rect.center().y) };
+                ui.painter().circle_filled(c, 70.0, white((26.0 * a) as u8));
+                icons::paint_at(ui.painter(), if t < 0 { Icon::Left } else { Icon::Right }, c - Vec2::new(0.0, 10.0), 22.0, alpha(Color32::WHITE, a));
+                text(ui, c + Vec2::new(0.0, 16.0), Align2::CENTER_CENTER, format!("{} seconds", t.abs()), bold(12.0), alpha(Color32::WHITE, a));
+                ui.ctx().request_repaint();
+            }
+        }
+        if can_aim {
+            if let Some(w) = vo.wide {
+                self.crosshair(ui, w);
+            }
+        }
+        self.status_overlay(ui, &st, video_rect);
+
+        // The strip (over the picture, or atop the clip panel).
+        let mut strip_h = 0.0;
+        if below || side {
+            let panel = if below { Rect::from_min_max(Pos2::new(full.left(), video_rect.bottom()), full.max) } else { Rect::from_min_max(Pos2::new(main.right(), full.top()), full.max) };
+            ui.painter().rect_filled(panel, 0, BG);
+            let top = if side { panel.top() + 12.0 } else { panel.top() + 8.0 };
+            let mut c = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(Pos2::new(panel.left() + 8.0, top), Pos2::new(panel.right() - 8.0, panel.bottom()))));
+            self.strip(&mut c, m, &st, now, !narrow && below, true);
+            let used = c.min_rect().bottom() + 4.0;
+            ui.painter().rect_filled(Rect::from_min_size(Pos2::new(panel.left(), used), Vec2::new(panel.width(), 1.0)), 0, LINE);
+            let list_rect = Rect::from_min_max(Pos2::new(panel.left(), used + 1.0), panel.max);
+            let mut lc = ui.new_child(egui::UiBuilder::new().max_rect(list_rect));
+            lc.set_clip_rect(list_rect);
+            self.clip_list(&mut lc, m);
+            if self.ctl.hint.is_some() {
+                hint_pill(ui, self.ctl.hint.as_deref().unwrap(), Pos2::new(video_rect.center().x, video_rect.bottom() - 24.0));
+            }
+        } else {
+            // Measure: the strip grows upwards from the foot.
+            let inline = !narrow;
+            let rows = 36.0 + if !live && !inline { 48.0 } else { 0.0 } + 62.0 + 28.0 + if self.ctl.hint.is_some() { 36.0 } else { 0.0 };
+            let r = Rect::from_min_max(Pos2::new(main.left(), main.bottom() - rows), main.max);
+            vgradient(ui, r, Color32::TRANSPARENT, black(0xC0));
+            let mut c = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(Pos2::new(r.left() + 8.0, r.top() + 18.0), Pos2::new(r.right() - 8.0, r.bottom() - 10.0))));
+            self.strip(&mut c, m, &st, now, inline, false);
+            strip_h = rows;
+        }
+
+        // The header.
+        let hr = Rect::from_min_size(Pos2::new(main.left() + 6.0, full.top() + 6.0), Vec2::new(main.width() - 12.0, 52.0));
+        let name = self.ctl.device.as_ref().map(|d| d.name.clone()).unwrap_or_else(|| self.ctl.sn.clone());
+        let badge_w = if self.ctl.route.is_some() { if tiny { 34.0 } else { 84.0 } } else { 0.0 };
+        let name_w = text_width(ui, &name, bold(16.0)).min(hr.width() - 200.0 - badge_w).max(40.0);
+        let pill = Rect::from_min_size(Pos2::new(hr.left(), hr.center().y - 20.0), Vec2::new(40.0 + name_w + 10.0 + badge_w + 10.0, 40.0));
+        ui.painter().rect_filled(pill, 20, black(0x59));
+        ui.painter().rect_stroke(pill, 20, Stroke::new(1.0, white(0x33)), StrokeKind::Inside);
+        let back = click(ui, Rect::from_min_size(pill.min, Vec2::splat(40.0)), Id::unique("pl-back")).on_hover_text("Back (Esc)");
+        ui.painter().circle_filled(Pos2::new(pill.left() + 20.0, pill.center().y), 20.0, hover_tint(&back));
+        icons::paint_at(ui.painter(), Icon::Back, Pos2::new(pill.left() + 20.0, pill.center().y), 20.0, Color32::WHITE);
+        if back.clicked() {
+            nav = Some(Nav::Back);
+        }
+        text_clipped(ui, Pos2::new(pill.left() + 40.0, pill.center().y), Align2::LEFT_CENTER, &name, bold(16.0), Color32::WHITE, name_w);
+        if let Some(route) = self.ctl.route.clone() {
+            let br = Rect::from_min_size(Pos2::new(pill.left() + 40.0 + name_w + 8.0, pill.center().y - 13.0), Vec2::new(badge_w, 26.0));
+            if route_badge(ui, br, &route, tiny).on_hover_text("Connection details").clicked() {
+                self.stats = if self.stats.is_some() { None } else { Some(Stats::default()) };
+            }
+        }
+        // Events (this camera, this day) and the menu.
+        let menu_c = Pos2::new(hr.right() - 20.0, hr.center().y);
+        let menu_r = glass_button(ui, menu_c, 40.0, Icon::Settings, 0.0, Id::unique("pl-menu")).on_hover_text("Options");
+        for k in -1..=1 {
+            ui.painter().circle_filled(menu_c + Vec2::new(0.0, k as f32 * 7.0), 2.0, TEXT);
+        }
+        if menu_r.clicked() {
+            self.menu = if self.menu.is_some() { None } else { Some(ui.ctx().cumulative_pass_nr()) };
+        }
+        let ev_label = "Events";
+        let ew = if tiny { 38.0 } else { text_width(ui, ev_label, bold(13.0)) + 46.0 };
+        let er = Rect::from_min_size(Pos2::new(menu_c.x - 26.0 - ew, hr.center().y - 17.0), Vec2::new(ew, 34.0));
+        let eresp = click(ui, er, Id::unique("pl-events")).on_hover_text("This camera's events");
+        ui.painter().rect_filled(er, 12, if eresp.hovered() { black(0x80) } else { black(0x59) });
+        ui.painter().rect_stroke(er, 12, Stroke::new(1.0, white(0x33)), StrokeKind::Inside);
+        icons::paint_at(ui.painter(), Icon::Bell, Pos2::new(er.left() + 19.0, er.center().y), 16.0, white(0xD9));
+        if !tiny {
+            text(ui, Pos2::new(er.left() + 33.0, er.center().y), Align2::LEFT_CENTER, ev_label, bold(13.0), white(0xD9));
+        }
+        if eresp.clicked() {
+            nav = Some(Nav::Events { sn: self.ctl.sn.clone(), day: self.ctl.day });
+        }
+
+        // The message.
+        if let Some(msg) = self.ctl.message.clone() {
+            let w = text_width(ui, &msg, font(13.0)).min(main.width() - 40.0) + 20.0;
+            let r = Rect::from_center_size(Pos2::new(main.center().x, full.top() + 86.0), Vec2::new(w, 30.0));
+            ui.painter().rect_filled(r, 8, black(0x99));
+            text_clipped(ui, r.center(), Align2::CENTER_CENTER, &msg, font(13.0), Color32::WHITE, w - 20.0);
+        }
+
+        // PTZ: one button that opens the pad, the PTZ lens's zoom above it.
+        if live && self.ctl.has_ptz() {
+            let lift = if below { full.bottom() - video_rect.bottom() } else if side { 0.0 } else { strip_h };
+            let right = vo.picture.right().min(main.right()) - 10.0;
+            let bottom = main.bottom() - lift - 4.0;
+            self.ptz_controls(ui, m, &st, Pos2::new(right, bottom));
+        }
+
+        // The stats panel.
+        if self.stats.is_some() {
+            let h = (main.height() - 64.0 - strip_h - 12.0).max(120.0);
+            let r = Rect::from_min_size(Pos2::new(main.left() + 6.0, full.top() + 64.0), Vec2::new(320.0f32.min(main.width() - 12.0), h));
+            self.stats_panel(ui, &st, r);
+        }
+
+        // The menu.
+        if let Some(opened) = self.menu {
+            let (_, close) = popup(ui, Id::unique("pl-menu-pop"), Pos2::new(hr.right(), hr.bottom() + 4.0), Align2::RIGHT_TOP, 290.0, opened, |ui| self.menu_body(ui, m, &st));
+            if close {
+                self.menu = None;
+                self.escape_used = true;
+            }
+        }
+        nav
+    }
+
+    fn keys(&mut self, ui: &Ui, m: &mut Model, st: &PlayerState) {
+        if ui.ctx().egui_wants_keyboard_input() {
+            return;
+        }
+        let (space, left, right, up, down, shift, mkey, lkey, esc) = ui.input(|i| {
+            (i.key_pressed(Key::Space), i.key_pressed(Key::ArrowLeft), i.key_pressed(Key::ArrowRight), i.key_pressed(Key::ArrowUp), i.key_pressed(Key::ArrowDown), i.modifiers.shift, i.key_pressed(Key::M), i.key_pressed(Key::L), i.key_pressed(Key::Escape))
+        });
+        let live = self.ctl.tab == "live";
+        if esc {
+            if self.menu.is_some() || self.stats.is_some() || self.ptz_open {
+                self.menu = None;
+                if self.stats.is_some() { self.stats = None } else { self.ptz_open = false }
+                self.escape_used = true;
+            } else if self.view.zoomed() {
+                self.view.reset_zoom();
+                self.escape_used = true;
+            }
+        }
+        if space && !live {
+            if self.clip_style() { self.ctl.clip_play_pause() } else { self.ctl.toggle_play() }
+        }
+        if mkey {
+            self.ctl.toggle_mute(m);
+        }
+        if lkey {
+            self.ctl.go_live(false);
+        }
+        if live && self.ptz_open && self.ctl.has_ptz() {
+            // Arrows move the PTZ lens only while its pad is open (a deliberate choice, never by accident).
+            for (pressed, dir) in [(left, "left"), (right, "right"), (up, "up"), (down, "down")] {
+                if pressed {
+                    self.ctl.ptz(PtzOp::Move(dir.into()));
+                }
+            }
+        } else if (left || right) && shift {
+            self.ctl.next_event(right);
+        } else if (left || right) && !live && self.ctl.mode.is_some() {
+            let dir = if right { 1 } else { -1 };
+            let total = match self.skip { Some((t, _)) if t.signum() == dir => t + 10 * dir, _ => 10 * dir };
+            self.skip = Some((total, Instant::now()));
+            self.skip_shown = Some((total, Instant::now()));
+        }
+        let _ = st;
+    }
+
+    fn clip_style(&self) -> bool { self.ctl.mode == Some("clip") || (self.ctl.mode.is_none() && !self.ctl.timeline_view()) }
+
+    /// Clock and day, transport, LIVE pill; then the timeline.
+    fn strip(&mut self, ui: &mut Ui, m: &mut Model, st: &PlayerState, now: i64, inline: bool, panel: bool) {
+        let live = self.ctl.tab == "live";
+        let clip_style = self.clip_style();
+        let speed = !live && self.ctl.mode != Some("clip") && self.ctl.timeline_view();
+        if !panel {
+            if let Some(h) = self.ctl.hint.clone() {
+                let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::hover());
+                hint_pill(ui, &h, r.center());
+            }
+        }
+        let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::hover());
+        let cy = row.center().y;
+        let clock = if live { clock12(self.ctl.now_sec(now).clamp(0, DAY - 1), true) } else { self.ctl.head_sec(st).map(|s| clock12(s, true)).unwrap_or_else(|| "–:––:––".into()) };
+        let cr = text(ui, Pos2::new(row.left() + 4.0, cy), Align2::LEFT_CENTER, &clock, bold(14.0), Color32::WHITE);
+        let mut x = cr.right() + 6.0;
+        if icon_button(ui, Pos2::new(x + 16.0, cy), 32.0, Icon::Left, 16.0, Color32::WHITE, Id::unique("pl-prevday"), true).on_hover_text("Previous day").clicked() {
+            if let Some(d) = self.ctl.day.pred_opt() {
+                self.ctl.set_day(d, true);
+            }
+        }
+        x += 32.0;
+        let dl = text(ui, Pos2::new(x, cy), Align2::LEFT_CENTER, day_label(self.ctl.day), font(12.0), white(0xCC));
+        x = dl.right();
+        if !self.ctl.is_today() {
+            if icon_button(ui, Pos2::new(x + 16.0, cy), 32.0, Icon::Right, 16.0, Color32::WHITE, Id::unique("pl-nextday"), true).on_hover_text("Next day").clicked() {
+                let next = self.ctl.day.succ_opt().unwrap();
+                if next == util::today() && self.ctl.can_live() {
+                    self.ctl.go_live(false)
+                } else {
+                    self.ctl.set_day(next, true)
+                }
+            }
+            x += 32.0;
+        }
+        if self.ctl.loading {
+            spinner(ui, Pos2::new(x + 14.0, cy), 6.0, Color32::WHITE, 2.0);
+        }
+        // LIVE / behind · Go live at the right.
+        let mut rx = row.right() - 4.0;
+        if self.ctl.can_live() {
+            let w = self.live_pill(ui, Pos2::new(rx, cy), st, now);
+            rx -= w + 8.0;
+        }
+        if inline && speed {
+            let w = self.speed_chip(ui, m, Pos2::new(rx, cy));
+            rx -= w + 8.0;
+        }
+        let _ = rx;
+        if inline && !live {
+            self.transport(ui, Pos2::new(row.center().x, cy), st, clip_style, false);
+        }
+        if !live && !inline {
+            let (r2, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 48.0), Sense::hover());
+            self.transport(ui, r2.center(), st, clip_style, true);
+            if speed {
+                self.speed_chip(ui, m, Pos2::new(r2.right() - 4.0, r2.center().y));
+            }
+        }
+        // The timeline.
+        let now_sec = if self.ctl.is_today() { Some(self.ctl.now_sec(now)) } else { None };
+        let now_f = now_sec.map(|_| (util::now_ms() as f64 / 1000.0 - self.ctl.day_start_sec() as f64) as f32);
+        let head = if live { now_sec } else { self.ctl.head_sec(st) };
+        let pending = now_sec.and_then(|n| self.ctl.pending_from(n));
+        let d = self.ctl.day;
+        let short = |d: chrono::NaiveDate| { let l = day_label(d); if l == "Today" || l == "Yesterday" { l } else { util::weekday_month_day(d) } };
+        let inp = timeline::Input {
+            ranges: &self.ctl.ranges,
+            events: &self.ctl.events,
+            now_sec,
+            now_f,
+            playhead: head,
+            span: self.ctl.span,
+            live,
+            pending_from: pending,
+            live_offered: now_sec.is_some() && self.ctl.can_live(),
+            prev: self.ctl.prev_day.as_ref(),
+            next: self.ctl.next_day.as_ref(),
+            has_next: !self.ctl.is_today(),
+            day_key: d.num_days_from_ce_i64(),
+            prev_label: short(d.pred_opt().unwrap()),
+            next_label: short(d.succ_opt().unwrap()),
+            scrubbable: self.ctl.timeline_view() || !live,
+            snap_to_events: !self.ctl.timeline_view(),
+        };
+        let out = self.timeline.show(ui, &inp, 62.0);
+        if let Some(s) = out.span {
+            self.ctl.span = s;
+        }
+        if let Some(band) = out.live {
+            self.ctl.go_live(band);
+        }
+        if let Some(s) = out.seek {
+            self.ctl.seek_near(s);
+        }
+    }
+
+    fn transport(&mut self, ui: &Ui, center: Pos2, st: &PlayerState, clip_style: bool, big: bool) {
+        let gap = if big { 14.0 } else { 4.0 };
+        let size = if big { 46.0 } else { 38.0 };
+        let ended = self.ctl.mode == Some("clip") && matches!(st.phase, Phase::Ended | Phase::Error);
+        let l = center - Vec2::new(size / 2.0 + gap + 16.0, 0.0);
+        let r = center + Vec2::new(size / 2.0 + gap + 16.0, 0.0);
+        if icon_button(ui, l, 32.0, Icon::PrevClip, 16.0, Color32::WHITE, Id::unique("pl-prev"), true).on_hover_text(if clip_style { "Previous clip (Shift+←)" } else { "Previous event (Shift+←)" }).clicked() {
+            self.ctl.next_event(false);
+        }
+        let pr = Rect::from_center_size(center, Vec2::splat(size));
+        let resp = click(ui, pr, Id::unique("pl-play")).on_hover_text("Play or pause (Space)");
+        ui.painter().circle_filled(center, size / 2.0, if resp.hovered() { Color32::from_gray(225) } else { Color32::WHITE });
+        let playing_icon = if self.ctl.paused || self.ctl.mode.is_none() || ended { Icon::Play } else { Icon::Pause };
+        icons::paint_at(ui.painter(), playing_icon, center, if big { 20.0 } else { 18.0 }, Color32::from_rgb(0x11, 0x11, 0x11));
+        if resp.clicked() {
+            if clip_style { self.ctl.clip_play_pause() } else { self.ctl.toggle_play() }
+        }
+        if icon_button(ui, r, 32.0, Icon::NextClip, 16.0, Color32::WHITE, Id::unique("pl-next"), true).on_hover_text(if clip_style { "Next clip (Shift+→)" } else { "Next event (Shift+→)" }).clicked() {
+            self.ctl.next_event(true);
+        }
+    }
+
+    /// Returns the width used (right-aligned at `right_center`).
+    fn speed_chip(&mut self, ui: &Ui, m: &mut Model, right_center: Pos2) -> f32 {
+        let s = format!("{}×", self.ctl.speed);
+        let w = text_width(ui, &s, bold(12.0)) + 24.0;
+        let r = Rect::from_min_size(Pos2::new(right_center.x - w, right_center.y - 14.0), Vec2::new(w, 28.0));
+        let resp = click(ui, r, Id::unique("pl-speed")).on_hover_text("Playback speed");
+        ui.painter().rect_filled(r, 14, if resp.hovered() { white(0x77) } else { white(0x55) });
+        text(ui, r.center(), Align2::CENTER_CENTER, s, bold(12.0), Color32::WHITE);
+        if resp.clicked() {
+            let speeds = [1, 2, 4, 8, 16];
+            let i = speeds.iter().position(|v| *v == self.ctl.speed).unwrap_or(0);
+            self.ctl.change_speed(m, speeds[(i + 1) % speeds.len()]);
+        }
+        w
+    }
+
+    /// Red LIVE at the live edge (its dot pulsing while live is on its way); behind it, "2 min behind · Go live".
+    fn live_pill(&mut self, ui: &Ui, right_center: Pos2, st: &PlayerState, now: i64) -> f32 {
+        if self.ctl.tab == "live" {
+            let w = text_width(ui, "LIVE", bold(12.0)) + 32.0;
+            let r = Rect::from_min_size(Pos2::new(right_center.x - w, right_center.y - 13.0), Vec2::new(w, 26.0));
+            let resp = click(ui, r, Id::unique("pl-live")).on_hover_text("Live (L)");
+            ui.painter().rect_filled(r, 13, if resp.hovered() { Color32::from_rgb(0xFF, 0x55, 0x4B) } else { LIVE_RED });
+            let a = if self.ctl.pending == Some("live") {
+                ui.ctx().request_repaint_after(Duration::from_millis(33));
+                0.3 + 0.7 * ((ui.input(|i| i.time) * std::f64::consts::PI / 0.65).sin().abs() as f32)
+            } else {
+                1.0
+            };
+            ui.painter().circle_filled(Pos2::new(r.left() + 13.5, r.center().y), 3.5, alpha(Color32::WHITE, a));
+            text(ui, Pos2::new(r.left() + 21.0, r.center().y), Align2::LEFT_CENTER, "LIVE", bold(12.0), Color32::WHITE);
+            if resp.clicked() {
+                self.ctl.go_live(false);
+            }
+            w
+        } else {
+            let behind = self.ctl.behind_sec(st, now);
+            let label = match behind { Some(b) => format!("{} · Go live", util::behind_label(b)), None => "Go live".into() };
+            let w = text_width(ui, &label, bold(12.0)) + 40.0;
+            let r = Rect::from_min_size(Pos2::new(right_center.x - w, right_center.y - 13.0), Vec2::new(w, 26.0));
+            let resp = click(ui, r, Id::unique("pl-golive")).on_hover_text("Go live (L)");
+            ui.painter().rect_filled(r, 13, if resp.hovered() { white(0x55) } else { white(0x33) });
+            ui.painter().rect_stroke(r, 13, Stroke::new(1.0, white(0x40)), StrokeKind::Inside);
+            text(ui, Pos2::new(r.left() + 10.0, r.center().y), Align2::LEFT_CENTER, &label, bold(12.0), Color32::WHITE);
+            icons::paint_at(ui.painter(), Icon::FastForward, Pos2::new(r.right() - 17.0, r.center().y), 14.0, Color32::WHITE);
+            if resp.clicked() {
+                self.ctl.go_live(false);
+            }
+            w
+        }
+    }
+
+    fn status_overlay(&self, ui: &Ui, st: &PlayerState, r: Rect) {
+        let c = r.center();
+        if (self.ctl.pending == Some("live") || self.ctl.pending == Some("clip")) && st.handing_over {
+            let label = if self.ctl.pending == Some("live") { "Going live" } else { "Opening the clip" };
+            let w = text_width(ui, label, bold(13.0)) + 50.0;
+            let pr = Rect::from_center_size(c, Vec2::new(w, 34.0));
+            ui.painter().rect_filled(pr, 17, black(0x99));
+            spinner(ui, Pos2::new(pr.left() + 21.0, c.y), 6.0, Color32::WHITE, 2.0);
+            text(ui, Pos2::new(pr.left() + 36.0, c.y), Align2::LEFT_CENTER, label, bold(13.0), Color32::WHITE);
+            return;
+        }
+        if let Some(s) = st.seeking_to {
+            if st.phase != Phase::Error {
+                ui.painter().rect_filled(r, 0, black(0x99));
+                spinner(ui, c, 15.0, Color32::WHITE, 3.0);
+                let sec = ((s / 1000) - self.ctl.day_start_sec()) as i32;
+                if self.ctl.tab == "playback" && (0..DAY).contains(&sec) {
+                    text(ui, c + Vec2::new(0.0, 34.0), Align2::CENTER_CENTER, format!("Seeking to {}", clock12(sec, true)), bold(13.0), Color32::WHITE);
+                }
+                return;
+            }
+        }
+        let note = |s: &str| {
+            let w = text_width(ui, s, font(13.0)).min(r.width() - 40.0) + 20.0;
+            let br = Rect::from_center_size(c, Vec2::new(w, 36.0));
+            ui.painter().rect_filled(br, 8, black(0xAA));
+            text_clipped(ui, c, Align2::CENTER_CENTER, s, font(13.0), Color32::WHITE, w - 20.0);
+        };
+        match st.phase {
+            Phase::Connecting => spinner(ui, c, 15.0, Color32::WHITE, 3.0),
+            Phase::Error => note(st.error.as_deref().unwrap_or("Stream error")),
+            Phase::Ended if self.ctl.tab == "live" => note("Stream ended"),
+            _ => {}
+        }
+    }
+
+    /// The aim crosshair over the wide lens: drag it onto something and let go, and the PTZ lens turns to it.
+    fn crosshair(&mut self, ui: &mut Ui, wide: Rect) {
+        if wide.width() < 10.0 || wide.height() < 10.0 {
+            return;
+        }
+        let c = Pos2::new(wide.left() + self.aim.x * wide.width(), wide.top() + self.aim.y * wide.height());
+        let hit = Rect::from_center_size(c, Vec2::splat(64.0));
+        let resp = ui.interact(hit, Id::unique("pl-crosshair"), Sense::drag());
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Move);
+        }
+        if resp.drag_started() {
+            self.aim_drag = true;
+        }
+        if resp.dragged() {
+            let d = resp.drag_delta();
+            self.aim = Vec2::new((self.aim.x + d.x / wide.width()).clamp(0.0, 1.0), (self.aim.y + d.y / wide.height()).clamp(0.0, 1.0));
+        }
+        if resp.drag_stopped() {
+            self.aim_drag = false;
+            self.ctl.aim_at(self.aim.x, self.aim.y);
+            self.aim_pulse = Some(Instant::now());
+        }
+        let p = ui.painter();
+        if let Some(t) = self.aim_pulse {
+            let f = t.elapsed().as_secs_f32() / 0.7;
+            if f < 1.0 {
+                p.circle_stroke(c, 10.0 + f * 26.0, Stroke::new(2.0, white(((1.0 - f) * 180.0) as u8)));
+                ui.ctx().request_repaint();
+            } else {
+                self.aim_pulse = None;
+            }
+        }
+        let ink = if self.aim_drag { Color32::from_rgb(0x3D, 0xC8, 0xFF) } else { Color32::WHITE };
+        let scale = if self.aim_drag { 1.18 } else { 1.0 };
+        draw_mark(p, &self.ctl.crosshair, c, ink, scale);
+    }
+
+    fn ptz_controls(&mut self, ui: &mut Ui, m: &mut Model, st: &PlayerState, right_bottom: Pos2) {
+        let mut bottom = right_bottom.y;
+        if self.ptz_open {
+            let pad = Rect::from_min_max(Pos2::new(right_bottom.x - 360.0, bottom - 176.0), Pos2::new(right_bottom.x, bottom));
+            ui.painter().rect_filled(pad, 16, black(0x40));
+            ui.painter().rect_stroke(pad, 16, Stroke::new(1.0, white(0x33)), StrokeKind::Inside);
+            if icon_button(ui, Pos2::new(pad.right() - 20.0, pad.top() + 20.0), 32.0, Icon::Close, 14.0, white(0xB3), Id::unique("ptz-close"), true).on_hover_text("Hide pan and tilt (Esc)").clicked() {
+                self.ptz_open = false;
+            }
+            // The pad.
+            let pc = Pos2::new(pad.left() + 84.0, pad.center().y);
+            let b = 46.0 + 4.0;
+            for (dx, dy, icon, op, tip) in [
+                (0.0, -1.0, Icon::Up, Some("up"), "Tilt up (↑)"),
+                (-1.0, 0.0, Icon::Left, Some("left"), "Pan left (←)"),
+                (0.0, 0.0, Icon::Home, None, "Home"),
+                (1.0, 0.0, Icon::Right, Some("right"), "Pan right (→)"),
+                (0.0, 1.0, Icon::Down, Some("down"), "Tilt down (↓)"),
+            ] {
+                let r = Rect::from_center_size(pc + Vec2::new(dx * b, dy * b), Vec2::splat(46.0));
+                let resp = click(ui, r, Id::unique(("ptz-pad", icon as u8))).on_hover_text(tip);
+                ui.painter().rect_filled(r, 10, if resp.hovered() { Color32::from_rgb(0x2A, 0x2F, 0x3A) } else { PANEL2 });
+                icons::paint_at(ui.painter(), icon, r.center(), 20.0, TEXT);
+                if resp.clicked() {
+                    self.ctl.ptz(match op { Some(d) => PtzOp::Move(d.into()), None => PtzOp::Home });
+                }
+            }
+            // Presets: click to go there (preview: never overwriting it), hold to save into it.
+            let px = pad.left() + 176.0;
+            text(ui, Pos2::new(px, pad.center().y - 34.0), Align2::LEFT_CENTER, "Presets · hold to save", font(12.0), white(0xE6));
+            for i in 0..4 {
+                let r = Rect::from_min_size(Pos2::new(px + i as f32 * 46.0, pad.center().y - 16.0), Vec2::splat(40.0));
+                let resp = ui.interact(r, Id::unique(("ptz-preset", i)), Sense::click_and_drag()).on_hover_text(format!("Preset {}: click to go there, hold to save here", i + 1));
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                let state = self.ctl.preset_state.get(&i).map(|s| s.0);
+                let holding = self.preset_press.filter(|p| p.0 == i);
+                if resp.is_pointer_button_down_on() {
+                    if holding.is_none() {
+                        self.preset_press = Some((i, Instant::now()));
+                    } else if let Some((_, t)) = holding {
+                        if t.elapsed() >= Duration::from_millis(600) {
+                            self.preset_press = Some((i, Instant::now() + Duration::from_secs(3600)));
+                            self.ctl.save_preset(i);
+                        }
+                        ui.ctx().request_repaint_after(Duration::from_millis(30));
+                    }
+                } else if let Some((_, t)) = holding {
+                    // Released before the hold: a click (go there).
+                    if t <= Instant::now() && t.elapsed() < Duration::from_millis(600) && resp.hovered() {
+                        self.ctl.ptz(PtzOp::Preview(i));
+                    }
+                    self.preset_press = None;
+                }
+                let bg = match state { Some(1) => OK, Some(2) => BAD, _ => if resp.hovered() { Color32::from_rgb(0x2A, 0x2F, 0x3A) } else { PANEL2 } };
+                ui.painter().rect_filled(r, 9, bg);
+                if let Some((_, t)) = self.preset_press.filter(|p| p.0 == i) {
+                    if t <= Instant::now() {
+                        let f = (t.elapsed().as_secs_f32() / 0.6).min(1.0);
+                        ui.painter().rect_filled(Rect::from_min_size(Pos2::new(r.left(), r.bottom() - 3.0), Vec2::new(r.width() * f, 3.0)), 1, ACCENT);
+                    }
+                }
+                match state {
+                    Some(0) => spinner(ui, r.center(), 7.0, TEXT, 2.0),
+                    Some(1) => icons::paint_at(ui.painter(), Icon::Check, r.center(), 20.0, Color32::WHITE),
+                    _ => {
+                        text(ui, r.center(), Align2::CENTER_CENTER, (i + 1).to_string(), bold(14.0), TEXT);
+                    }
+                }
+            }
+            bottom = pad.top() - 10.0;
+        } else {
+            let c = Pos2::new(right_bottom.x - 26.0, bottom - 26.0);
+            if glass_button(ui, c, 52.0, Icon::Joystick, 26.0, Id::unique("ptz-open")).on_hover_text("Pan and tilt").clicked() {
+                self.ptz_open = true;
+            }
+            bottom -= 62.0;
+        }
+        // The PTZ lens's zoom, whenever that lens is in view.
+        let zoomable = st.width > 0 && st.height as f32 > st.width as f32 * 0.9 && self.ctl.lens != "wide";
+        if zoomable {
+            let z = self.ctl.ptz_zoom;
+            let rail = Rect::from_min_max(Pos2::new(right_bottom.x - 48.0, bottom - 120.0), Pos2::new(right_bottom.x - 4.0, bottom));
+            ui.painter().rect_filled(rail, 22, black(0x40));
+            ui.painter().rect_stroke(rail, 22, Stroke::new(1.0, white(0x33)), StrokeKind::Inside);
+            if icon_button(ui, Pos2::new(rail.center().x, rail.top() + 22.0), 38.0, Icon::Plus, 18.0, Color32::WHITE, Id::unique("ptz-zin"), z < 8).on_hover_text("Zoom the PTZ lens in").clicked() {
+                self.ctl.zoom_ptz(m, z + 1);
+            }
+            let lr = Rect::from_center_size(rail.center(), Vec2::new(38.0, 26.0));
+            let lresp = click_enabled(ui, lr, Id::unique("ptz-z1"), z > 1).on_hover_text("Back to 1×");
+            if z > 1 {
+                ui.painter().rect_filled(lr, 13, Color32::WHITE);
+            }
+            text(ui, lr.center(), Align2::CENTER_CENTER, format!("{z}×"), bold(12.0), if z > 1 { Color32::from_rgb(0x11, 0x11, 0x11) } else { white(0xD9) });
+            if lresp.clicked() {
+                self.ctl.zoom_ptz(m, 1);
+            }
+            if icon_button(ui, Pos2::new(rail.center().x, rail.bottom() - 22.0), 38.0, Icon::Minus, 18.0, Color32::WHITE, Id::unique("ptz-zout"), z > 1).on_hover_text("Zoom the PTZ lens out").clicked() {
+                self.ctl.zoom_ptz(m, z - 1);
+            }
+        }
+    }
+
+    fn menu_body(&mut self, ui: &mut Ui, m: &mut Model, st: &PlayerState) {
+        ui.spacing_mut().item_spacing.y = 6.0;
+        let dual = st.width > 0 && st.height as f32 > st.width as f32 * 0.9;
+        let label = |ui: &mut Ui, s: &str| {
+            ui.add(egui::Label::new(egui::RichText::new(s).font(font(12.0)).color(MUTED)).selectable(false));
+        };
+        if dual {
+            label(ui, "Lens");
+            if let Some(v) = segmented(ui, &[("both", "Both"), ("wide", "Wide"), ("ptz", "PTZ")], &self.ctl.lens.clone(), Id::unique("mn-lens")) {
+                self.ctl.choose_lens(m, &v);
+                self.view.reset_zoom();
+            }
+            ui.add_space(6.0);
+        }
+        if self.ctl.tab == "playback" && self.ctl.timeline_view() && self.ctl.mode != Some("clip") {
+            label(ui, "Speed");
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for sp in [1, 2, 4, 8, 16] {
+                    if small_chip(ui, &format!("{sp}×"), self.ctl.speed == sp, Id::unique(("mn-speed", sp))) {
+                        self.ctl.change_speed(m, sp);
+                    }
+                }
+            });
+            ui.add_space(6.0);
+        }
+        if !self.ctl.timeline_view() {
+            label(ui, "When a clip ends");
+            if let Some(v) = segmented(ui, &[("next", "Next"), ("loop", "Loop"), ("stop", "Stop")], &self.ctl.clip_end.clone(), Id::unique("mn-clipend")) {
+                self.ctl.choose_clip_end(m, &v);
+            }
+            ui.add_space(6.0);
+        }
+        if self.ctl.tab == "live" && dual && self.ctl.has_ptz() {
+            label(ui, "Aim crosshair");
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for (k, name) in CROSSHAIRS {
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
+                    let resp = click(ui, r, Id::unique(("mn-cross", k))).on_hover_text(name);
+                    let on = self.ctl.crosshair == k;
+                    ui.painter().rect_filled(r, 10, if on { alpha(ACCENT, 0.35) } else if resp.hovered() { Color32::from_rgb(0x2A, 0x2F, 0x3A) } else { PANEL2 });
+                    if k == "OFF" {
+                        ui.painter().line_segment([r.center() + Vec2::new(-7.0, 7.0), r.center() + Vec2::new(7.0, -7.0)], Stroke::new(1.6, Color32::WHITE));
+                    } else {
+                        draw_mark(ui.painter(), k, r.center(), Color32::WHITE, 0.8);
+                    }
+                    if resp.clicked() {
+                        self.ctl.choose_crosshair(m, k);
+                    }
+                }
+            });
+            ui.add_space(6.0);
+        }
+        if let (true, Some(nv)) = (self.ctl.tab == "live", self.ctl.night_vision) {
+            label(ui, "Night vision");
+            if let Some(v) = segmented(ui, &NV_OPTIONS, &nv.to_string(), Id::unique("mn-nv")) {
+                if let Ok(v) = v.parse() {
+                    self.ctl.set_night_vision(v);
+                }
+            }
+            ui.add_space(6.0);
+        }
+        let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
+        let resp = click(ui, r, Id::unique("mn-sound"));
+        ui.painter().rect_filled(r, 8, hover_tint(&resp));
+        icons::paint_at(ui.painter(), if self.ctl.muted { Icon::Mute } else { Icon::Sound }, Pos2::new(r.left() + 13.0, r.center().y), 18.0, TEXT);
+        text(ui, Pos2::new(r.left() + 32.0, r.center().y), Align2::LEFT_CENTER, if self.ctl.muted { "Sound off (M)" } else { "Sound on (M)" }, font(14.0), TEXT);
+        if resp.clicked() {
+            self.ctl.toggle_mute(m);
+        }
+        if self.ctl.tab == "live" && st.phase == Phase::Playing {
+            label(ui, &format!("first frame {:.1} s · buffer {} ms · {:.0} fps · {}×{}", st.first_frame_ms as f64 / 1000.0, st.jitter_ms, st.fps, st.width, st.height));
+        }
+        let total: i32 = self.ctl.ranges.iter().map(|r| r.1 - r.0).sum();
+        label(ui, &format!("{}{}", plural(self.ctl.events.len(), "event"), if total > 0 { format!(" · 24/7 {:.1} h", total as f64 / 3600.0) } else { String::new() }));
+    }
+
+    fn stats_panel(&mut self, ui: &mut Ui, st: &PlayerState, r: Rect) {
+        let Some(s) = self.stats.as_mut() else { return };
+        let now = Instant::now();
+        if now >= s.next {
+            s.next = now + Duration::from_millis(500);
+            s.window.push_back((now, st.rx_bytes));
+            while s.window.len() > 5 {
+                s.window.pop_front();
+            }
+            let (t0, b0) = s.window[0];
+            let dt = now.duration_since(t0).as_secs_f32();
+            s.kbps = if dt > 0.0 { (st.rx_bytes.saturating_sub(b0)) as f32 * 8.0 / 1000.0 / dt } else { 0.0 };
+            s.link = self.ctl.link_stats();
+            let i = s.count % 120;
+            s.rate[i] = s.kbps;
+            s.buffer[i] = st.jitter_ms as f32;
+            s.fps[i] = st.fps as f32;
+            s.audio[i] = st.audio.as_ref().map(|a| a.queue_ms as f32).unwrap_or(0.0);
+            s.count += 1;
+        }
+        ui.ctx().request_repaint_after(s.next.saturating_duration_since(now));
+        ui.painter().rect_filled(r, 16, Color32::from_rgba_unmultiplied(0x10, 0x13, 0x18, 0xC0));
+        ui.painter().rect_stroke(r, 16, Stroke::new(1.0, white(0x33)), StrokeKind::Inside);
+        let mut close = false;
+        let mut c = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink(14.0)));
+        c.set_clip_rect(r.shrink(2.0));
+        egui::ScrollArea::vertical().id_salt("stats-scroll").auto_shrink([false, true]).show(&mut c, |ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            let (hr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::hover());
+            text(ui, Pos2::new(hr.left(), hr.center().y), Align2::LEFT_CENTER, "Connection", bold(15.0), Color32::WHITE);
+            if icon_button(ui, Pos2::new(hr.right() - 16.0, hr.center().y), 32.0, Icon::Close, 16.0, white(0xB3), Id::unique("stats-close"), true).clicked() {
+                close = true;
+            }
+            let route = s.link.as_ref().and_then(|l| l.route.clone()).or(self.ctl.route.clone());
+            let (path, tint) = match route.as_deref() {
+                Some("local") => ("Local network (straight to the HomeBase)", Color32::from_rgb(0x39, 0xFF, 0x88)),
+                Some("remote") => ("Internet, direct to the HomeBase", Color32::from_rgb(0x3D, 0xC8, 0xFF)),
+                Some("relay") => ("Internet, through a eufy relay", Color32::from_rgb(0x3D, 0xC8, 0xFF)),
+                _ => ("Not connected", MUTED),
+            };
+            ui.add(egui::Label::new(egui::RichText::new(path).font(bold(13.0)).color(tint)));
+            ui.add_space(4.0);
+            let mb = |b: i64| if b >= 1_000_000 { format!("{:.1} MB", b as f64 / 1e6) } else { format!("{:.0} KB", b as f64 / 1e3) };
+            let l = s.link.clone();
+            stat_line(ui, "Round trip", &l.as_ref().and_then(|l| l.rtt_ms).map(|v| format!("{v} ms")).unwrap_or("—".into()));
+            stat_line(ui, "Packets", &l.as_ref().map(|l| format!("{} · {}{}", l.datagrams, mb(l.bytes), if l.gaps > 0 { format!(" · {} lost", l.gaps) } else { String::new() })).unwrap_or("—".into()));
+            stat_line(ui, "Sessions", &l.as_ref().map(|l| l.sessions.to_string()).unwrap_or("—".into()));
+            stat_line(ui, "Video", &if st.width > 0 { format!("{}×{} · {:.0} fps", st.width, st.height, st.fps) } else { "—".into() });
+            stat_line(ui, "Decoder", if st.decoder.is_empty() { "—" } else { &st.decoder });
+            stat_line(ui, "First frame", &if st.first_frame_ms > 0 { format!("{} ms", st.first_frame_ms) } else { "—".into() });
+            stat_line(ui, "Dropped frames", &st.dropped.to_string());
+            let stalls = if st.stalls == 0 { "none".to_string() } else {
+                let ago = (util::now_ms() - st.last_stall_at_ms) / 1000;
+                format!("{} · longest {:.1} s · last {}", st.stalls, st.longest_stall_ms as f64 / 1000.0, if ago < 90 { format!("{ago} s ago") } else { format!("{} min ago", ago / 60) })
+            };
+            stat_line(ui, "Stalls", &stalls);
+            if self.ctl.recoveries > 0 {
+                stat_line(ui, "Reconnected", &format!("{}× after video stopped", self.ctl.recoveries));
+            }
+            let quiet = if st.last_video_ns != 0 { (eufy_media::now_ns() - st.last_video_ns) / 1_000_000 } else { 0 };
+            if quiet > 1000 {
+                stat_line(ui, "No video for", &format!("{:.1} s", quiet as f64 / 1000.0));
+            }
+            ui.add_space(6.0);
+            graph(ui, "Data rate", &if s.kbps >= 1000.0 { format!("{:.1} Mbit/s", s.kbps / 1000.0) } else { format!("{:.0} kbit/s", s.kbps) }, &s.rate, s.count, Color32::from_rgb(0x3D, 0xC8, 0xFF));
+            graph(ui, "Buffer", &format!("{} ms", st.jitter_ms), &s.buffer, s.count, Color32::from_rgb(0x39, 0xFF, 0x88));
+            graph(ui, "Frame rate", &format!("{:.0} fps", st.fps), &s.fps, s.count, Color32::from_rgb(0xFF, 0xC1, 0x45));
+            if let Some(au) = &st.audio {
+                ui.add_space(6.0);
+                ui.add(egui::Label::new(egui::RichText::new("Audio").font(bold(13.0)).color(Color32::WHITE)));
+                let codec = if au.codec == "eld" { "AAC-ELD".to_string() } else if au.codec.matches('/').count() == 2 { "AAC".into() } else { au.codec.to_uppercase() };
+                stat_line(ui, "Format", &format!("{codec} · {} kHz · {}{}", au.rate as f64 / 1000.0, if au.channels >= 2 { "stereo" } else { "mono" }, if au.muted { " · muted" } else { "" }));
+                stat_line(ui, "Queue", &format!("{} ms (aim {} ms){}", au.queue_ms, au.level_ms, if au.speed != 1.0 { format!(" · playing at {:.0}%", au.speed * 100.0) } else { String::new() }));
+                let g = if au.underruns == 0 && au.dropped == 0 && au.rebuffers == 0 { "none".to_string() } else {
+                    [(au.underruns > 0).then(|| format!("{} ran dry", au.underruns)), (au.rebuffers > 0).then(|| format!("{} restarts", au.rebuffers)), (au.dropped > 0).then(|| format!("{} frames dropped", au.dropped))].into_iter().flatten().collect::<Vec<_>>().join(" · ")
+                };
+                stat_line(ui, "Glitches", &g);
+                graph(ui, "Sound queued", &format!("{} ms", au.queue_ms), &s.audio, s.count, Color32::from_rgb(0xB9, 0x8C, 0xFF));
+            }
+        });
+        if close {
+            self.stats = None;
+        }
+    }
+
+    /// A camera without 24/7: the day's clips as rows, the one playing highlighted and kept in view.
+    fn clip_list(&mut self, ui: &mut Ui, m: &mut Model) {
+        let events = self.ctl.events.clone();
+        let current = self.ctl.clip.as_ref().map(|c| c.id.clone());
+        if events.is_empty() {
+            let r = ui.max_rect();
+            if self.ctl.loading {
+                spinner(ui, Pos2::new(r.center().x, r.top() + 40.0), 12.0, MUTED, 2.0);
+            } else {
+                let l = day_label(self.ctl.day);
+                let l = if l == "Today" || l == "Yesterday" { l.to_lowercase() } else { l };
+                text(ui, Pos2::new(r.center().x, r.top() + 40.0), Align2::CENTER_CENTER, format!("No events on {l}."), font(14.0), MUTED);
+            }
+            return;
+        }
+        let id = Id::unique("clip-list-scrolled");
+        let last: Option<String> = ui.data(|d| d.get_temp(id)).flatten();
+        let mut scroll = egui::ScrollArea::vertical().id_salt("clip-list").auto_shrink(false);
+        if last != current {
+            let i = current.as_ref().and_then(|c| events.iter().position(|e| &e.id == c)).unwrap_or(events.len().saturating_sub(1));
+            scroll = scroll.vertical_scroll_offset((i.saturating_sub(1)) as f32 * 90.0);
+            ui.data_mut(|d| d.insert_temp(id, current.clone()));
+        }
+        let mut play = None;
+        scroll.show(ui, |ui| {
+            ui.add_space(6.0);
+            for e in &events {
+                let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 90.0), Sense::hover());
+                let rr = Rect::from_min_max(Pos2::new(r.left() + 6.0, r.top() + 1.0), Pos2::new(r.right() - 6.0, r.bottom() - 1.0));
+                if ui.is_rect_visible(rr) && crate::events::event_row(ui, m, e, None, rr, current.as_deref() == Some(e.id.as_str())) {
+                    play = Some(e.clone());
+                }
+            }
+            ui.add_space(16.0);
+        });
+        if let Some(e) = play {
+            self.ctl.play_event(e);
+        }
+    }
+}
+
+
+fn stat_line(ui: &mut Ui, label: &str, value: &str) {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 17.0), Sense::hover());
+    text(ui, Pos2::new(r.left(), r.center().y), Align2::LEFT_CENTER, label, font(12.0), white(0x99));
+    text_clipped(ui, Pos2::new(r.left() + 110.0, r.center().y), Align2::LEFT_CENTER, value, font(12.0), Color32::WHITE, r.width() - 110.0);
+}
+
+fn graph(ui: &mut Ui, label: &str, value: &str, data: &[f32], count: usize, color: Color32) {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 16.0), Sense::hover());
+    text(ui, Pos2::new(r.left(), r.center().y), Align2::LEFT_CENTER, label, font(11.0), white(0x99));
+    text(ui, Pos2::new(r.right(), r.center().y), Align2::RIGHT_CENTER, value, bold(11.0), color);
+    let (g, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::hover());
+    sparkline(ui, g, data, count, color);
+}
+
+fn hint_pill(ui: &Ui, s: &str, center: Pos2) {
+    let w = text_width(ui, s, font(12.5)) + 44.0;
+    let r = Rect::from_center_size(center, Vec2::new(w, 28.0));
+    ui.painter().rect_filled(r, 14, Color32::from_rgba_unmultiplied(0x15, 0x18, 0x1E, 0xE0));
+    ui.painter().rect_stroke(r, 14, Stroke::new(1.0, white(0x33)), StrokeKind::Inside);
+    if s.starts_with("Still") {
+        let b = Rect::from_center_size(Pos2::new(r.left() + 18.0, r.center().y), Vec2::splat(12.0));
+        ui.painter().rect_filled(b, 3, alpha(ACCENT, 0.18));
+        let p = ui.painter().with_clip_rect(b);
+        let mut gx = b.left() - 12.0;
+        while gx < b.right() {
+            p.line_segment([Pos2::new(gx, b.bottom()), Pos2::new(gx + 12.0, b.top())], Stroke::new(1.2, alpha(ACCENT, 0.8)));
+            gx += 4.0;
+        }
+    } else {
+        ui.painter().circle_filled(Pos2::new(r.left() + 18.0, r.center().y), 3.5, LIVE_RED);
+    }
+    text(ui, Pos2::new(r.left() + 32.0, r.center().y), Align2::LEFT_CENTER, s, font(12.5), white(0xE6));
+}
+
+/// Local (neon green) or over the internet (neon blue); icon-only when tiny.
+fn route_badge(ui: &Ui, r: Rect, route: &str, icon_only: bool) -> egui::Response {
+    let local = route == "local";
+    let label = match route { "local" => "Local", "relay" => "Relay", _ => "Remote" };
+    let tint = if local { Color32::from_rgb(0x39, 0xFF, 0x88) } else { Color32::from_rgb(0x3D, 0xC8, 0xFF) };
+    let resp = click(ui, r, Id::unique("pl-route"));
+    ui.painter().rect_filled(r, 12, alpha(tint, if resp.hovered() { 0.26 } else { 0.16 }));
+    ui.painter().rect_stroke(r, 12, Stroke::new(1.0, alpha(tint, 0.55)), StrokeKind::Inside);
+    let ic = if local { Icon::Home } else { Icon::Globe };
+    if icon_only {
+        icons::paint_at(ui.painter(), ic, r.center(), 18.0, tint);
+    } else {
+        icons::paint_at(ui.painter(), ic, Pos2::new(r.left() + 18.0, r.center().y), 18.0, tint);
+        text(ui, Pos2::new(r.left() + 32.0, r.center().y), Align2::LEFT_CENTER, label, bold(13.0), tint);
+    }
+    resp
+}
+
+/// The crosshair styles (Android's Crosshair.kt), drawn twice: a soft dark copy under it so it reads on any scene.
+fn draw_mark(p: &egui::Painter, style: &str, c: Pos2, ink: Color32, scale: f32) {
+    let w = 1.6;
+    for (color, width) in [(black(0x8C), w + 2.0), (ink, w)] {
+        let st = Stroke::new(width, color);
+        let s = scale;
+        match style {
+            "RING" => {
+                p.circle_stroke(c, 13.0 * s, st);
+                p.circle_filled(c, if color == ink { 2.0 } else { 3.0 }, color);
+            }
+            "BRACKETS" => {
+                let (h, l) = (15.0 * s, 6.0 * s);
+                for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                    let corner = Pos2::new(c.x + sx * h, c.y + sy * h);
+                    p.line_segment([corner, Pos2::new(corner.x - sx * l, corner.y)], st);
+                    p.line_segment([corner, Pos2::new(corner.x, corner.y - sy * l)], st);
+                }
+                p.circle_filled(c, if color == ink { 1.8 } else { 2.8 }, color);
+            }
+            "CROSS" => {
+                let (g, l) = (5.0 * s, 11.0 * s);
+                p.line_segment([Pos2::new(c.x - g - l, c.y), Pos2::new(c.x - g, c.y)], st);
+                p.line_segment([Pos2::new(c.x + g, c.y), Pos2::new(c.x + g + l, c.y)], st);
+                p.line_segment([Pos2::new(c.x, c.y - g - l), Pos2::new(c.x, c.y - g)], st);
+                p.line_segment([Pos2::new(c.x, c.y + g), Pos2::new(c.x, c.y + g + l)], st);
+            }
+            "RETICLE" => {
+                let (r, t) = (15.0 * s, 6.0 * s);
+                p.circle_stroke(c, r, st);
+                p.line_segment([Pos2::new(c.x - r, c.y), Pos2::new(c.x - r + t, c.y)], st);
+                p.line_segment([Pos2::new(c.x + r - t, c.y), Pos2::new(c.x + r, c.y)], st);
+                p.line_segment([Pos2::new(c.x, c.y - r), Pos2::new(c.x, c.y - r + t)], st);
+                p.line_segment([Pos2::new(c.x, c.y + r - t), Pos2::new(c.x, c.y + r)], st);
+                p.circle_filled(c, if color == ink { 1.5 } else { 2.5 }, color);
+            }
+            _ => {}
+        }
+    }
+}
+
+trait DayNum {
+    fn num_days_from_ce_i64(&self) -> i64;
+}
+impl DayNum for chrono::NaiveDate {
+    fn num_days_from_ce_i64(&self) -> i64 { chrono::Datelike::num_days_from_ce(self) as i64 }
+}

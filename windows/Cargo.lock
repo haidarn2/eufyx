@@ -822,6 +822,7 @@ dependencies = [
  "egui",
  "egui-winit",
  "eufy-core",
+ "eufy-media",
  "raw-window-handle",
  "serde_json",
  "tokio",

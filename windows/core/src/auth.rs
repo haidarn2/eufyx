@@ -30,6 +30,10 @@ impl Auth {
         Auth { cloud: Arc::new(EufyCloud::new(store.clone(), log.clone())), store, log, p: Arc::new(Mutex::new(Pending { country: "US".into(), ..Default::default() })), rt: Mutex::new(Some(rt)), handle }
     }
 
+    /// Which client slot a password sign-in takes ("PHONE" | "PAD" | "WEB"; default "PAD", the tablet slot). Call before
+    /// [`Auth::sign_in`]. (Addition to the contract, for the Windows app's web-portal slot.)
+    pub fn set_sign_in_model(&self, model_type: &str) { self.cloud.set_login_model(model_type); }
+
     /// From a saved session if there is one (no network sign-in).
     pub async fn resume(&self) -> AuthState {
         match load_session(self.store.as_ref()) {

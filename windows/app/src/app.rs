@@ -1,0 +1,302 @@
+//! Navigation (Android's MainActivity + MainTabs): sign-in until signed in; then the tabs (Cameras, Events,
+//! Settings: a rail down the side when the window is wide, a floating bar at the foot when narrow), the player,
+//! a HomeBase's page and a camera's page. Esc goes back.
+
+use std::sync::Arc;
+
+use chrono::NaiveDate;
+use egui::{Align2, Color32, Id, Key, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
+use eufy_core::{AuthState, RecordedEvent};
+
+use crate::home::HomeAction;
+use crate::icons::{self, Icon};
+use crate::model::Model;
+use crate::player::PlayerScreen;
+use crate::theme::*;
+use crate::widgets::*;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Cameras,
+    Events,
+    Settings,
+}
+
+/// Where closing a page returns.
+#[derive(Clone)]
+pub enum Back {
+    Home,
+    HomeBase(String),
+    Camera(String),
+}
+
+pub enum Screen {
+    Home,
+    Player(Box<PlayerScreen>, Back),
+    HomeBase(String),
+    Camera(String),
+}
+
+/// What a page asks the navigation to do.
+pub enum Nav {
+    Back,
+    Player { sn: String, tab: &'static str, event: Option<RecordedEvent> },
+    Events { sn: String, day: NaiveDate },
+    HomeBase(String),
+    Camera(String),
+}
+
+pub struct Media {
+    pub gpu: Arc<eufy_media::Gpu>,
+    pub renderer: Arc<eufy_media::VideoRenderer>,
+    pub repaint: Arc<dyn Fn() + Send + Sync>,
+}
+
+pub struct App {
+    pub model: Model,
+    pub screen: Screen,
+    pub tab: Tab,
+    media: Media,
+    signin: crate::signin::SignIn,
+    events: crate::events::EventsUi,
+    homebase: Option<crate::homebase::HomeBaseUi>,
+    camera: Option<crate::camera::CameraUi>,
+}
+
+impl App {
+    pub fn new(ctx: &egui::Context, media: Media) -> App {
+        let model = Model::new(ctx);
+        let signin = crate::signin::SignIn::new(&model);
+        App { model, screen: Screen::Home, tab: Tab::Cameras, media, signin, events: crate::events::EventsUi::default(), homebase: None, camera: None }
+    }
+
+    pub fn in_player(&self) -> bool { matches!(self.screen, Screen::Player(..)) }
+
+    pub fn on_background(&mut self) {
+        if let Screen::Player(p, _) = &mut self.screen {
+            p.ctl.on_background();
+        }
+        self.model.on_background();
+    }
+
+    pub fn on_foreground(&mut self) {
+        self.model.on_foreground();
+        if let Screen::Player(p, _) = &mut self.screen {
+            p.ctl.on_foreground(&mut self.model);
+        }
+    }
+
+    pub fn close(&mut self) {
+        if let Screen::Player(p, _) = &mut self.screen {
+            p.ctl.close(&mut self.model);
+        }
+        self.screen = Screen::Home;
+        self.model.close();
+    }
+
+    fn open_player(&mut self, sn: String, tab: &'static str, event: Option<RecordedEvent>, back: Back) {
+        if let Screen::Player(p, _) = &mut self.screen {
+            p.ctl.close(&mut self.model);
+        }
+        let p = PlayerScreen::new(&mut self.model, &self.media, &sn, tab, event);
+        self.screen = Screen::Player(Box::new(p), back);
+    }
+
+    fn go(&mut self, nav: Nav) {
+        match nav {
+            Nav::Back => {
+                let back = match std::mem::replace(&mut self.screen, Screen::Home) {
+                    Screen::Player(mut p, back) => {
+                        p.ctl.close(&mut self.model);
+                        back
+                    }
+                    Screen::HomeBase(_) => {
+                        self.homebase = None;
+                        Back::Home
+                    }
+                    Screen::Camera(_) => {
+                        self.camera = None;
+                        Back::Home
+                    }
+                    Screen::Home => {
+                        if self.tab != Tab::Cameras {
+                            self.tab = Tab::Cameras;
+                        }
+                        Back::Home
+                    }
+                };
+                self.screen = match back {
+                    Back::Home => Screen::Home,
+                    Back::HomeBase(sn) => Screen::HomeBase(sn),
+                    Back::Camera(sn) => Screen::Camera(sn),
+                };
+            }
+            Nav::Player { sn, tab, event } => {
+                let back = match &self.screen {
+                    Screen::HomeBase(s) => Back::HomeBase(s.clone()),
+                    Screen::Camera(s) => Back::Camera(s.clone()),
+                    _ => Back::Home,
+                };
+                self.open_player(sn, tab, event, back);
+            }
+            Nav::Events { sn, day } => {
+                if let Screen::Player(p, _) = &mut self.screen {
+                    p.ctl.close(&mut self.model);
+                }
+                self.screen = Screen::Home;
+                self.homebase = None;
+                self.camera = None;
+                self.model.events_camera = Some(sn);
+                self.model.load_events(Some(day));
+                self.tab = Tab::Events;
+            }
+            Nav::HomeBase(sn) => {
+                self.homebase = None;
+                self.screen = Screen::HomeBase(sn);
+            }
+            Nav::Camera(sn) => {
+                self.camera = None;
+                self.screen = Screen::Camera(sn);
+            }
+        }
+    }
+
+    pub fn ui(&mut self, root: &mut Ui) {
+        self.model.poll();
+        let full = root.max_rect();
+        root.painter().rect_filled(full, 0, BG);
+        let signed_in = matches!(self.model.auth_state, Some(AuthState::SignedIn { .. }));
+        if !signed_in {
+            if let Some(st) = self.model.auth_state.clone() {
+                if matches!(self.screen, Screen::Player(..)) {
+                    self.go(Nav::Back);
+                }
+                self.signin.show(root, &mut self.model, &st);
+                return;
+            }
+        }
+        let esc = root.input(|i| i.key_pressed(Key::Escape)) && !root.ctx().egui_wants_keyboard_input();
+        let f5 = root.input(|i| i.key_pressed(Key::F5));
+        let mut nav: Option<Nav>;
+        match &mut self.screen {
+            Screen::Player(p, _) => {
+                nav = p.show(root, &mut self.model);
+                if esc && nav.is_none() && !p.consumed_escape() {
+                    nav = Some(Nav::Back);
+                }
+            }
+            Screen::HomeBase(sn) => {
+                let sn = sn.clone();
+                let hb = self.homebase.get_or_insert_with(|| crate::homebase::HomeBaseUi::new(&self.model, &sn));
+                nav = hb.show(root, &mut self.model, f5);
+                if esc && nav.is_none() {
+                    nav = Some(Nav::Back);
+                }
+            }
+            Screen::Camera(sn) => {
+                let sn = sn.clone();
+                let c = self.camera.get_or_insert_with(|| crate::camera::CameraUi::new(&self.model, &sn));
+                nav = c.show(root, &mut self.model, f5);
+                if esc && nav.is_none() && !c.consumed_escape() {
+                    nav = Some(Nav::Back);
+                }
+            }
+            Screen::Home => {
+                nav = self.tabs(root, f5);
+                if esc && nav.is_none() && self.tab != Tab::Cameras {
+                    self.tab = Tab::Cameras;
+                }
+            }
+        }
+        if let Some(n) = nav {
+            self.go(n);
+            root.ctx().request_repaint();
+        }
+    }
+
+    fn tabs(&mut self, root: &mut Ui, f5: bool) -> Option<Nav> {
+        let full = root.max_rect();
+        let wide = full.width() >= 600.0;
+        let rail_w = if wide { 84.0 } else { 0.0 };
+        let page = Rect::from_min_max(Pos2::new(full.left() + rail_w, full.top()), full.max);
+        let bar_space = if wide { 0.0 } else { 62.0 + 20.0 };
+        let mut nav = None;
+        // Each tab's page.
+        let page_rect = Rect::from_min_max(page.min, Pos2::new(page.right(), page.bottom() - bar_space));
+        let mut child = root.new_child(egui::UiBuilder::new().max_rect(page_rect).id_salt(("tab", self.tab as u8)));
+        child.set_clip_rect(page_rect);
+        self.model.events_watched = self.tab == Tab::Events;
+        match self.tab {
+            Tab::Cameras => {
+                if f5 {
+                    self.model.refresh(false);
+                }
+                if let Some(a) = crate::home::show(&mut child, &mut self.model) {
+                    nav = Some(match a {
+                        HomeAction::Player(sn, tab) => Nav::Player { sn, tab, event: None },
+                        HomeAction::Events(sn) => Nav::Events { sn, day: crate::util::today() },
+                        HomeAction::Details(sn) => Nav::Camera(sn),
+                        HomeAction::HomeBase(sn) => Nav::HomeBase(sn),
+                    });
+                }
+            }
+            Tab::Events => {
+                if let Some(e) = self.events.show(&mut child, &mut self.model, f5) {
+                    nav = Some(Nav::Player { sn: e.sn.clone(), tab: "playback", event: Some(e) });
+                }
+            }
+            Tab::Settings => crate::settings_page::show(&mut child, &mut self.model),
+        }
+        // The rail, or the floating bar.
+        let tabs = [(Tab::Cameras, "Cameras", Icon::Cams), (Tab::Events, "Events", Icon::Bell), (Tab::Settings, "Settings", Icon::Settings)];
+        if wide {
+            let rail = Rect::from_min_size(full.min, Vec2::new(rail_w, full.height()));
+            root.painter().rect_filled(rail, 0, PANEL);
+            for (i, (t, label, icon)) in tabs.iter().enumerate() {
+                let y = if *t == Tab::Settings { rail.bottom() - 16.0 - 64.0 } else { rail.top() + 16.0 + i as f32 * 72.0 };
+                let r = Rect::from_min_size(Pos2::new(rail.center().x - 34.0, y), Vec2::new(68.0, 64.0));
+                let resp = click(root, r, Id::unique(("rail", i)));
+                let on = self.tab == *t;
+                let fill = if on { alpha(ACCENT, 0.16) } else if resp.hovered() { white(0x0C) } else { Color32::TRANSPARENT };
+                root.painter().rect_filled(r, 16, fill);
+                icons::paint_at(root.painter(), *icon, Pos2::new(r.center().x, r.top() + 22.0), 22.0, if on { ACCENT } else { MUTED });
+                text(root, Pos2::new(r.center().x, r.top() + 46.0), Align2::CENTER_CENTER, label, if on { bold(11.0) } else { font(11.0) }, if on { TEXT } else { MUTED });
+                if resp.clicked() {
+                    self.select_tab(*t);
+                }
+            }
+        } else {
+            let w = (full.width() - 32.0).min(420.0);
+            let bar = Rect::from_min_size(Pos2::new(full.center().x - w / 2.0, full.bottom() - 10.0 - 62.0), Vec2::new(w, 62.0));
+            root.painter().rect_filled(bar, 31, Color32::from_rgba_unmultiplied(0x15, 0x18, 0x1E, 0xF7));
+            root.painter().rect_stroke(bar, 31, Stroke::new(1.0, white(0x1A)), StrokeKind::Inside);
+            let inner = bar.shrink(5.0);
+            let slot = inner.width() / 3.0;
+            let idx = tabs.iter().position(|t| t.0 == self.tab).unwrap_or(0) as f32;
+            let x = root.ctx().animate_value_with_time(Id::unique("bar-pill"), idx, 0.18);
+            root.painter().rect_filled(Rect::from_min_size(Pos2::new(inner.left() + slot * x, inner.top()), Vec2::new(slot, inner.height())), 26, alpha(ACCENT, 0.16));
+            for (i, (t, label, icon)) in tabs.iter().enumerate() {
+                let r = Rect::from_min_size(Pos2::new(inner.left() + slot * i as f32, inner.top()), Vec2::new(slot, inner.height()));
+                let resp = click(root, r, Id::unique(("bar", i)));
+                let on = self.tab == *t;
+                let col = if on { ACCENT } else if resp.hovered() { TEXT } else { MUTED };
+                icons::paint_at(root.painter(), *icon, Pos2::new(r.center().x, r.center().y - 8.0), 22.0, col);
+                text(root, Pos2::new(r.center().x, r.center().y + 14.0), Align2::CENTER_CENTER, label, if on { bold(11.0) } else { font(11.0) }, if on { TEXT } else { MUTED });
+                if resp.clicked() {
+                    self.select_tab(*t);
+                }
+            }
+        }
+        let _ = Sense::hover();
+        nav
+    }
+
+    fn select_tab(&mut self, t: Tab) {
+        if t == Tab::Events && self.tab != Tab::Events {
+            // Fresh each time the page is shown (the HomeBase answers from its cache for 30 s).
+            self.model.events_watched = true;
+            self.model.load_events(None);
+        }
+        self.tab = t;
+    }
+}

@@ -58,6 +58,8 @@ struct State {
     content_type_by_host: HashMap<String, String>,
     pending_captcha_id: Option<String>,
     login_region: Option<String>,
+    /// The client kind a fresh password sign-in registers as (`model-type`): None = "PAD" (the tablet slot).
+    login_model: Option<String>,
 }
 
 pub(crate) struct EufyCloud {
@@ -105,6 +107,10 @@ impl EufyCloud {
         drop(st);
         self.store.clear();
     }
+
+    /// The client kind ("PHONE" | "PAD" | "WEB") the next password sign-in registers as. eufy allows 2 phones + 1 tablet
+    /// + 1 web portal per account; the Android app takes the tablet slot, the Windows app the web-portal one.
+    pub fn set_login_model(&self, model_type: &str) { self.st.lock().unwrap().login_model = Some(model_type.to_string()); }
 
     pub fn logged_in(&self) -> bool { self.session().map(|s| s.is_usable()).unwrap_or(false) }
 
@@ -387,11 +393,12 @@ impl EufyCloud {
         // A provisional identity; a first step always starts a fresh one with a random device id (not the SDK's
         // md5(email), which other SDK clients share) on the tablet slot.
         let first_step = captcha_id.is_none() && answer.is_none() && verify_code.is_none();
+        let login_model = self.st.lock().unwrap().login_model.clone().unwrap_or_else(|| "PAD".into());
         let identity = self.session().filter(|_| !first_step).unwrap_or_else(|| EufySession {
             user_id: String::new(), account_user_id: String::new(), auth_token: String::new(), geo_key: None, region: region.clone(),
             country_code: cc.clone(), estimated_domain: format!("mega-{region}.eufy.com"), openudid: hex(&crypto::random_bytes(8)),
             phone_model: "SM-X910".into(), media_user_agent: None, share_key: String::new(), key_ident: String::new(), token_expires_at: 0,
-            saved_at: now_ms(), model_type: "PAD".into(),
+            saved_at: now_ms(), model_type: login_model,
         });
         self.set_session(Some(EufySession { region: region.clone(), ..identity }));
         let ec = crypto::EcPair::generate();

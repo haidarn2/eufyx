@@ -11,13 +11,21 @@ egui = "0.38"
 egui-winit = { version = "0.38", default-features = false, features = ["clipboard", "links"] }
 winit = "0.30"
 raw-window-handle = "0.6"
+# Already in the build through eufy-core: the app's background work (refresh, pictures, timers) runs on its own small runtime.
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 windows = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D_Fxc",
     "Win32_Graphics_Direct3D10",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Imaging",
+    "Win32_Security_Cryptography",
+    "Win32_System_Com",
     "Win32_System_Threading",
 ] }

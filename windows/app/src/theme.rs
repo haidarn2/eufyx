@@ -32,6 +32,8 @@ pub fn apply(ctx: &egui::Context) {
     v.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x2A, 0x2F, 0x3A);
     v.widgets.active.weak_bg_fill = ACCENT;
     v.selection.bg_fill = ACCENT;
+    // A steady text cursor: a blinking one would redraw the window twice a second while idle.
+    v.text_cursor.blink = false;
     let r = CornerRadius::same(10);
     v.widgets.inactive.corner_radius = r;
     v.widgets.hovered.corner_radius = r;

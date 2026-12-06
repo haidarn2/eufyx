@@ -42,6 +42,7 @@
 //!     pub async fn captcha(&self, answer: &str) -> AuthState;
 //!     pub async fn verify(&self, code: &str) -> AuthState;
 //!     pub async fn sign_out(&self);
+//!     pub fn set_sign_in_model(&self, model_type: &str); // "PHONE" | "PAD" (default) | "WEB"
 //! }
 //! ```
 

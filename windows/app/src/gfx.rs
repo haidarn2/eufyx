@@ -4,7 +4,6 @@
 
 use windows::core::Interface;
 use windows::Win32::Foundation::{HANDLE, HWND};
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
@@ -18,31 +17,6 @@ pub struct Gfx {
     waitable: HANDLE,
     pub size: [u32; 2],
     tearing: bool,
-}
-
-/// One D3D11 device for UI and video (the media crate's decoder shares it); multithread-protected because decoding
-/// runs on its own thread.
-pub fn create_device() -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext)> {
-    unsafe {
-        let mut dev = None;
-        let mut ctx = None;
-        D3D11CreateDevice(
-            None,
-            D3D_DRIVER_TYPE_HARDWARE,
-            Default::default(),
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-            None,
-            D3D11_SDK_VERSION,
-            Some(&mut dev),
-            None,
-            Some(&mut ctx),
-        )?;
-        let dev = dev.unwrap();
-        if let Ok(mt) = dev.cast::<windows::Win32::Graphics::Direct3D10::ID3D10Multithread>() {
-            let _ = mt.SetMultithreadProtected(true);
-        }
-        Ok((dev, ctx.unwrap()))
-    }
 }
 
 impl Gfx {

@@ -180,7 +180,7 @@ impl Painter {
 
     fn set_texture(&mut self, ctx: &ID3D11DeviceContext, id: TextureId, d: &ImageDelta) -> windows::core::Result<()> {
         let (size, pixels): ([usize; 2], Vec<u8>) = match &d.image {
-            ImageData::Color(img) => (img.size(), img.pixels().iter().flat_map(|c| c.to_array()).collect()),
+            ImageData::Color(img) => (img.resolution(), img.pixels().iter().flat_map(|c| c.to_array()).collect()),
         };
         let nearest = d.options.magnification == egui::TextureFilter::Nearest;
         unsafe {
