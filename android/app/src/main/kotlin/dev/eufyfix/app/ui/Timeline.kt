@@ -312,11 +312,6 @@ fun Timeline(
                 var dragged = 0f
                 var moving = false
                 var pinched = false
-                // Drag up while scrubbing for precision: the higher the finger above the timeline, the finer the
-                // scale (like video scrubbing on iOS). The zoom stays after release.
-                val baseSpan = spanNow
-                val upStart = 20.dp.toPx()
-                val upScale = 90.dp.toPx()
                 do {
                     // A finger resting on the timeline for a moment: start that seek now, before it lifts.
                     val ev = withTimeoutOrNull(STILL_MS) { awaitPointerEvent() }
@@ -337,11 +332,6 @@ fun Timeline(
                         dragged += abs(dx) + abs(c.position.y - c.previousPosition.y)
                         if (!moving && dragged > touchSlop) moving = true
                         if (moving) {
-                            val up = down.position.y - c.position.y
-                            if (up > upStart) {
-                                val ns = (baseSpan * kotlin.math.exp(-(up - upStart) / upScale)).coerceIn(MIN_SPAN, DAY.toFloat())
-                                if (abs(ns - spanNow) > 0.5f) onSpan(ns)
-                            }
                             center = clamp(center - dx / widthPx * spanNow)
                             c.consume()
                         }

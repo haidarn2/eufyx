@@ -42,8 +42,11 @@ internal object ContinuousPlayback {
     private const val CMD_SYNC = 6000
     private const val CMD_PLAY = 6001
     private const val NO_FOOTAGE_MS = 12_000L
-    /** Refeeds closer together than this (scrubbing) are coalesced: the HomeBase restarts its feed on each one. */
-    private const val REFEED_GAP_MS = 700L
+    /**
+     * Scrubbing: a refeed waits until the HomeBase has started answering the previous one (or this long has passed),
+     * the latest place winning; asked again before it answered, it gets stuck for seconds.
+     */
+    private const val REFEED_GAP_MS = 2_000L
     /** Nothing at all (not one datagram) this long after asking: ask once more (the HomeBase can miss it, e.g. while
      * it's still serving a session that went away with the old network). */
     private const val REASK_MS = 4_500L
@@ -234,9 +237,8 @@ internal object ContinuousPlayback {
             // Scrubbing: a refeed right after another one waits a moment (the latest place wins), so the HomeBase
             // isn't restarted dozens of times a second and gets to answer the place the timeline came to rest on.
             val now = System.currentTimeMillis()
-            if (seek && gate != null && now - lastFeedAt < REFEED_GAP_MS) {
+            if (seek && gate != null && !gotAny && now - lastFeedAt < REFEED_GAP_MS) {
                 deferredFeed = fromTs
-                halt() // (its footage would be thrown away anyway)
                 gate = Gate(fromTs, now, true)
                 awaitingSince = now
                 return
@@ -398,7 +400,7 @@ internal object ContinuousPlayback {
                         if (stepOne && it.video) { stepOne = false; anchored = false }
                     }
                     throttle()
-                    deferredFeed?.let { f -> if (now - lastFeedAt >= REFEED_GAP_MS) startFeed(f, seek = true) }
+                    deferredFeed?.let { f -> if (gotAny || now - lastFeedAt >= REFEED_GAP_MS) { deferredFeed = null; startFeed(f, seek = true) } }
                     if (feed != 0 && gate != null && deferredFeed == null && !gotAny && !reasked && now - lastFeedAt > REASK_MS) {
                         reasked = true
                         log("$tag nothing from the HomeBase ${now - lastFeedAt} ms after asking: asking again")
