@@ -35,14 +35,15 @@ class AudioPlayer {
 
     @Volatile var targetDelayMs = 150.0
 
-    fun submit(codecType: AudioCodec, data: ByteArray) {
+    /** `tsMs`: the sound's timestamp (0 when unknown): where its holes are. */
+    fun submit(codecType: AudioCodec, data: ByteArray, tsMs: Long = 0L) {
         if (muted) return
         handler.post {
             try {
                 when (codecType) {
-                    AudioCodec.AAC_LC -> decodeAdts(data)
-                    AudioCodec.G711A -> writePcm(alaw(data), 8000, 1)
-                    AudioCodec.AAC_ELD -> decodeEld(data)
+                    AudioCodec.AAC_LC -> decodeAdts(data, tsMs)
+                    AudioCodec.G711A -> writePcm(alaw(data), 8000, 1, tsMs)
+                    AudioCodec.AAC_ELD -> decodeEld(data, tsMs)
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "audio frame failed", e)
@@ -60,6 +61,7 @@ class AudioPlayer {
                 it.play()
             }
             written = 0
+            lastTsMs = 0
             codec?.let { try { it.flush() } catch (_: Exception) { releaseCodec() } }
         }
     }
@@ -75,7 +77,7 @@ class AudioPlayer {
 
     // ---- AAC -----------------------------------------------------------------------------------
 
-    private fun decodeAdts(adts: ByteArray) {
+    private fun decodeAdts(adts: ByteArray, tsMs: Long) {
         if (adts.size < 7 || adts[0] != 0xFF.toByte() || (adts[1].toInt() and 0xF0) != 0xF0) return
         val profile = ((adts[2].toInt() shr 6) and 3) + 1 // audio object type
         val freqIdx = (adts[2].toInt() shr 2) and 0xF
@@ -95,11 +97,11 @@ class AudioPlayer {
             }
             codecKey = key
         }
-        decode(adts, rate, maxOf(1, channels))
+        decode(adts, rate, maxOf(1, channels), tsMs)
     }
 
     /** AAC-ELD (raw access units, no ADTS): eufy's fixed AudioSpecificConfig, 16 kHz mono. */
-    private fun decodeEld(au: ByteArray) {
+    private fun decodeEld(au: ByteArray, tsMs: Long) {
         if (au.isEmpty()) return
         if (codec == null || codecKey != "eld") {
             releaseCodec()
@@ -113,24 +115,34 @@ class AudioPlayer {
             }
             codecKey = "eld"
         }
-        decode(au, 16_000, 1)
+        decode(au, 16_000, 1, tsMs)
     }
 
     private var outRate = 0
     private var outChannels = 0
 
     /** Feed one frame to the codec and write out whatever PCM is ready. */
-    private fun decode(frame: ByteArray, rate: Int, channels: Int) {
+    private fun decode(frame: ByteArray, rate: Int, channels: Int, tsMs: Long) {
         val c = codec!!
-        val inIdx = c.dequeueInputBuffer(5_000)
-        if (inIdx >= 0) {
-            val b = c.getInputBuffer(inIdx)!!
-            b.clear()
-            b.put(frame)
-            c.queueInputBuffer(inIdx, 0, frame.size, 0, 0)
-        }
         if (outRate == 0) { outRate = rate; outChannels = channels }
         val info = MediaCodec.BufferInfo()
+        // Every frame goes in: no free input buffer means output is waiting to be taken; take it and try again
+        // (a frame skipped here was a hole in the sound). The due time rides along to the decoded sound.
+        for (attempt in 0 until 4) {
+            val inIdx = c.dequeueInputBuffer(if (attempt == 0) 2_000 else 5_000)
+            if (inIdx >= 0) {
+                val b = c.getInputBuffer(inIdx)!!
+                b.clear()
+                b.put(frame)
+                c.queueInputBuffer(inIdx, 0, frame.size, tsMs * 1000, 0)
+                break
+            }
+            drain(c, info)
+        }
+        drain(c, info)
+    }
+
+    private fun drain(c: MediaCodec, info: MediaCodec.BufferInfo) {
         while (true) {
             val outIdx = c.dequeueOutputBuffer(info, 0)
             if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
@@ -146,8 +158,8 @@ class AudioPlayer {
             out.position(info.offset).limit(info.offset + info.size)
             val pcm = ShortArray(info.size / 2)
             out.order(ByteOrder.nativeOrder()).asShortBuffer().get(pcm)
-            writePcm(pcm, outRate, outChannels)
             c.releaseOutputBuffer(outIdx, false)
+            writePcm(pcm, outRate, outChannels, info.presentationTimeUs / 1000)
         }
     }
 
@@ -172,9 +184,9 @@ class AudioPlayer {
     private var statAt = 0L
     private var statUnderruns = 0
 
-    private fun writePcm(pcm: ShortArray, rate: Int, channels: Int) {
+    private fun writePcm(pcm: ShortArray, rate: Int, channels: Int, tsMs: Long = 0L) {
         if (pcm.isEmpty()) return
-        val t = ensureTrack(rate, channels)
+        val t = ensureTrack(rate, channels, lead = true)
         val queuedFrames = written - t.playbackHeadPosition.toLong().and(0xFFFFFFFFL)
         val queuedMs = queuedFrames * 1000.0 / rate
         statFrames++
@@ -183,31 +195,39 @@ class AudioPlayer {
         if (statAt == 0L) statAt = now
         if (now - statAt >= 10_000) {
             val ur = t.underrunCount
-            Log.d("eufy-app", "audio: ${statFrames} frames, ${statDropped} dropped, ${ur - statUnderruns} underruns, queue ${"%.0f".format(statMinQ)}–${"%.0f".format(statMaxQ)} ms, target ${"%.0f".format(targetDelayMs)} ms")
+            Log.d("eufy-app", "audio: ${statFrames} frames, ${statDropped} dropped, ${ur - statUnderruns} underruns, ${statRebuffers} restarts, ${statHoles} holes, queue ${"%.0f".format(statMinQ)}-${"%.0f".format(statMaxQ)} ms, aim ${"%.0f".format(level())} ms")
             statUnderruns = ur; statFrames = 0; statDropped = 0; statMinQ = Double.MAX_VALUE; statMaxQ = 0.0; statAt = now
+            statRebuffers = 0; statHoles = 0
         }
-        // Sound arrives in bursts (held up behind the video's big keyframes, or after a Wi-Fi hiccup): the queue swings
-        // by a few hundred ms. Rather than drop frames (audible), steer the queue with the playback rate, pitch kept:
-        // a little faster while it runs long, a little slower while it runs short. Only a runaway queue drops.
-        // The level follows the picture's delay, within limits (never the 1-2 s the picture's buffer reaches for a
-        // while after a start).
-        val floor = targetDelayMs.coerceIn(MIN_AUDIO_MS, MAX_AUDIO_MS)
-        // The first seconds bring a backlog of stale sound (the camera's buffer, several seconds of it): skip
-        // what's past the level then; later, only a runaway queue drops (rate steering handles the rest).
+        val floor = level()
+        val durMs = pcm.size / channels * 1000.0 / rate
+        // A hole in the sound itself (lost on the way, or never recorded): its timestamps jump. Fill it with
+        // silence, so what follows stays in step with the picture rather than coming early.
+        if (tsMs > 0 && lastTsMs > 0) {
+            val hole = tsMs - (lastTsMs + lastDurMs)
+            if (hole in 150.0..5_000.0) {
+                statHoles++
+                writeSilence(t, minOf(hole, 2_000.0), rate, channels)
+            }
+        }
+        if (tsMs > 0) { lastTsMs = tsMs; lastDurMs = durMs }
+        // Sound arrives in bursts (behind the video's big keyframes, or after a Wi-Fi hiccup). The queue's level is
+        // how late sound has been arriving lately (the 95th percentile, measured from its timestamps), so it rides
+        // the usual bursts out; the playback rate (pitch kept) steers it back to that level. Only a runaway drops.
         val settled = now - trackStartedAt > 5_000
-        if (queuedMs > floor + (if (settled) 1_000 else 200)) {
+        if (queuedMs > floor + (if (settled) 1_500 else 300)) {
             statDropped++; dropped++
             publish(queuedMs, floor)
             return
         }
         val want = when {
-            queuedMs > floor + 550 -> 1.10f
-            queuedMs > floor + 300 -> 1.06f
-            queuedMs > floor + 140 -> 1.03f
-            queuedMs < floor * 0.4 -> 0.96f
+            queuedMs > floor + 600 -> 1.08f
+            queuedMs > floor + 300 -> 1.05f
+            queuedMs > floor + 150 -> 1.02f
+            queuedMs < floor * 0.5 -> 0.97f
             // back to normal once it's near the level again (hysteresis: no flapping)
-            speed > 1f && queuedMs < floor + 60 -> 1f
-            speed < 1f && queuedMs > floor * 0.8 -> 1f
+            speed > 1f && queuedMs < floor + 50 -> 1f
+            speed < 1f && queuedMs > floor * 0.85 -> 1f
             else -> speed
         }
         if (want != speed) {
@@ -215,18 +235,31 @@ class AudioPlayer {
             runCatching { t.playbackParams = android.media.PlaybackParams().setSpeed(want).setPitch(1f) }
                 .onFailure { Log.w("eufy-app", "audio: can't play at ${want}x: ${it.message}") }
         }
-        // Ran dry (a gap longer than the queue covers): start again from a short cushion instead of stuttering on.
+        // Ran dry (a stall longer than the queue covered): build the cushion back up before carrying on, instead
+        // of stuttering frame by frame.
         if (queuedMs < 5 && written > 0) {
-            rebuffers++
-            val gap = ShortArray(((floor / 2000.0) * rate).toInt() * channels)
-            val g = t.write(gap, 0, gap.size, AudioTrack.WRITE_NON_BLOCKING)
-            if (g > 0) written += g / channels
+            rebuffers++; statRebuffers++
+            writeSilence(t, floor * 0.6, rate, channels)
         }
         val n = t.write(pcm, 0, pcm.size, AudioTrack.WRITE_NON_BLOCKING)
         if (n > 0) written += n / channels
         frames++
         publish(queuedMs, floor)
     }
+
+    /** The sound to keep queued (ms): how late it's been arriving, within limits. */
+    private fun level() = targetDelayMs.coerceIn(MIN_AUDIO_MS, MAX_AUDIO_MS)
+
+    private fun writeSilence(t: AudioTrack, ms: Double, rate: Int, channels: Int) {
+        val gap = ShortArray(((ms / 1000.0) * rate).toInt() * channels)
+        val g = t.write(gap, 0, gap.size, AudioTrack.WRITE_NON_BLOCKING)
+        if (g > 0) written += g / channels
+    }
+
+    private var lastTsMs = 0L
+    private var lastDurMs = 0.0
+    private var statRebuffers = 0
+    private var statHoles = 0
 
     // ---- what the stats panel shows (written on the audio thread) ----
     private var speed = 1f
@@ -252,7 +285,7 @@ class AudioPlayer {
         )
     }
 
-    private fun ensureTrack(rate: Int, channels: Int): AudioTrack {
+    private fun ensureTrack(rate: Int, channels: Int, lead: Boolean): AudioTrack {
         track?.let { if (trackRate == rate && trackChannels == channels) return it }
         track?.release()
         val mask = if (channels >= 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
@@ -272,9 +305,10 @@ class AudioPlayer {
         t.setVolume(if (muted) 0f else 1f)
         Log.d("eufy-app", "audio: track ${rate} Hz × $channels (codec $codecKey), start at ${if (android.os.Build.VERSION.SDK_INT >= 31) t.startThresholdInFrames else -1} frames")
         // Start a little behind so sound lines up with the delayed picture.
-        val lead = ShortArray(((targetDelayMs.coerceIn(MIN_AUDIO_MS, MAX_AUDIO_MS) / 1000.0) * rate).toInt() * channels)
-        t.write(lead, 0, lead.size, AudioTrack.WRITE_NON_BLOCKING)
-        written = (lead.size / channels).toLong()
+        // (Timed sound brings its own: the first piece is due a cushion from now, and the gap is filled.)
+        val pad = ShortArray(if (lead) ((targetDelayMs.coerceIn(MIN_AUDIO_MS, MAX_AUDIO_MS) / 1000.0) * rate).toInt() * channels else 0)
+        if (pad.isNotEmpty()) t.write(pad, 0, pad.size, AudioTrack.WRITE_NON_BLOCKING)
+        written = (pad.size / channels).toLong()
         t.play()
         trackStartedAt = android.os.SystemClock.elapsedRealtime()
         speed = 1f
@@ -287,8 +321,8 @@ class AudioPlayer {
     companion object {
         private const val TAG = "AudioPlayer"
         /** The least sound kept queued: covers the gaps between bursts. */
-        private const val MIN_AUDIO_MS = 300.0
-        private const val MAX_AUDIO_MS = 600.0
+        private const val MIN_AUDIO_MS = 250.0
+        private const val MAX_AUDIO_MS = 1_500.0
         private val SAMPLE_RATES = intArrayOf(96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350)
 
         private val ALAW = ShortArray(256) { i ->

@@ -50,6 +50,16 @@ class StreamPlayer {
     val state: StateFlow<State> = _state.asStateFlow()
 
     private val pacer = Pacer()
+    /**
+     * Sound's own clock: it comes 0.1-0.6 s behind the picture with the same timestamp, in bursts of its own, so it
+     * gets its own adaptive buffer (its timestamps still show where a real hole is).
+     */
+    private val soundPacer = Pacer(immediateFirst = false, minJitterMs = 250.0)
+
+    private fun resetPacers(speed: Double) {
+        synchronized(pacer) { pacer.reset(speed) }
+        synchronized(soundPacer) { soundPacer.reset(speed) }
+    }
     private val audio = AudioPlayer()
     @Volatile private var handle: StreamHandle? = null // touched on [control] only
     /** A replacement being opened by [handover], until its first keyframe. */
@@ -128,7 +138,7 @@ class StreamPlayer {
         stopStream()
         val gen = generation.get()
         this.speed = speed.toDouble()
-        synchronized(pacer) { pacer.reset(this.speed) }
+        resetPacers(this.speed)
         startedNs = System.nanoTime()
         lastVideoNs = 0L
         // The last frame stays on screen until the new stream's first: keep its size, or it's redrawn in a
@@ -212,7 +222,7 @@ class StreamPlayer {
         startedNs = System.nanoTime()
         lastVideoNs = 0L
         feed.speed?.let { speed = it.toDouble() }
-        synchronized(pacer) { pacer.reset(speed) } // new timeline: the first frame shows at once
+        resetPacers(speed) // new timeline: the first frame shows at once
         audio.flush()
         runCatching {
             control.execute {
@@ -245,7 +255,7 @@ class StreamPlayer {
 
     fun setSpeed(value: Int) {
         speed = value.toDouble()
-        synchronized(pacer) { pacer.reset(speed) }
+        resetPacers(speed)
         pendingFeed?.let { if (it.speed != null) it.speed = value }
         onControl { it.setSpeed(value) }
         onCandidate { it.setSpeed(value) }
@@ -264,7 +274,7 @@ class StreamPlayer {
 
     fun pause() = onControl { it.pause() }
     fun resume() {
-        synchronized(pacer) { pacer.reset(speed) }
+        resetPacers(speed)
         onControl { it.resume() }
     }
 
@@ -313,7 +323,14 @@ class StreamPlayer {
         }
 
         override fun onAudio(timestampMs: Long, data: ByteArray, codec: AudioCodec) {
-            if (active()) { rxBytes.addAndGet(data.size.toLong()); audio.submit(codec, data) }
+            if (!active()) return
+            rxBytes.addAndGet(data.size.toLong())
+            // How late sound has been arriving sets how much of it to keep queued.
+            synchronized(soundPacer) {
+                soundPacer.onArrival(timestampMs, System.nanoTime())
+                audio.targetDelayMs = soundPacer.jitterMs
+            }
+            audio.submit(codec, data, timestampMs)
         }
 
         override fun onFlush() {
@@ -351,12 +368,11 @@ class StreamPlayer {
         lastVideoNs = nowNs
         if (keyframe && _state.value.seekingTo != null) lastKeyInNs = nowNs
         val presentNs = synchronized(pacer) { pacer.onArrival(timestampMs, nowNs) }
-        audio.targetDelayMs = pacer.jitterMs
         video.submit(codec, keyframe, timestampMs, width, height, data, presentNs)
     }
 
     private fun flushed() {
-        synchronized(pacer) { pacer.reset(speed) }
+        resetPacers(speed)
         video.flush()
         audio.flush()
     }

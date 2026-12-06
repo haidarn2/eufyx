@@ -59,7 +59,7 @@ fun VideoSurface(
     /** Filled with the wide lens's rectangle on screen (this view's pixels), or null when it isn't shown. */
     wideRect: androidx.compose.runtime.MutableState<androidx.compose.ui.geometry.Rect?>? = null,
     onLongPress: (androidx.compose.ui.geometry.Offset) -> Unit = {},
-    /** Filled with where the picture is on screen (this view's pixels, cut to the view). */
+    /** Filled with where the picture sits on screen, fitted and unzoomed (this view's pixels). */
     pictureRect: androidx.compose.runtime.MutableState<androidx.compose.ui.geometry.Rect?>? = null,
 ) {
     val dual = videoW > 0 && videoH > videoW * 0.9f
@@ -133,7 +133,9 @@ fun VideoSurface(
             }
         }
         if (pictureRect != null) {
-            val pr = androidx.compose.ui.geometry.Rect(maxOf(px, 0f), maxOf(py, 0f), minOf(px + pw, maxW), minOf(py + ph, maxH))
+            // The fitted picture, unzoomed: what's laid out around it (the pan-and-tilt pad) stays put on screen
+            // while the picture is zoomed and panned under it.
+            val pr = androidx.compose.ui.geometry.Rect(boxX, boxY, boxX + boxW, boxY + boxH)
             androidx.compose.runtime.SideEffect { if (pictureRect.value != pr) pictureRect.value = pr }
         }
         if (wideRect != null) {

@@ -11,7 +11,12 @@ package dev.eufyfix.app.media
  * `speed` divides timestamp deltas (24/7 playback at 2x arrives with 2 s of footage per second).
  * Not thread safe: call from one thread.
  */
-class Pacer {
+class Pacer(
+    /** Show the first frame after a start the moment it arrives (pictures); sound gets its cushion from the start. */
+    private val immediateFirst: Boolean = true,
+    /** The least buffer delay (sound comes in 64 ms pieces, so it needs more than a picture's 60 ms). */
+    private val minJitterMs: Double = 60.0,
+) {
     private companion object {
         const val WARMUP = 20
     }
@@ -26,7 +31,7 @@ class Pacer {
     private var sinceShift = 0
     private var seen = 0 // frames since reset: startup bursts (stream catching up, decoder warm-up) aren't jitter
     private val scratch = LongArray(120)
-    var jitterMs = 120.0
+    var jitterMs = maxOf(120.0, minJitterMs)
         private set
 
     fun reset(newSpeed: Double = speed) {
@@ -36,6 +41,17 @@ class Pacer {
         lateIdx = 0
         seen = 0
     }
+
+    /**
+     * When a timestamp is due on screen (System.nanoTime() scale), without recording anything: how sound is put
+     * on the picture's clock. Null before the first picture has set the mapping.
+     */
+    fun presentationOf(tsMs: Long): Long? {
+        if (baseNs == Long.MIN_VALUE || seen < 2) return null
+        return baseNs + ((tsMs - anchorTs) / speed * 1_000_000.0).toLong() + (jitterMs * 1_000_000).toLong()
+    }
+
+    val currentSpeed: Double get() = speed
 
     /** Record a frame's arrival. Returns its presentation time (System.nanoTime() scale). */
     fun onArrival(tsMs: Long, arrivalNs: Long): Long {
@@ -52,7 +68,7 @@ class Pacer {
         }
         // The first picture after a start or seek is shown the moment it's decoded: the stream is already paced
         // upstream, and that picture is what tells the user the seek worked. The jitter delay applies after it.
-        if (seen == 0) { seen = 1; warmMin = late; return arrivalNs }
+        if (seen == 0 && immediateFirst) { seen = 1; warmMin = late; return arrivalNs }
         if (++seen <= WARMUP) {
             warmMin = if (seen == 1) late else minOf(warmMin, late)
             if (seen == WARMUP && warmMin > 0) baseNs += warmMin // anchor to the best-case path, not the first frame
@@ -65,7 +81,7 @@ class Pacer {
             System.arraycopy(lateness, 0, scratch, 0, lateCount)
             java.util.Arrays.sort(scratch, 0, lateCount)
             val p95 = scratch[(lateCount * 0.95).toInt().coerceAtMost(lateCount - 1)] / 1_000_000.0
-            val target = (p95 + 30).coerceIn(60.0, 1500.0)
+            val target = (p95 + 30).coerceIn(minJitterMs, 1500.0)
             jitterMs += (target - jitterMs) * (if (target > jitterMs) 0.2 else 0.01)
             // Every full window: if even the best frame arrived late, the mapping is stale (a stall or clock
             // drift); move it later so lateness measures jitter again, not a permanent offset.

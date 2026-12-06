@@ -416,9 +416,9 @@ private fun LivePill(ctl: PlayerController, st: StreamPlayer.State, nowMs: Long)
                 .padding(horizontal = 10.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(Modifier.size(7.dp).background(Color(0xFFB4BAC4), CircleShape))
-            Spacer(Modifier.width(5.dp))
             Text(listOfNotNull(behind?.let(::behindLabel), "Go live").joinToString(" · "), color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+            Spacer(Modifier.width(5.dp))
+            Icon(Ic.fastForward, null, tint = Color.White, modifier = Modifier.size(14.dp))
         }
     }
 }

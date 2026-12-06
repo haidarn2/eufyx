@@ -17,6 +17,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.withFrameMillis
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -108,6 +109,28 @@ fun Timeline(
 
     fun clamp(v: Float) = v.coerceIn(0f, maxSec)
 
+    // Now to the fraction of a second, every frame, when zoomed in far enough for a whole-second step to show (the
+    // clock it's given ticks once a second): the live edge glides, and while live the timeline glides under it.
+    var nowF by remember { mutableFloatStateOf((nowSec ?: 0).toFloat()) }
+    var nowTickAt by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(nowSec) {
+        nowTickAt = android.os.SystemClock.uptimeMillis()
+        nowF = nowSec?.toFloat() ?: 0f
+    }
+    var riding by remember { mutableStateOf(false) } // live and resting on the edge: follow it frame by frame
+    val smooth = nowSec != null && widthPx / span > 0.25f
+    LaunchedEffect(smooth) {
+        if (!smooth) return@LaunchedEffect
+        while (true) {
+            withFrameMillis {
+                val n = now ?: return@withFrameMillis
+                val f = n + ((android.os.SystemClock.uptimeMillis() - nowTickAt) / 1000f).coerceIn(0f, 1f)
+                nowF = f
+                if (riding && !touching) center = f
+            }
+        }
+    }
+
     var sentSec by remember { mutableStateOf<Int?>(null) } // the last seek sent during this gesture
 
     /** Ask for `sec` (once per distinct second), and hold the timeline there until the picture arrives. */
@@ -142,11 +165,14 @@ fun Timeline(
     LaunchedEffect(playheadSec, touching, live) {
         val p = playheadSec ?: return@LaunchedEffect
         if (touching) return@LaunchedEffect
+        if (!live) riding = false
         if (live) {
             // Ride the live edge; coming back to it from the past, glide there.
             target = null
             val to = p.toFloat()
             val d = abs(to - center)
+            if (smooth && d <= 10f) { riding = true; return@LaunchedEffect } // the frame loop follows it
+            riding = false
             when {
                 d <= 10f -> animate(center, to, animationSpec = tween(260, easing = LinearEasing)) { v, _ -> center = v }
                 d < spanNow -> animate(center, to, animationSpec = tween(360)) { v, _ -> center = v }
@@ -173,6 +199,7 @@ fun Timeline(
                 motion?.cancel()
                 val gesture = ++gestures
                 touching = true
+                riding = false
                 sentSec = null
                 val vt = VelocityTracker()
                 vt.addPosition(down.uptimeMillis, down.position)
@@ -245,7 +272,7 @@ fun Timeline(
         },
     ) {
         widthPx = size.width
-        drawTimeline(ranges, events, nowSec, center, span, touching, text, compact, live, pendingFrom, onLive != null)
+        drawTimeline(ranges, events, nowSec, if (smooth && nowSec != null) nowF else nowSec?.toFloat(), center, span, touching, text, compact, live, pendingFrom, onLive != null)
     }
 }
 
@@ -253,6 +280,8 @@ private fun DrawScope.drawTimeline(
     ranges: List<Pair<Int, Int>>,
     events: List<RecordedEvent>,
     nowSec: Int?,
+    /** Now with its fraction of a second (where the live edge is drawn). */
+    nowF: Float?,
     center: Float,
     s: Float,
     touching: Boolean,
@@ -282,7 +311,7 @@ private fun DrawScope.drawTimeline(
     }
     // later today: hatched
     if (nowSec != null && nowSec < DAY) {
-        val xn = max(0f, x(nowSec.toFloat()))
+        val xn = max(0f, x(nowF ?: nowSec.toFloat()))
         val xe = min(w, dayX1)
         if (xn < xe) clipRect(xn, bandTop, xe, bandTop + bandH) {
             val step = 7.dp.toPx()
@@ -296,7 +325,7 @@ private fun DrawScope.drawTimeline(
     // Not saved yet (today, from the end of the 24/7 footage to now): soft accent stripes, labelled where there's
     // room. At least a few dp wide, so it reads as a stretch even zoomed right out.
     if (nowSec != null && pendingFrom != null && pendingFrom < nowSec) {
-        val xn = x(nowSec.toFloat())
+        val xn = x(nowF ?: nowSec.toFloat())
         val xp = min(x(pendingFrom.toFloat()), xn - 8.dp.toPx())
         val x0 = max(0f, xp)
         val x1 = min(w, xn)
@@ -367,7 +396,7 @@ private fun DrawScope.drawTimeline(
     }
     // the live edge (now): a red line with a dot on top
     if (nowSec != null && liveOffered) {
-        val xn = x(nowSec.toFloat())
+        val xn = x(nowF ?: nowSec.toFloat())
         if (xn in -4f..w + 4f) {
             drawLine(LIVE_RED.copy(alpha = 0.9f), Offset(xn, bandTop), Offset(xn, bandTop + bandH), 2.dp.toPx())
             drawCircle(LIVE_RED, 3.5.dp.toPx(), Offset(xn, bandTop - 1.dp.toPx()))
