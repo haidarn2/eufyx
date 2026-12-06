@@ -52,7 +52,7 @@ import kotlinx.coroutines.withContext
  * download already does):
  *  - a snapshot: the picture on screen (the lens shown, at full size) as a JPEG in Pictures/eufyX;
  *  - record live: the stream's own frames into an MP4 in Movies/eufyX (no re-encoding), until stopped, the player
- *    leaves live or closes, or the picture changes format;
+ *    leaves live or closes, or the stream changes codec;
  *  - save an event clip: downloads the event's recording from the HomeBase (as the player does) into an MP4 in
  *    Movies/eufyX, then offers the share sheet.
  */

@@ -22,8 +22,9 @@ import java.util.concurrent.atomic.AtomicInteger
  * first 1.5 s of video. All muxing runs on its own thread, so the network thread never waits on the disk.
  * [finish] (or the stream's end) closes the file and reports through `onDone` (on that thread).
  *
- * The recording stops by itself when the picture's parameter sets change (a different resolution or codec): an MP4
- * track can't change format midway.
+ * Keyframes keep their parameter sets in the samples too: the S4's event clips change size a few seconds in
+ * (2688×3040 → 1280×1440), and an MP4 track's sample entry can't change midway, so the new ones travel in-band
+ * (players and Android's decoders pick them up). Only a change of codec stops the recording.
  */
 class Mp4Recorder(fd: FileDescriptor, private val onDone: (Result) -> Unit) : MediaSink {
     /** How it went: `ok` = a playable file was written; `durationMs` of video; `error` why not (or why it stopped). */
@@ -104,12 +105,9 @@ class Mp4Recorder(fd: FileDescriptor, private val onDone: (Result) -> Unit) : Me
             width = w
             height = h
             baseMs = ms
-        } else if (keyframe) {
-            val c = ParameterSets.csd(codec, data)
-            if (codec != this.codec || (c.isNotEmpty() && !sameCsd(c))) {
-                stopReason = "the picture changed format"
-                return
-            }
+        } else if (codec != this.codec) {
+            stopReason = "the picture changed codec"
+            return
         }
         if (!started) {
             early += Pending(true, keyframe, ms, data, null)
@@ -131,8 +129,6 @@ class Mp4Recorder(fd: FileDescriptor, private val onDone: (Result) -> Unit) : Me
         }
         if (audioTrack >= 0 && codec == audioCodec) writeAudio(ms, data)
     }
-
-    private fun sameCsd(c: List<ByteArray>) = c.size == csd.size && c.indices.all { c[it].contentEquals(csd[it]) }
 
     /** The AudioSpecificConfig for the track (AAC-LC: from the ADTS header; AAC-ELD: eufy's fixed one). */
     private fun configureAudio(codec: AudioCodec, data: ByteArray): Boolean {
@@ -213,13 +209,13 @@ class Mp4Recorder(fd: FileDescriptor, private val onDone: (Result) -> Unit) : Me
         muxer.writeSampleData(audioTrack, ByteBuffer.wrap(payload), info)
     }
 
-    /** The access unit without its parameter sets / delimiters, each NAL behind a 4-byte start code (what MPEG4Writer expects). */
+    /** The access unit without access-unit delimiters, each NAL behind a 4-byte start code (what MPEG4Writer expects). */
     private fun sample(au: ByteArray): ByteArray? {
         val c = codec ?: return null
         val nals = ParameterSets.nals(au).filter { it[1] > 0 }
         val keep = nals.filter {
             val t = ParameterSets.nalType(c, au[it[0]])
-            if (c == VideoCodec.H265) t !in 32..35 else t !in 7..9
+            if (c == VideoCodec.H265) t != 35 else t != 9
         }
         if (keep.isEmpty()) return null
         val out = ByteArray(keep.sumOf { it[1] + 4 })
