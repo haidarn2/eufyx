@@ -53,7 +53,6 @@ const val DAY = 86400
 const val MIN_SPAN = 60f
 /** Zoomed right out: three days (the day before, this one, and the next on a past day: what's loaded). */
 const val MAX_SPAN = 3 * 86400f
-private const val STILL_MS = 280L
 /** [Timeline]'s "seek sent" marker for going live. */
 private const val SENT_LIVE = -1_000_000
 /** Live: the red of the LIVE pill and the live edge. */
@@ -315,12 +314,8 @@ fun Timeline(
                 var moving = false
                 var pinched = false
                 do {
-                    // A finger resting on the timeline for a moment: start that seek now, before it lifts.
-                    val ev = withTimeoutOrNull(STILL_MS) { awaitPointerEvent() }
-                    if (ev == null) {
-                        if (moving && !pinched) send(center)
-                        continue
-                    }
+                    // Nothing seeks while the finger is down (not even resting on a spot): only once it lifts.
+                    val ev = awaitPointerEvent()
                     val pressed = ev.changes.filter { it.pressed }
                     if (pressed.isEmpty()) break
                     if (pressed.size >= 2) {

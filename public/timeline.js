@@ -20,7 +20,6 @@ export const LIVE_RED = "#FF3B30";
 const MIN_SPAN = 60;
 /** Zoomed right out: three days (the day before, this one, and the next on a past day: what's loaded). */
 const MAX_SPAN = 3 * 86400;
-const STILL_MS = 280;
 const SENT_LIVE = -1e9;
 const H = 64; // CSS px
 const BAND_TOP = 20;
@@ -86,7 +85,6 @@ export class Timeline {
   destroy() {
     cancelAnimationFrame(this.raf);
     this.ro.disconnect();
-    clearTimeout(this.stillTimer);
     clearTimeout(this.wheelTimer);
   }
 
@@ -197,8 +195,7 @@ export class Timeline {
       if (this.pointers.size === 2) {
         // A pinch: undo whatever the first finger dragged before the second landed, and cancel its seek.
         const was = this.drag;
-        clearTimeout(this.stillTimer);
-        if (was?.mode === "pan") this.center = was.c0;
+            if (was?.mode === "pan") this.center = was.c0;
         const [x1, x2] = [...this.pointers.values()];
         this.drag = { mode: "pinch", dist: Math.abs(x2 - x1) || 1, span: this.span };
         return;
@@ -241,18 +238,13 @@ export class Timeline {
       const now = performance.now();
       d.samples.push({ t: now, x });
       while (d.samples.length > 2 && now - d.samples[0].t > 100) d.samples.shift();
-      // A drag resting on a spot for a moment: start that seek now, before the button comes up.
-      clearTimeout(this.stillTimer);
-      this.stillTimer = setTimeout(() => {
-        if (this.drag === d) this.send(this.center);
-      }, STILL_MS);
+      // No seek while the button is down (not even resting on a spot): only once it's let go.
     });
 
     const end = (e) => {
       const had = this.pointers.has(e.pointerId);
       this.pointers.delete(e.pointerId);
-      clearTimeout(this.stillTimer);
-      const d = this.drag;
+        const d = this.drag;
       if (!d || !had) return;
       if (d.mode === "pinch") {
         if (this.pointers.size === 0) {
