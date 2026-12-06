@@ -859,6 +859,18 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
             val quietMs = player.lastVideoNs.takeIf { it != 0L }?.let { (System.nanoTime() - it) / 1_000_000 } ?: continue
             val starved = st.phase == StreamPlayer.Phase.ENDED || (st.phase == StreamPlayer.Phase.PLAYING && quietMs > 2_500)
             if (!starved) continue
+            // The HomeBase saves 24/7 in ~5-minute files and a playback only reaches the files saved when it was
+            // opened: if another one has landed since, carry on into it (a fresh stream from here) rather than
+            // jumping to live.
+            refreshRanges()
+            if (tab != "playback" || mode != "cont" || pending != null || paused) continue
+            val newEnd = ranges.lastOrNull()?.second ?: continue
+            if (newEnd > pos + 5 && covered(pos + 1)) {
+                android.util.Log.d("eufy-app", "playback reached the end of a saved file (${clock12(pos, seconds = true)}); more saved since, carrying on")
+                seekTo(pos + 1)
+                kotlinx.coroutines.delay(3_000)
+                continue
+            }
             android.util.Log.d("eufy-app", "playback caught up with the saved footage (${clock12(pos, seconds = true)}); going live")
             showHint("Caught up · now live")
             goLive()
@@ -873,24 +885,33 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     private fun watchToday() = scope.launch {
         var tick = 0
         while (true) {
-            kotlinx.coroutines.delay(30_000)
+            // Every 15 s (the saved stretch grows a file at a time, ~5 min each: catch each one soon after it lands).
+            kotlinx.coroutines.delay(15_000)
             tick++
             if (backgrounded || loading) continue
             if (tab == "live" && day != LocalDate.now()) { showToday(); continue }
             if (!isToday()) continue
             val d = day
-            val from = dayStartSec(d)
-            if (continuous || ranges.isNotEmpty()) {
-                val rg = runCatching { model.backend.continuousRanges(sn, from, System.currentTimeMillis() / 1000) }.getOrNull()
-                if (rg != null && day == d && !loading) {
-                    val fresh = rg.map { r -> Pair((r.startSec - from).toInt().coerceAtLeast(0), (r.endSec - from).toInt().coerceAtMost(DAY)) }.filter { it.second > it.first }
-                    if (fresh.isNotEmpty() && fresh != ranges) ranges = fresh
-                }
-            }
-            if (tick % 2 == 0) {
+            if (continuous || ranges.isNotEmpty()) refreshRanges()
+            if (tick % 4 == 0) {
                 val ev = runCatching { model.backend.events(sn, d.toString(), fresh = true) }.getOrNull()
                 if (ev != null && day == d && !loading && ev != events) events = ev
             }
+        }
+    }
+
+    /** Today: ask the HomeBase again what 24/7 footage it has saved (the stretch still being saved shrinks). */
+    private suspend fun refreshRanges() {
+        if (!isToday() || loading) return
+        val d = day
+        val from = dayStartSec(d)
+        val rg = runCatching { model.backend.continuousRanges(sn, from, System.currentTimeMillis() / 1000) }.getOrNull() ?: return
+        if (day != d || loading) return
+        val fresh = rg.map { r -> Pair((r.startSec - from).toInt().coerceAtLeast(0), (r.endSec - from).toInt().coerceAtMost(DAY)) }.filter { it.second > it.first }
+        if (fresh.isNotEmpty() && fresh != ranges) {
+            val before = ranges.lastOrNull()?.second
+            ranges = fresh
+            if (fresh.last().second != before) android.util.Log.d("eufy-app", "24/7 saved up to ${clock12(fresh.last().second, seconds = true)} (was ${before?.let { clock12(it, seconds = true) }})")
         }
     }
 

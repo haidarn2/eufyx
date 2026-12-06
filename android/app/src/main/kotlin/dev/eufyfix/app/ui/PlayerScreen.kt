@@ -302,27 +302,29 @@ private fun PlayerStrip(
     Column(modifier) {
         // A passing note (e.g. why it went live rather than to a time not saved yet), centred over the strip.
         if (!panel) Hint(ctl, Modifier.align(Alignment.CenterHorizontally).padding(bottom = 8.dp))
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(start = 4.dp)) {
-            Text(
-                if (live) clock12(ctl.nowSec(nowMs).coerceIn(0, DAY - 1), seconds = true) else playClock(ctl, st),
-                color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 1,
-            )
-            Spacer(Modifier.width(6.dp))
-            SmallIcon(Ic.left, "Previous day", small = true) { ctl.setDay(ctl.day.minusDays(1), auto = "latest") }
-            Text(dayLabel(ctl.day), color = Color(0xCCFFFFFF), fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-            if (!ctl.isToday()) SmallIcon(Ic.right, "Next day", small = true) {
-                val next = ctl.day.plusDays(1)
-                // Back to today: its right end, live.
-                if (next == java.time.LocalDate.now() && ctl.canLive) ctl.goLive() else ctl.setDay(next, auto = "latest")
+        // Clock and day at the left, LIVE at the right (the same inset from either edge), the transport (when it
+        // shares the row) centred between them: the two sides take equal shares of what's left.
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
+            Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    if (live) clock12(ctl.nowSec(nowMs).coerceIn(0, DAY - 1), seconds = true) else playClock(ctl, st),
+                    color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 1,
+                )
+                Spacer(Modifier.width(6.dp))
+                SmallIcon(Ic.left, "Previous day", small = true) { ctl.setDay(ctl.day.minusDays(1), auto = "latest") }
+                Text(dayLabel(ctl.day), color = Color(0xCCFFFFFF), fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                if (!ctl.isToday()) SmallIcon(Ic.right, "Next day", small = true) {
+                    val next = ctl.day.plusDays(1)
+                    // Back to today: its right end, live.
+                    if (next == java.time.LocalDate.now() && ctl.canLive) ctl.goLive() else ctl.setDay(next, auto = "latest")
+                }
+                if (ctl.loading) CircularProgressIndicator(Modifier.padding(start = 8.dp).size(12.dp), strokeWidth = 2.dp, color = Color.White)
             }
-            if (ctl.loading) CircularProgressIndicator(Modifier.padding(start = 8.dp).size(12.dp), strokeWidth = 2.dp, color = Color.White)
-            Spacer(Modifier.weight(1f))
-            if (inlineTransport && !live) {
-                Transport(ctl, st, clipStyle, big = false)
-                Spacer(Modifier.weight(1f))
+            if (inlineTransport && !live) Transport(ctl, st, clipStyle, big = false)
+            Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.End) {
+                if (inlineTransport && speed) SpeedChip(ctl, Modifier.padding(end = 8.dp))
+                LivePill(ctl, st, nowMs)
             }
-            if (inlineTransport && speed) SpeedChip(ctl, Modifier.padding(end = 8.dp))
-            LivePill(ctl, st, nowMs)
         }
         val ownRow: @Composable () -> Unit = {
             // Transport centred on a row of its own (the speed at its end).
