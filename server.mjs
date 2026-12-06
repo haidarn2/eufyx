@@ -875,6 +875,18 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { "content-type": "image/jpeg", "cache-control": "private, max-age=86400" });
       return res.end(jpeg);
     }
+    // The newest day before ?before=YYYY-MM-DD with events (?sn= one camera, else all; ?type= person|vehicle|pet|motion).
+    if (p === "/api/activity/last-day" && req.method === "GET") {
+      const client = requireClient();
+      const before = String(url.searchParams.get("before") ?? "").replace(/-/g, "");
+      if (!/^\d{8}$/.test(before)) throw httpError(400, "before must be YYYY-MM-DD");
+      const sn = url.searchParams.get("sn") || null;
+      const type = url.searchParams.get("type") || null;
+      const cams = (await client.getDevices()).filter((d) => d.deviceClass === "camera" && d.stationSn && (!sn || d.sn === sn));
+      const stations = [...new Set(cams.map((d) => d.stationSn))];
+      const days = await Promise.all(stations.map((st) => playback.lastEventDay(st, cams.filter((d) => d.stationSn === st).map((d) => d.sn), before, type).catch((e) => (logger.warn("[playback] last-day:", errMsg(e)), null))));
+      return json(res, 200, { day: days.filter(Boolean).sort().at(-1) ?? null });
+    }
     const clipM = p.match(/^\/api\/devices\/([A-Za-z0-9_-]+)\/events\/(\d+)\/video$/);
     if (clipM && req.method === "GET") {
       requireClient();

@@ -8,7 +8,6 @@ import { store, subscribe, cameras } from "./state.js";
 import { eventRow } from "./player.js";
 import { go } from "./router.js";
 
-const EMPTY_PAUSE = 7; // days in a row with nothing to show before the feed stops looking further back on its own
 const MAX_DAYS = 30; // days in one feed before it asks to continue
 
 export function eventsPage() {
@@ -71,6 +70,8 @@ export function eventsPage() {
     st.start = day > todayIso() ? todayIso() : day;
     st.days = [{ day: st.start, events: null, error: null, loading: false }];
     st.resumeAt = 0;
+    st.jumping = false;
+    st.ended = null;
     topDay = st.start;
     pendingDay = null;
     if (scroller) scroller.scrollTop = 0;
@@ -78,12 +79,52 @@ export function eventsPage() {
     loadDay(0);
   }
 
+  /** Days at the end of the list with nothing to show (with the filters on). */
+  function emptyTail() {
+    let n = 0;
+    for (let i = st.days.length - 1; i >= 0; i--) {
+      const d = st.days[i];
+      if (d.events == null || filtered(d.events).length) break;
+      n++;
+    }
+    return n;
+  }
+
   function loadOlder() {
     const last = st.days.at(-1);
-    if (!last || last.loading || last.events == null || st.days.some((d) => d.loading)) return;
+    if (!last || last.loading || last.events == null || st.days.some((d) => d.loading) || st.jumping || st.ended) return;
     if (st.days.length >= MAX_DAYS) return;
+    // A quiet stretch: ask the server for the newest earlier day that has something and go straight there (as the
+    // eufy app does), rather than reading the stretch a day at a time.
+    if (emptyTail() >= 2) return jumpBack();
     st.days.push({ day: shiftDay(last.day, -1), events: null, error: null, loading: false });
     loadDay(st.days.length - 1);
+  }
+
+  async function jumpBack() {
+    const last = st.days.at(-1);
+    const gen = st.generation;
+    st.jumping = true;
+    render();
+    try {
+      const q = new URLSearchParams({ before: last.day });
+      if (st.camera) q.set("sn", st.camera);
+      if (st.type) q.set("type", st.type);
+      const r = await api(`/api/activity/last-day?${q}`);
+      if (gen !== st.generation) return;
+      st.jumping = false;
+      if (r.day && r.day < last.day) {
+        st.days.push({ day: r.day, events: null, error: null, loading: false });
+        loadDay(st.days.length - 1);
+        return;
+      }
+      st.ended = { before: last.day };
+    } catch (e) {
+      if (gen !== st.generation) return;
+      st.jumping = false;
+      st.ended = { before: last.day, error: e.message };
+    }
+    render();
   }
 
   // ---- building the rows -------------------------------------------------------------------------------
@@ -132,13 +173,22 @@ export function eventsPage() {
       kids.push(sec);
     });
     const last = st.days.at(-1);
-    paused = emptyRun >= EMPTY_PAUSE && last && !last.loading && last.events != null;
-    if (paused) {
-      kids.push(feedNote(`${st.camera || st.type ? "No matching events" : "No events"} from ${shortDate(last.day)} to ${shortDate(emptyNewest ?? last.day)}.`, "Look further back", () => {
-        st.resumeAt = st.days.length;
-        render();
-        loadOlder();
-      }));
+    paused = !!st.ended;
+    if (st.jumping) kids.push(h("div.feed-loading", h("span.feed-looking", spinner(), "Looking for earlier events…")));
+    if (st.ended) {
+      const what = st.camera || st.type ? "matching events" : "events";
+      const before = st.ended.before;
+      kids.push(st.ended.error
+        ? feedNote(`Couldn't look further back: ${st.ended.error}`, "Retry", () => {
+          st.ended = null;
+          jumpBack();
+        })
+        : feedNote(`No earlier ${what} found before ${shortDate(before)}.`, "Keep looking", () => {
+          // (The server looks back about six weeks when the camera has been active since; carry on before that.)
+          st.ended = null;
+          st.days.push({ day: shiftDay(before, -46), events: null, error: null, loading: false });
+          loadDay(st.days.length - 1);
+        }));
     }
     if (st.days.length >= MAX_DAYS && last?.events) {
       const nextStart = shiftDay(last.day, -1);
@@ -227,6 +277,7 @@ export function eventsPage() {
     const day = topDay;
     change();
     st.resumeAt = 0;
+    st.ended = null;
     renderFilters();
     pendingDay = day;
     render();

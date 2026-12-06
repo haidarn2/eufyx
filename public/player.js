@@ -1634,32 +1634,37 @@ export function eventRow(e, cameraName, onClick, { thumb = null, sn = null, rich
   const cam = e.sn ?? sn;
   const pic = cam ? h("img.ev-img", { alt: "", loading: "lazy", decoding: "async", draggable: false, src: `/api/devices/${encodeURIComponent(cam)}/events/${encodeURIComponent(e.id)}/thumb` }) : null;
   if (pic) {
-    pic.addEventListener("load", () => pic.classList.add("ready"), { once: true });
+    pic.addEventListener("load", () => {
+      // Both lenses stacked (the S4): show the bottom, PTZ one.
+      if (pic.naturalHeight > pic.naturalWidth * 0.9) pic.classList.add("dual");
+      pic.classList.add("ready");
+    }, { once: true });
     pic.addEventListener("error", () => pic.remove(), { once: true });
   }
   const tile = h("span.ev-thumb", { class: `t-${types[0]}` }, thumb ?? frag(icon(types[0])), pic, dur ? h("span.ev-dur", duration(dur)) : null);
   if (rich) {
     const ago = agoText(e.start);
-    const cont = cam ? recordsContinuously(cam) : false;
     return h(
       "button.ev-row.rich",
       { type: "button", role: "listitem", dataset: { id: e.id, sn: e.sn ?? "" }, onclick: onClick },
       tile,
       h("span.ev-text",
-        h("span.ev-badges", types.map((t) => h("span.ev-badge", { class: `t-${t}` }, h("span.ev-ic", { html: icon(t) }), EVENT_LABEL[t] ?? t))),
+        h("span.ev-badges",
+          types.map((t) => h("span.ev-badge", { class: `t-${t}` }, h("span.ev-ic", { html: icon(t) }), EVENT_LABEL[t] ?? t)),
+          // Who the HomeBase recognised (its face list's named people).
+          (e.people ?? []).map((n) => h("span.ev-badge.ev-person", h("span.ev-ic", { html: icon("person") }), n)),
+        ),
         cameraName ? h("span.ev-cam", h("span.ev-meta-ic", { html: icon("cams") }), cameraName) : null,
         h("span.ev-meta",
           h("span.ev-meta-ic", { html: icon("history") }),
-          h("span", `${clock12(e.startSec, { seconds: true })} – ${clock12(e.endSec % 86400, { seconds: true })}`),
+          h("span", clock12(e.startSec, { seconds: true })),
           dur ? h("span.ev-sep", "·") : null,
           dur ? h("span", durationWords(dur)) : null,
-          ago ? h("span.ev-sep", "·") : null,
-          ago ? h("span.ev-ago", ago) : null,
         ),
       ),
       h("span.ev-side",
-        h("span.ev-kind", { title: cont ? "Plays in the camera's 24/7 recording" : "A recorded clip" }, cont ? "24/7 recording" : "Clip"),
         h("span.ev-watch", h("span", { html: icon("play") }), "Watch"),
+        ago ? h("span.ev-ago", ago) : null,
       ),
     );
   }
@@ -1668,7 +1673,7 @@ export function eventRow(e, cameraName, onClick, { thumb = null, sn = null, rich
     { type: "button", role: "listitem", dataset: { id: e.id, sn: e.sn ?? "" }, onclick: onClick },
     tile,
     h("span.ev-text",
-      h("span.ev-title", h("span.ev-icons", types.map((t) => h("span.ev-ic", { class: `t-${t}`, html: icon(t) }))), h("span.ev-types", types.map((t) => EVENT_LABEL[t] ?? t).join(" · "))),
+      h("span.ev-title", h("span.ev-icons", types.map((t) => h("span.ev-ic", { class: `t-${t}`, html: icon(t) }))), h("span.ev-types", [...types.map((t) => EVENT_LABEL[t] ?? t), ...(e.people ?? [])].join(" · "))),
       cameraName ? h("span.ev-cam", cameraName) : null,
       h("span.ev-time", h("span.ev-playing", { html: icon("play") }), clock12(e.startSec)),
     ),
@@ -1683,17 +1688,17 @@ function durationWords(s) {
   return `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min`;
 }
 
-/** "just now", "12 min ago", "3 h ago", "2 days ago" from a station-local "yyyy-MM-dd HH:mm:ss". */
+/** "just now", "12m ago", "3h ago", "yesterday", "5d ago" from a station-local "yyyy-MM-dd HH:mm:ss". */
 function agoText(stamp) {
   const t = stamp ? new Date(String(stamp).replace(" ", "T")).getTime() : NaN;
   if (!Number.isFinite(t)) return null;
   const s = (Date.now() - t) / 1000;
   if (s < 0) return null;
   if (s < 90) return "just now";
-  if (s < 3600) return `${Math.round(s / 60)} min ago`;
-  if (s < 86400) return `${Math.round(s / 3600)} h ago`;
+  if (s < 3600) return `${Math.round(s / 60)}m ago`;
+  if (s < 86400) return `${Math.round(s / 3600)}h ago`;
   const d = Math.round(s / 86400);
-  return d === 1 ? "yesterday" : `${d} days ago`;
+  return d === 1 ? "yesterday" : `${d}d ago`;
 }
 
 // =========================================================================================================
