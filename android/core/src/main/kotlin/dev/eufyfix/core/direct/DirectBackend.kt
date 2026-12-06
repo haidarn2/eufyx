@@ -180,6 +180,11 @@ class DirectBackend(
      * get new sessions), and let the old sessions, pinned to the old network, finish handing over (see
      * [Stations.retire]) rather than waiting 15 s for a heartbeat to give up.
      */
+    override fun linkStalled(sn: String) {
+        log("[backend] stream from ${sn.takeLast(4)} stalled: new sessions from here on")
+        stations.retire("a stream stalled on it")
+    }
+
     fun networkChanged() {
         stations.retire("the phone switched networks")
         resume()
@@ -295,6 +300,10 @@ class DirectBackend(
         io { ContinuousPlayback.ranges(this, sn, fromSec, toSec) }
 
     override suspend fun events(sn: String, day: String): List<RecordedEvent> = io { db.events(sn, day) }
+
+    override suspend fun events(sn: String, day: String, fresh: Boolean): List<RecordedEvent> = io { db.events(sn, day, fresh) }
+
+    override suspend fun people(sn: String): Map<String, String> = io { db.people(sn) }
 
     override suspend fun latestPicture(sn: String): Picture? = io { db.latestPicture(sn) }
 

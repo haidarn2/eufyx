@@ -345,6 +345,17 @@ private fun StatsPanel(ctl: PlayerController, st: StreamPlayer.State, modifier: 
         StatLine("Decoder", st.decoder.ifEmpty { "—" })
         StatLine("First frame", if (st.firstFrameMs > 0) "${st.firstFrameMs} ms" else "—")
         StatLine("Dropped frames", st.dropped.toString())
+        // Read on each redraw of the panel (it redraws every half second with the graphs).
+        val stalls = ctl.player.stalls
+        StatLine(
+            "Stalls",
+            if (stalls == 0) "none" else "$stalls · longest ${"%.1f".format(ctl.player.longestStallMs / 1000.0)} s · last ${
+                ((System.currentTimeMillis() - ctl.player.lastStallAtMs) / 1000).let { if (it < 90) "${it} s ago" else "${it / 60} min ago" }
+            }",
+        )
+        if (ctl.recoveries > 0) StatLine("Reconnected", "${ctl.recoveries}× after video stopped")
+        val quiet = ctl.player.lastVideoNs.takeIf { it != 0L }?.let { (System.nanoTime() - it) / 1_000_000 } ?: 0
+        if (quiet > 1000) StatLine("No video for", "${"%.1f".format(quiet / 1000.0)} s")
         Spacer(Modifier.height(8.dp))
         Graph("Data rate", if (kbps >= 1000) "%.1f Mbit/s".format(kbps / 1000) else "%.0f kbit/s".format(kbps), rate, count, Color(0xFF3DC8FF))
         Graph("Buffer", "${st.jitterMs} ms", buffer, count, Color(0xFF39FF88))

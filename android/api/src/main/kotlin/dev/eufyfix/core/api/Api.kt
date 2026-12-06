@@ -191,6 +191,12 @@ interface EufyBackend : AutoCloseable {
     /** That day's finished event recordings, oldest first. `day` = "yyyy-MM-dd". */
     suspend fun events(sn: String, day: String): List<RecordedEvent>
 
+    /** The same, read again from the station now (not a cached answer): e.g. for an event that just happened. */
+    suspend fun events(sn: String, day: String, fresh: Boolean): List<RecordedEvent> = events(sn, day)
+
+    /** The people the camera's HomeBase recognises: person id -> name (empty when unknown). */
+    suspend fun people(sn: String): Map<String, String> = emptyMap()
+
     /** The picture of the camera's latest event (what the eufy app's device list shows). */
     suspend fun latestPicture(sn: String): Picture?
 
@@ -202,6 +208,13 @@ interface EufyBackend : AutoCloseable {
 
     /** Link numbers for the stats panel (null when the backend can't tell). */
     fun linkStats(sn: String): LinkStats? = null
+
+    /**
+     * A stream from the camera's station stopped arriving although its connection looks up (seen after a Wi-Fi
+     * roam between mesh nodes: the HomeBase stops answering on the existing sessions). Drop them so the next
+     * stream starts on a fresh one.
+     */
+    fun linkStalled(sn: String) {}
 
     /** Progress of the newest connection to the camera's station since the last network switch (null: none yet). */
     fun connectStage(sn: String): ConnectStage? = null

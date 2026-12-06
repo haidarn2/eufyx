@@ -97,8 +97,15 @@ class PushService : Service() {
         if (!settings.notifyKind(e.kind)) return
         if (sn != null && sn in settings.notifyMutedCameras) return
         val name = d?.name ?: e.title ?: "Camera"
+        // A recognised face: its name from the push, else from the HomeBase's roster the app saved.
+        val who = (e.personName ?: People.name(this, e.personId))?.trim()?.takeIf { it.isNotEmpty() }
         val what = when (e.kind) {
-            "person" -> "Person detected"
+            "person" -> when {
+                who != null && People.isStranger(who) -> "Stranger detected"
+                who != null -> "$who detected"
+                e.code == 3111 -> "Someone familiar detected"
+                else -> "Person detected"
+            }
             "stranger" -> "Stranger detected"
             "ring" -> "Someone rang the doorbell"
             "vehicle" -> "Vehicle detected"

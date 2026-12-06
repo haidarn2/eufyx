@@ -136,6 +136,25 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) { trimEventPictures() }
     }
 
+    /**
+     * Each HomeBase's face roster, saved for the notification service (it names recognised people). Read once a
+     * session per station, after the device list loads.
+     */
+    private var peopleAt = 0L
+    private fun refreshPeople(cams: List<Device>) {
+        if (System.currentTimeMillis() - peopleAt < 30 * 60_000) return
+        peopleAt = System.currentTimeMillis()
+        viewModelScope.launch(Dispatchers.IO) {
+            val all = HashMap<String, String>()
+            for (cam in cams.distinctBy { it.stationSn }) {
+                runCatching { backend.people(cam.sn) }.onSuccess { all.putAll(it) }
+                    .onFailure { android.util.Log.d("eufy-app", "face roster from ${cam.stationSn?.takeLast(4)}: ${it.message}") }
+            }
+            android.util.Log.d("eufy-app", "face roster: ${all.size} people (${all.values.count { dev.eufyfix.app.push.People.isStranger(it) }} unfamiliar)")
+            if (all.isNotEmpty()) dev.eufyfix.app.push.People.save(getApplication(), all)
+        }
+    }
+
     /** The Events page's camera filter (null = all cameras). */
     var eventsCamera by androidx.compose.runtime.mutableStateOf<String?>(null)
 
@@ -282,6 +301,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
             // Pictures in parallel (the HomeBase serialises them anyway; the first ones show quickly).
             for (d in sorted.filter { it.kind == DeviceKind.CAMERA }) launch { loadPicture(d.sn) }
             if (eventsWatched) loadEvents()
+            if (settings.notifyEnabled) refreshPeople(sorted.filter { it.kind == DeviceKind.CAMERA })
         }
     }
 

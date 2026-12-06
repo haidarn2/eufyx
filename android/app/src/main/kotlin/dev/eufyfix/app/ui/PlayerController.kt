@@ -179,7 +179,49 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     private val retries = ArrayDeque<Long>()
     private var watchJob: Job? = null
 
+    /** Times live recovered from a stall by moving to a fresh session (for the stats panel). */
+    var recoveries by mutableStateOf(0)
+        private set
+    private var stallJob: Job? = null
+
+    /**
+     * Live video stopped arriving while the stream still counts as up: after a Wi-Fi roam between mesh nodes the
+     * HomeBase goes quiet on the existing sessions (re-asserting the stream on them didn't help; a fresh one
+     * shows a picture at once). After 2.5 s without video, drop the station's sessions and hand over to a new
+     * stream; the frozen picture stays until it has one.
+     */
+    private fun watchStalls() {
+        stallJob?.cancel()
+        stallJob = scope.launch {
+            var lastRecoveryMs = 0L
+            while (true) {
+                kotlinx.coroutines.delay(500)
+                if (tab != "live" || backgrounded || switching != null) continue
+                val st = player.state.value
+                if (st.phase != StreamPlayer.Phase.PLAYING || st.handingOver) continue
+                val last = player.lastVideoNs
+                if (last == 0L) continue
+                val quietMs = (System.nanoTime() - last) / 1_000_000
+                val now = System.currentTimeMillis()
+                if (quietMs < 2_500 || now - lastRecoveryMs < 8_000) continue
+                lastRecoveryMs = now
+                recoveries++
+                android.util.Log.d("eufy-app", "live: no video for $quietMs ms; moving to a fresh session")
+                runCatching { model.backend.linkStalled(sn) }
+                player.handover { sink -> model.backend.live(sn, sink, audio = true) }
+                // Taking a while (the HomeBase or Wi-Fi still settling): say so over the frozen picture.
+                kotlinx.coroutines.delay(2_500)
+                if (player.state.value.handingOver) {
+                    message = "Reconnecting…"
+                    kotlinx.coroutines.withTimeoutOrNull(30_000) { player.state.first { !it.handingOver } }
+                    if (message == "Reconnecting…") message = null
+                }
+            }
+        }
+    }
+
     private fun watchLive() {
+        watchStalls()
         watchJob?.cancel()
         watchJob = scope.launch {
             // Once per change of phase (not on every size/handover update while in ERROR, which would burn retries).
@@ -298,7 +340,14 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
                 // From a notification: the event that started around then (eufy's push comes a few seconds in).
                 val e = events.filter { kotlin.math.abs(it.startSec - (a - dayStartSec())) <= 90 }
                     .minByOrNull { kotlin.math.abs(it.startSec - (a - dayStartSec())) }
-                if (e != null) playEvent(e) else seekTo(((a - dayStartSec()) - 10).toInt().coerceAtLeast(0))
+                val sec = ((a - dayStartSec()) - 10).toInt().coerceAtLeast(0)
+                when {
+                    e != null -> playEvent(e)
+                    covered(sec) -> seekTo(sec)
+                    // Not in the list yet: the push comes while the camera is still recording. Read the day again
+                    // (not the cached answer) a few times before giving up.
+                    else -> waitForEventAt(a)
+                }
             }
             // Today: start ~10 minutes ago (or 10 minutes before the end of the footage before then, if there's a gap).
             ranges.isNotEmpty() && isToday() -> {
@@ -315,6 +364,22 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
             ranges.isNotEmpty() -> seekTo(ranges.first().first)
             events.isNotEmpty() -> playClip(events.first())
             else -> findLatestDay()
+        }
+    }
+
+    private fun waitForEventAt(atSec: Long) {
+        message = "Saving the recording…"
+        loadJob?.cancel()
+        loadJob = scope.launch {
+            repeat(6) {
+                kotlinx.coroutines.delay(if (it == 0) 2_000 else 5_000)
+                val fresh = runCatching { model.backend.events(sn, day.toString(), fresh = true) }.getOrNull() ?: return@repeat
+                events = fresh
+                val rel = atSec - dayStartSec()
+                val e = fresh.filter { kotlin.math.abs(it.startSec - rel) <= 90 }.minByOrNull { kotlin.math.abs(it.startSec - rel) }
+                if (e != null) { message = null; playEvent(e); return@launch }
+            }
+            message = "That recording isn't on the HomeBase (yet)."
         }
     }
 

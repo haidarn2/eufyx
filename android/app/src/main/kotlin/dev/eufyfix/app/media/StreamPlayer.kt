@@ -59,6 +59,16 @@ class StreamPlayer {
     private val swapLock = Any()
     /** Media bytes received by the stream on screen (for the stats panel's data rate). */
     val rxBytes = java.util.concurrent.atomic.AtomicLong()
+    /** When the on-screen stream's last video frame arrived (System.nanoTime(); 0 = none yet). */
+    @Volatile var lastVideoNs = 0L
+        private set
+    /** Gaps of over a second between video frames while playing, the longest, and when the last one ended. */
+    @Volatile var stalls = 0
+        private set
+    @Volatile var longestStallMs = 0L
+        private set
+    @Volatile var lastStallAtMs = 0L
+        private set
     private val control = Executors.newSingleThreadExecutor { r -> Thread(r, "stream-control").apply { isDaemon = true } }
     private val generation = AtomicInteger()
     private val pendingSeek = AtomicReference<Pair<Long, Boolean>?>(null)
@@ -116,6 +126,7 @@ class StreamPlayer {
         this.speed = speed.toDouble()
         synchronized(pacer) { pacer.reset(this.speed) }
         startedNs = System.nanoTime()
+        lastVideoNs = 0L
         // The last frame stays on screen until the new stream's first: keep its size, or it's redrawn in a
         // default 16:9 shape (stretched) meanwhile.
         val prev = _state.value
@@ -177,6 +188,7 @@ class StreamPlayer {
             it.copy(handingOver = false, phase = if (failed) Phase.CONNECTING else it.phase, error = if (failed) null else it.error)
         }
         startedNs = System.nanoTime()
+        lastVideoNs = 0L
         synchronized(pacer) { pacer.reset(speed) } // new timeline: the first frame shows at once
         audio.flush()
         runCatching {
@@ -288,6 +300,17 @@ class StreamPlayer {
 
     private fun video(codec: VideoCodec, keyframe: Boolean, timestampMs: Long, width: Int, height: Int, data: ByteArray) {
         val nowNs = System.nanoTime()
+        val prev = lastVideoNs
+        if (prev != 0L && _state.value.phase == Phase.PLAYING) {
+            val gapMs = (nowNs - prev) / 1_000_000
+            if (gapMs > 1000) {
+                stalls++
+                if (gapMs > longestStallMs) longestStallMs = gapMs
+                lastStallAtMs = System.currentTimeMillis()
+                android.util.Log.d("eufy-app", "video resumed after a ${gapMs} ms gap")
+            }
+        }
+        lastVideoNs = nowNs
         if (keyframe && _state.value.seekingTo != null) lastKeyInNs = nowNs
         val presentNs = synchronized(pacer) { pacer.onArrival(timestampMs, nowNs) }
         audio.targetDelayMs = pacer.jitterMs

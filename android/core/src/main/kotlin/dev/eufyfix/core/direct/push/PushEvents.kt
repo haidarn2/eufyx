@@ -27,6 +27,9 @@ data class PushEvent(
     /** The message's own text when eufy put one in (title/content), else null. */
     val title: String?,
     val body: String?,
+    /** A recognised face: the station's person id, and the name if the push carries one. */
+    val personId: String? = null,
+    val personName: String? = null,
 )
 
 object PushEvents {
@@ -65,7 +68,21 @@ object PushEvents {
             cipher = (p["cipher"] ?: p["k"]).int,
             title = deepest("title"),
             body = deepest("content") ?: deepest("body"),
+            personId = deepest("person_id")?.takeIf { it != "0" && it != "-1" },
+            personName = deepest("person_name") ?: deepest("face_name"),
         )
+    }
+
+    /** The message as text for the log: the innermost payload, picture URLs cut at their query, long values trimmed. */
+    fun describe(m: McsData): String {
+        val parts = ArrayList<String>()
+        for ((k, v) in m.appData) {
+            val text = if (k == "payload") decodePayload(v)?.toString() ?: v else v
+            parts += "$k=" + text
+                .replace(Regex("(https?://[^\\s\"?]+)\\?[^\\s\"]*"), "$1?…")
+                .let { if (it.length > 1500) it.take(1500) + "…" else it }
+        }
+        return parts.joinToString(" ")
     }
 
     /** base64 of NUL-terminated JSON. */

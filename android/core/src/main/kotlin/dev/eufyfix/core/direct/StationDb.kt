@@ -88,9 +88,36 @@ internal class StationDb(private val backend: DirectBackend) {
         return d
     }
 
-    suspend fun events(sn: String, day: String): List<RecordedEvent> {
+    /**
+     * The station's face roster (`person_basic_info`, inner cmd 10000 = whole table; SDK `requestFaces`):
+     * person id -> name. Auto-named unfamiliar faces ("stranger12") are kept; callers decide how to show them.
+     */
+    suspend fun people(sn: String): Map<String, String> {
+        val stationSn = backend.info(sn).stationSn
+        val rows = shared("people|$stationSn") {
+            queued(stationSn) {
+                backend.controlSession(sn).readDatabase(
+                    "person_basic_info", FULL_TABLE,
+                    linkedMapOf(
+                        "count" to 2000, "start_date" to "", "end_date" to "", "start_id" to 0, "end_id" to 1, "flag" to 0,
+                        "need_ai" to 1, "res_unzip" to 1, "update_time" to "0", "start_time" to "0", "alarm_id" to "",
+                    ),
+                    timeoutMs = 15_000,
+                )
+            }
+        }
+        val out = LinkedHashMap<String, String>()
+        for (r in rows) {
+            val id = r["person_id"]?.toPlain()?.toString() ?: continue
+            val name = r["name"].str?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+            out[id] = name
+        }
+        return out
+    }
+
+    suspend fun events(sn: String, day: String, fresh: Boolean = false): List<RecordedEvent> {
         val ymd = normalizeDay(day)
-        val (rows, crops) = stationDay(sn, ymd)
+        val (rows, crops) = stationDay(sn, ymd, fresh)
         val detected = HashMap<String, Int>()
         for (c in crops) {
             val id = c["record_id"]?.toPlain()?.toString() ?: continue
@@ -179,6 +206,7 @@ internal class StationDb(private val backend: DirectBackend) {
 
     companion object {
         const val ALBUM_QUERY = 10011
+        const val FULL_TABLE = 10000
         const val EVENT_COUNT_QUERY = 10013
         const val DAY_COUNT = 250
         val PATH_RE = Regex("^/zx/[a-z0-9_]+/Camera\\d+/\\d{6}/\\d{14}/\\d{14}\\.zxvideo$")

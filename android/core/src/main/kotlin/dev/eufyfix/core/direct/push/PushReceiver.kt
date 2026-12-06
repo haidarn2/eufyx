@@ -95,6 +95,7 @@ class PushReceiver(
     }
 
     private fun onMessage(m: McsData) {
+        log("[push] message: ${PushEvents.describe(m)}")
         val e = PushEvents.parse(m) ?: run {
             log("[push] message without an event (keys: ${m.appData.keys.joinToString()})")
             return
