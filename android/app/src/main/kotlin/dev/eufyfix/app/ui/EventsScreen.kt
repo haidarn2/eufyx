@@ -278,7 +278,7 @@ private fun FilterChip(label: String, selected: Boolean, icon: String? = null, d
 }
 
 @Composable
-internal fun EventRow(model: AppModel, e: RecordedEvent, camera: String, onClick: () -> Unit) {
+internal fun EventRow(model: AppModel, e: RecordedEvent, camera: String?, selected: Boolean = false, onClick: () -> Unit) {
     // The picture: from memory at once if it's there (no flash when scrolling back), else loaded while visible.
     var pic by remember(e.sn, e.id) { mutableStateOf<ImageBitmap?>(model.cachedEventPicture(e)) }
     var tried by remember(e.sn, e.id) { mutableStateOf(pic != null) }
@@ -290,7 +290,9 @@ internal fun EventRow(model: AppModel, e: RecordedEvent, camera: String, onClick
     }
     val types = e.types.ifEmpty { listOf("motion") }
     Row(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable(onClick = onClick).padding(6.dp),
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+            .then(if (selected) Modifier.background(C.accent.copy(alpha = 0.16f)).border(1.dp, C.accent.copy(alpha = 0.55f), RoundedCornerShape(12.dp)) else Modifier)
+            .clickable(onClick = onClick).padding(6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
@@ -318,8 +320,14 @@ internal fun EventRow(model: AppModel, e: RecordedEvent, camera: String, onClick
                 Text(types.joinToString(" · ") { EVENT_LABEL[it] ?: it }, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = C.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             Spacer(Modifier.height(3.dp))
-            Text(camera, fontSize = 13.sp, color = Color(0xFFC3C8D2), maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(clock12(e.startSec), fontSize = 12.sp, color = C.muted)
+            if (camera != null) Text(camera, fontSize = 13.sp, color = Color(0xFFC3C8D2), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (selected) {
+                    Icon(Ic.play, null, tint = C.accent, modifier = Modifier.size(11.dp))
+                    Spacer(Modifier.width(4.dp))
+                }
+                Text(clock12(e.startSec), fontSize = 12.sp, color = if (selected) C.text else C.muted)
+            }
         }
     }
 }
