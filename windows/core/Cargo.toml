@@ -1,0 +1,31 @@
+[package]
+name = "eufy-core"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[lib]
+name = "eufy_core"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros", "net"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+p256 = { version = "0.13", features = ["ecdh", "arithmetic", "pkcs8"] }
+rsa = "0.9"
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+aes-gcm = "0.10"
+hmac = "0.12"
+sha2 = "0.10"
+md-5 = "0.10"
+rand = "0.8"
+flate2 = "1"
+base64 = "0.22"
+socket2 = "0.5"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+regex-lite = "0.1"
+
+[[bin]]
+name = "eufy-probe"
+path = "src/bin/probe.rs"

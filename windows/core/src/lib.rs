@@ -1,0 +1,82 @@
+//! eufy-core: the eufy cloud + HomeBase P2P protocol for eufyX on Windows, ported from the Android app's Kotlin core
+//! (`android/core`, itself ported from @mega-yfue/eufy-sdk, Apache-2.0; see android/core NOTICE / PROTOCOL.md).
+//!
+//! The app talks only to [`api`] types and these two entry points ([`Backend`], [`Auth`]):
+//!
+//! ```ignore
+//! // Blocking-free: async methods run on the core's own tokio runtime (await them from any executor);
+//! // live / event-clip sink callbacks arrive on the session's "p2p-*" pump thread, 24/7 ones on a "pb-tick" thread.
+//! impl Backend {
+//!     pub fn new(store: Arc<dyn SessionStore>, remote_keys: Option<Arc<dyn SessionStore>>, log: Log) -> Backend;
+//!     pub fn logged_in(&self) -> bool;
+//!     pub async fn devices(&self, refresh: bool) -> Result<Vec<Device>>;
+//!     pub fn live(&self, sn: &str, sink: Arc<dyn MediaSink>, audio: bool) -> Box<dyn StreamHandle>;
+//!     pub fn playback(&self, sn: &str, begin_sec: i64, sink: Arc<dyn MediaSink>, speed: i32, audio: bool) -> Box<dyn StreamHandle>;
+//!     pub fn event_playback(&self, sn: &str, event_id: &str, sink: Arc<dyn MediaSink>) -> Box<dyn StreamHandle>;
+//!     pub async fn continuous_ranges(&self, sn: &str, from_sec: i64, to_sec: i64) -> Result<Vec<Range>>;
+//!     pub async fn events(&self, sn: &str, day: &str, fresh: bool) -> Result<Vec<RecordedEvent>>;
+//!     pub async fn people(&self, sn: &str) -> Result<People>;
+//!     pub async fn latest_picture(&self, sn: &str) -> Result<Option<Picture>>;
+//!     pub async fn event_picture(&self, sn: &str, event_id: &str) -> Result<Option<Picture>>;
+//!     pub async fn snapshot(&self, sn: &str) -> Result<Option<Picture>>;
+//!     pub async fn station_details(&self, sn: &str) -> Result<Option<StationDetails>>;
+//!     pub async fn device_details(&self, sn: &str) -> Result<Option<StationDetails>>;
+//!     pub async fn storage_info(&self, sn: &str, fresh: bool) -> Result<Option<StorageInfo>>;
+//!     pub async fn rename_device(&self, sn: &str, name: &str) -> Result<()>;
+//!     pub async fn ptz(&self, sn: &str, op: PtzOp) -> Result<()>;
+//!     pub async fn set_property(&self, sn: &str, name: &str, value: PropValue) -> Result<()>;
+//!     pub fn route(&self, sn: &str) -> Option<String>;
+//!     pub fn link_stats(&self, sn: &str) -> Option<LinkStats>;
+//!     pub fn link_stalled(&self, sn: &str);
+//!     pub fn connect_stage(&self, sn: &str) -> Option<ConnectStage>;
+//!     pub fn sessions(&self, sn: &str) -> Vec<SessionInfo>;
+//!     pub fn network_changed(&self);
+//!     pub fn pause(&self);   // app minimised for a while: drop HomeBase sessions
+//!     pub fn resume(&self);
+//!     pub fn close(&self);
+//! }
+//! impl Auth {
+//!     pub fn new(store: Arc<dyn SessionStore>, log: Log) -> Auth;
+//!     pub async fn resume(&self) -> AuthState;
+//!     pub async fn sign_in(&self, email: &str, password: &str, country: &str) -> AuthState;
+//!     pub async fn captcha(&self, answer: &str) -> AuthState;
+//!     pub async fn verify(&self, code: &str) -> AuthState;
+//!     pub async fn sign_out(&self);
+//! }
+//! ```
+
+pub mod api;
+pub mod home_time;
+pub mod session;
+mod auth;
+mod backend;
+mod bytes;
+mod cloud;
+mod continuous;
+mod control;
+mod crypto;
+mod devices;
+mod event_playback;
+mod json;
+mod keys;
+mod live;
+mod media;
+mod p2p;
+mod param_tables;
+mod properties;
+mod station_db;
+mod station_info;
+mod stations;
+mod wire;
+
+pub use api::*;
+pub use auth::Auth;
+pub use backend::Backend;
+pub use bytes::mask;
+pub use session::{EufySession, FileSessionStore, MemorySessionStore};
+
+/// The error 24/7 playback ends with when the HomeBase stopped answering on its connection: reopen the stream.
+pub const PLAYBACK_STUCK: &str = continuous::STUCK;
+
+/// Where core logs go (camera names, paths: the app only enables it in debug builds / with EUFYX_LOG=1).
+pub type Log = std::sync::Arc<dyn Fn(&str) + Send + Sync>;

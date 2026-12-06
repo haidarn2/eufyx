@@ -1,0 +1,25 @@
+# eufyX for Windows: a native Rust app. No runtime: one .exe.
+#  - core:  the eufy cloud + HomeBase P2P protocol (ported from android/core, Kotlin), pure Rust
+#  - media: hardware video decoding (Media Foundation / D3D11), presentation, sound (WASAPI), pacing
+#  - app:   the window and screens (Direct3D 11)
+[workspace]
+resolver = "2"
+members = ["core", "media", "app"]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+windows = { version = "0.61" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = "line-tables-only"
+panic = "unwind"
+
+[profile.dev.package."*"]
+opt-level = 2

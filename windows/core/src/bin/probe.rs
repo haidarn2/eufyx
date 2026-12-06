@@ -1,0 +1,347 @@
+//! Desktop probe for exercising the core against the real HomeBase (mirrors android/core `tools/Probe.kt`).
+//!
+//! It resumes the session from the Node server's `.eufy-session.json` READ-ONLY (never written back) and only runs
+//! read-only operations: device list, connect, live, 24/7 ranges and playback, event lists / pictures / clips,
+//! storage info, the face roster. It never sends PTZ, power, rename or settings commands.
+//!
+//! Usage: eufy-probe <command> …   (EUFY_SESSION overrides the session file; EUFYX_LOG=0 silences the core log)
+//!   devices
+//!   connect <sn> [times]                 control-session connect time (fresh backend each time)
+//!   live <sn> [seconds] [repeat] [out]   out: a file base for the Annex-B video (+ .aac)
+//!   ranges <sn> <fromUnix> <toUnix>
+//!   playback <sn> <unixSec> [script] [out]   script: w<sec>,s<n>,a0|a1,p,r,k<sec>,h<sec>
+//!   events <sn> <yyyy-MM-dd>
+//!   thumb <sn> [out.jpg]
+//!   evpic <sn> <eventId> [out.jpg]
+//!   event <sn> <eventId> [out]
+//!   storage <sn>
+//!   people <sn>
+//!   auth
+
+use std::io::Write;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use eufy_core::*;
+
+fn session_store() -> Arc<dyn SessionStore> {
+    let path = std::env::var("EUFY_SESSION").unwrap_or_else(|_| "C:/Users/you/Documents/eufy-fix/.eufy-session.json".into());
+    Arc::new(FileSessionStore::new(path, true)) // read-only: the file belongs to the running Node server
+}
+
+fn logger(t0: Instant) -> Log {
+    let quiet = std::env::var("EUFYX_LOG").map(|v| v == "0").unwrap_or(false);
+    Arc::new(move |s: &str| if !quiet { eprintln!("{:>6} ms  {s}", t0.elapsed().as_millis()) })
+}
+
+fn block<T>(f: impl std::future::Future<Output = T>) -> T {
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(f)
+}
+
+#[derive(Default)]
+struct Stats {
+    first_frame: Option<u128>,
+    first_key: Option<u128>,
+    video: u64,
+    keyframes: u64,
+    audio: u64,
+    bytes: u64,
+    flushes: u64,
+    codec: Option<VideoCodec>,
+    audio_codec: Option<AudioCodec>,
+    sizes: std::collections::BTreeMap<String, u64>,
+    first_ts: i64,
+    last_ts: i64,
+    arrivals: Vec<Instant>,
+    max_gap: u128,
+    max_unit: usize,
+    ended: Option<Option<String>>,
+    vout: Option<std::io::BufWriter<std::fs::File>>,
+    aout: Option<std::io::BufWriter<std::fs::File>>,
+    phase_frames: u64,
+    phase_first_at: Option<Instant>,
+    phase_first_ts: i64,
+    phase_last_ts: i64,
+}
+
+struct CaptureSink { t0: Mutex<Instant>, out: Option<String>, st: Mutex<Stats>, done: Condvar }
+
+impl CaptureSink {
+    fn new(out: Option<String>) -> Arc<CaptureSink> { Arc::new(CaptureSink { t0: Mutex::new(Instant::now()), out, st: Mutex::new(Stats::default()), done: Condvar::new() }) }
+
+    fn wait_end(&self, timeout: Duration) {
+        let g = self.st.lock().unwrap();
+        let _ = self.done.wait_timeout_while(g, timeout, |s| s.ended.is_none()).unwrap();
+    }
+
+    fn report(&self, what: &str, elapsed: Duration) {
+        let mut s = self.st.lock().unwrap();
+        if let Some(v) = s.vout.as_mut() { let _ = v.flush(); }
+        if let Some(a) = s.aout.as_mut() { let _ = a.flush(); }
+        let span = if s.arrivals.len() > 1 { s.arrivals.last().unwrap().duration_since(s.arrivals[0]).as_millis() } else { 0 };
+        let fps = if span > 0 { (s.video - 1) as f64 * 1000.0 / span as f64 } else { 0.0 };
+        let ts_span = s.last_ts - s.first_ts;
+        println!("{what}: elapsed {} ms, first frame {} ms (first keyframe {} ms)", elapsed.as_millis(),
+            s.first_frame.map(|v| v as i64).unwrap_or(-1), s.first_key.map(|v| v as i64).unwrap_or(-1));
+        println!("  video {} units ({} key), {fps:.1} fps by arrival, recorded span {ts_span} ms ({} fps by stamp), {} KiB, max unit {} KiB, max gap {} ms",
+            s.video, s.keyframes, if ts_span > 0 { format!("{:.1}", (s.video - 1) as f64 * 1000.0 / ts_span as f64) } else { "-".into() }, s.bytes / 1024, s.max_unit / 1024, s.max_gap);
+        println!("  codec {:?} sizes {:?} audio {} ({:?}) flushes {}; first stamp {} (now-{} ms)", s.codec, s.sizes, s.audio, s.audio_codec, s.flushes, s.first_ts,
+            chrono::Utc::now().timestamp_millis() - s.first_ts);
+        println!("  end: {}", match &s.ended { Some(Some(e)) => format!("error {e}"), Some(None) => "normal".into(), None => "still open".into() });
+    }
+
+    fn end_phase(&self, name: &str, start: Instant, t: i64) {
+        let mut s = self.st.lock().unwrap();
+        let rate = match s.phase_first_at { Some(at) if s.phase_last_ts > s.phase_first_ts => (s.phase_last_ts - s.phase_first_ts) as f64 / at.elapsed().as_millis().max(1) as f64, _ => 0.0 };
+        println!("  [{name}] {} ms: {} frames, first after {} ms at {} s, recorded {} ms → {rate:.2}× real time", start.elapsed().as_millis(), s.phase_frames,
+            s.phase_first_at.map(|a| a.duration_since(start).as_millis() as i64).unwrap_or(-1),
+            if s.phase_first_ts > 0 { s.phase_first_ts / 1000 - t } else { -1 }, s.phase_last_ts - s.phase_first_ts);
+        s.phase_frames = 0;
+        s.phase_first_at = None;
+    }
+}
+
+impl MediaSink for CaptureSink {
+    fn on_video(&self, codec: VideoCodec, keyframe: bool, ts: i64, w: u32, h: u32, data: Vec<u8>) {
+        let now = Instant::now();
+        let t0 = *self.t0.lock().unwrap();
+        let mut s = self.st.lock().unwrap();
+        if s.video == 0 { s.first_frame = Some(now.duration_since(t0).as_millis()); }
+        if keyframe && s.keyframes == 0 { s.first_key = Some(now.duration_since(t0).as_millis()); }
+        if let Some(l) = s.arrivals.last() { s.max_gap = s.max_gap.max(now.duration_since(*l).as_millis()); }
+        s.video += 1;
+        if keyframe { s.keyframes += 1; }
+        s.bytes += data.len() as u64;
+        s.max_unit = s.max_unit.max(data.len());
+        s.codec = Some(codec);
+        *s.sizes.entry(format!("{w}x{h}")).or_insert(0) += 1;
+        if s.first_ts == 0 { s.first_ts = ts; }
+        s.last_ts = ts;
+        s.arrivals.push(now);
+        if s.phase_frames == 0 { s.phase_first_ts = ts; s.phase_first_at = Some(now); }
+        s.phase_frames += 1;
+        s.phase_last_ts = ts;
+        if let Some(base) = &self.out {
+            if s.vout.is_none() {
+                let ext = if codec == VideoCodec::H265 { "h265" } else { "h264" };
+                s.vout = std::fs::File::create(format!("{base}.{ext}")).ok().map(|f| std::io::BufWriter::with_capacity(1 << 20, f));
+            }
+            if let Some(v) = s.vout.as_mut() { let _ = v.write_all(&data); }
+        }
+    }
+    fn on_audio(&self, _ts: i64, data: Vec<u8>, codec: AudioCodec) {
+        let mut s = self.st.lock().unwrap();
+        s.audio += 1;
+        s.audio_codec = Some(codec);
+        if let (Some(base), AudioCodec::AacLc) = (&self.out, codec) {
+            if s.aout.is_none() { s.aout = std::fs::File::create(format!("{base}.aac")).ok().map(std::io::BufWriter::new); }
+            if let Some(a) = s.aout.as_mut() { let _ = a.write_all(&data); }
+        }
+    }
+    fn on_flush(&self) { self.st.lock().unwrap().flushes += 1; }
+    fn on_end(&self, error: Option<String>) {
+        self.st.lock().unwrap().ended = Some(error);
+        self.done.notify_all();
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    println!("eufyx core probe: {}", args.join(" "));
+    let t0 = Instant::now();
+    let log = logger(t0);
+    let arg = |i: usize| args.get(i).cloned();
+    let need = |i: usize, what: &str| -> String { args.get(i).cloned().unwrap_or_else(|| { eprintln!("missing {what}"); std::process::exit(2) }) };
+    let cmd = arg(0).unwrap_or_default();
+    let backend = || Backend::new(session_store(), Some(Arc::new(MemorySessionStore::default())), log.clone());
+    match cmd.as_str() {
+        "auth" => {
+            let a = Auth::new(session_store(), log.clone());
+            let st = block(a.resume());
+            println!("resume: {}", match st { AuthState::SignedIn { .. } => "signed in", AuthState::SignedOut => "signed out", _ => "other" });
+        }
+        "devices" => {
+            let b = backend();
+            let t = Instant::now();
+            let list = block(b.devices(true));
+            match list {
+                Ok(list) => {
+                    println!("{} devices in {} ms; house clock: today {} (zone {:?})", list.len(), t.elapsed().as_millis(), home_time::today_string(), home_time::zone());
+                    for d in list {
+                        println!("{} {:?} {} {:?} station=…{} ch={:?} state={:?} battery={:?} rssi={:?} nightVision={:?} enabled={:?} ptz={} power={} props={}",
+                            d.sn, d.name, d.model, d.kind, d.station_sn.as_deref().map(|s| &s[s.len().saturating_sub(4)..]).unwrap_or(""), d.channel, d.state(), d.battery(), d.wifi_rssi(),
+                            d.props.get("nightVision"), d.props.get("enabled"), d.has_ptz(), d.can_switch_power(), d.props.len());
+                    }
+                }
+                Err(e) => println!("devices failed: {e}"),
+            }
+        }
+        "connect" => {
+            let sn = need(1, "sn");
+            let times: usize = arg(2).and_then(|v| v.parse().ok()).unwrap_or(3);
+            let keys: Arc<dyn SessionStore> = Arc::new(MemorySessionStore::default());
+            // EUFY_PROBE_STALE_CIPHER=<id>: start with a wrong (random) key kept for that cipher, as if eufy had rotated it.
+            if let Ok(id) = std::env::var("EUFY_PROBE_STALE_CIPHER") {
+                let junk: String = (0..32).map(|i| format!("{:02x}", (i * 37 + 11) as u8)).collect();
+                keys.save(&format!("{{\"_ciphers\":{{\"{id}\":{{\"ecc\":\"{junk}\"}}}}}}"));
+            }
+            for i in 1..=times {
+                let b = Backend::new(session_store(), Some(keys.clone()), log.clone());
+                if let Err(e) = block(b.devices(false)) { println!("devices failed: {e}"); return; }
+                if i == 1 { println!("HomeBase LAN address from the cloud: {:?}", block(b.probe_lan_ip(&sn)).ok().flatten()); }
+                match block(b.probe_connect(&sn)) {
+                    Ok((path, ms, l2)) => println!("connect #{i}: {ms} ms, path {path:?}, level-2 {l2} (cipher key {})", if i == 1 { "from the cloud" } else { "kept from run #1" }),
+                    Err(e) => println!("connect #{i} failed: {e}"),
+                }
+                let stats = b.link_stats(&sn);
+                println!("  link: {:?}", stats.map(|s| (s.route, s.rtt_ms, s.sessions)));
+                b.close();
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        }
+        "live" => {
+            let sn = need(1, "sn");
+            let secs: u64 = arg(2).and_then(|v| v.parse().ok()).unwrap_or(10);
+            let repeat: usize = arg(3).and_then(|v| v.parse().ok()).unwrap_or(1);
+            let out = arg(4);
+            let b = backend();
+            if let Err(e) = block(b.devices(false)) { println!("devices failed: {e}"); return; }
+            for i in 1..=repeat {
+                let sink = CaptureSink::new(if i == 1 { out.clone() } else { None });
+                let t = Instant::now();
+                *sink.t0.lock().unwrap() = t;
+                let h = b.live(&sn, sink.clone(), true);
+                std::thread::sleep(Duration::from_secs(secs));
+                h.close();
+                std::thread::sleep(Duration::from_millis(800));
+                sink.report(&format!("live #{i}"), t.elapsed());
+                println!("  route {:?}, sessions {:?}", b.route(&sn), b.sessions(&sn).iter().map(|s| (s.label.clone(), s.path.clone(), s.rtt_ms)).collect::<Vec<_>>());
+            }
+            b.close();
+        }
+        "ranges" => {
+            let sn = need(1, "sn");
+            let from: i64 = need(2, "from").parse().unwrap();
+            let to: i64 = need(3, "to").parse().unwrap();
+            let b = backend();
+            let _ = block(b.devices(false));
+            let t = Instant::now();
+            match block(b.continuous_ranges(&sn, from, to)) {
+                Ok(r) => println!("{} ranges in {} ms: {}", r.len(), t.elapsed().as_millis(), r.iter().map(|x| format!("{}-{}", x.start_sec, x.end_sec)).collect::<Vec<_>>().join(", ")),
+                Err(e) => println!("ranges failed after {} ms: {e}", t.elapsed().as_millis()),
+            }
+            b.close();
+        }
+        "playback" => {
+            let sn = need(1, "sn");
+            let t: i64 = need(2, "unixSec").parse().unwrap();
+            let script = arg(3).unwrap_or_else(|| "w8".into());
+            let out = arg(4);
+            let b = backend();
+            let _ = block(b.devices(false));
+            let sink = CaptureSink::new(out);
+            let start = Instant::now();
+            *sink.t0.lock().unwrap() = start;
+            let h = b.playback(&sn, t, sink.clone(), 1, true);
+            let mut name = "start".to_string();
+            let mut phase = Instant::now();
+            for step in script.split(',') {
+                let (c, a) = step.split_at(1);
+                match c {
+                    "w" => { std::thread::sleep(Duration::from_secs_f64(a.parse().unwrap_or(1.0))); sink.end_phase(&name, phase, t); phase = Instant::now(); name = format!("after {step}"); }
+                    "s" => { h.set_speed(a.parse().unwrap_or(1)); name = format!("speed {a}"); }
+                    "a" => { h.set_audio(a == "1"); name = format!("audio {a}"); }
+                    "p" => { h.pause(); name = "paused".into(); }
+                    "r" => { h.resume(); name = "resumed".into(); }
+                    "k" => { h.seek((t + a.parse::<i64>().unwrap_or(0)) * 1000, false); name = format!("seek +{a}"); }
+                    "h" => { h.seek((t + a.parse::<i64>().unwrap_or(0)) * 1000, true); name = format!("hold +{a}"); }
+                    _ => {}
+                }
+            }
+            h.close();
+            std::thread::sleep(Duration::from_millis(500));
+            sink.report("playback", start.elapsed());
+            b.close();
+        }
+        "events" => {
+            let sn = need(1, "sn");
+            let day = need(2, "day");
+            let b = backend();
+            let _ = block(b.devices(false));
+            for pass in ["cold", "cached", "fresh"] {
+                let t = Instant::now();
+                match block(b.events(&sn, &day, pass == "fresh")) {
+                    Ok(ev) => {
+                        println!("{pass}: {} events in {} ms", ev.len(), t.elapsed().as_millis());
+                        if pass == "cold" { for e in &ev { println!("  {} {} → {} {}-{} {:?}", e.id, e.start, &e.end[e.end.len().saturating_sub(8)..], e.start_sec, e.end_sec, e.types); } }
+                    }
+                    Err(e) => println!("{pass}: events failed after {} ms: {e}", t.elapsed().as_millis()),
+                }
+            }
+            b.close();
+        }
+        "thumb" | "evpic" => {
+            let sn = need(1, "sn");
+            let b = backend();
+            let _ = block(b.devices(false));
+            let (id, out) = if cmd == "evpic" { (Some(need(2, "eventId")), arg(3)) } else { (None, arg(2)) };
+            for pass in ["first", "again"] {
+                let t = Instant::now();
+                let r = match &id { Some(id) => block(b.event_picture(&sn, id)), None => block(b.latest_picture(&sn)) };
+                match r {
+                    Ok(Some(p)) => {
+                        println!("{pass}: picture {} bytes, taken {:?}, {} ms, jpeg={}", p.jpeg.len(), p.taken_at, t.elapsed().as_millis(), p.jpeg.starts_with(&[0xFF, 0xD8]));
+                        if pass == "first" { if let Some(o) = &out { let _ = std::fs::write(o, &p.jpeg); } }
+                    }
+                    Ok(None) => println!("{pass}: no picture ({} ms)", t.elapsed().as_millis()),
+                    Err(e) => println!("{pass}: picture failed after {} ms: {e}", t.elapsed().as_millis()),
+                }
+            }
+            b.close();
+        }
+        "event" => {
+            let sn = need(1, "sn");
+            let id = need(2, "eventId");
+            let out = arg(3);
+            let b = backend();
+            let _ = block(b.devices(false));
+            let sink = CaptureSink::new(out);
+            let t = Instant::now();
+            *sink.t0.lock().unwrap() = t;
+            let h = b.event_playback(&sn, &id, sink.clone());
+            sink.wait_end(Duration::from_secs(120));
+            let took = t.elapsed();
+            h.close();
+            sink.report("event", took);
+            b.close();
+        }
+        "storage" => {
+            let sn = need(1, "sn");
+            let b = backend();
+            let _ = block(b.devices(false));
+            let t = Instant::now();
+            match block(b.storage_info(&sn, true)) {
+                Ok(Some(s)) => {
+                    println!("storage in {} ms:", t.elapsed().as_millis());
+                    for d in s.disks { println!("  {} total {:?} MB, video {:?}, free {:?}, system {:?}, health {:?}, model {:?}", d.kind, d.total_mb, d.video_mb, d.free_mb, d.system_mb, d.health, d.model); }
+                }
+                Ok(None) => println!("no storage info"),
+                Err(e) => println!("storage failed after {} ms: {e}", t.elapsed().as_millis()),
+            }
+            b.close();
+        }
+        "people" => {
+            let sn = need(1, "sn");
+            let b = backend();
+            let _ = block(b.devices(false));
+            let t = Instant::now();
+            match block(b.people(&sn)) {
+                Ok(p) => println!("{} people in {} ms ({} named, {} strangers)", p.len(), t.elapsed().as_millis(),
+                    p.values().filter(|n| !n.to_lowercase().starts_with("stranger")).count(), p.values().filter(|n| n.to_lowercase().starts_with("stranger")).count()),
+                Err(e) => println!("people failed: {e}"),
+            }
+            b.close();
+        }
+        _ => println!("commands: devices | connect <sn> [times] | live <sn> [secs] [repeat] [out] | ranges <sn> <from> <to> | playback <sn> <unixSec> [script] [out] | events <sn> <yyyy-MM-dd> | thumb <sn> [out.jpg] | evpic <sn> <id> [out.jpg] | event <sn> <id> [out] | storage <sn> | people <sn> | auth"),
+    }
+}
