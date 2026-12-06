@@ -816,7 +816,26 @@ input:disabled + .switch-ui { opacity: 0.5; }
 .spark { display: block; width: 100%; height: 36px; border-radius: 4px; }
 
 /* pan / tilt */
-.pl-ptz { position: absolute; right: calc(var(--pic-r, 0px) + 12px); bottom: calc(var(--pic-b, 0px) + 12px); z-index: 5; transition: right 0.2s var(--ease), bottom 0.2s var(--ease); }
+.pl-ptzwrap {
+  position: absolute; right: calc(var(--pic-r, 0px) + 12px); bottom: calc(var(--pic-b, 0px) + 12px); z-index: 5;
+  display: flex; flex-direction: column; align-items: flex-end; gap: 10px; max-height: calc(100% - var(--pic-b, 0px) - 84px);
+  transition: right 0.2s var(--ease), bottom 0.2s var(--ease), opacity 0.16s ease;
+}
+.pl-ptzwrap[hidden], .pz-rail[hidden] { display: none; }
+.pl-ptz { position: relative; min-height: 0; }
+/* the PTZ lens's zoom: a map-style rail, centred over the joystick */
+.pz-rail {
+  width: 44px; margin-right: 4px; display: flex; flex-direction: column; align-items: center; padding: 3px 0; border-radius: 22px;
+  background: rgb(0 0 0 / 0.28); border: 1px solid var(--glass-line); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); animation: pop 0.18s var(--ease);
+}
+.pz-btn { width: 38px; height: 38px; border-radius: 50%; display: grid; place-items: center; color: #fff; transition: background 0.15s, opacity 0.15s; }
+.pz-btn svg.ic { width: 18px; height: 18px; }
+.pz-btn:hover:not(:disabled) { background: rgb(255 255 255 / 0.14); }
+.pz-btn:active:not(:disabled) { background: rgb(255 255 255 / 0.22); }
+.pz-btn:disabled { opacity: 0.32; cursor: default; }
+.pz-level { width: 38px; height: 26px; border-radius: 13px; font-size: 12px; font-weight: 700; font-variant-numeric: tabular-nums; color: rgb(255 255 255 / 0.85); transition: background 0.15s, color 0.15s; }
+.pz-level:disabled { cursor: default; }
+.pz-rail.zoomed .pz-level { background: #fff; color: #111; }
 .ptz-fab {
   width: 52px; height: 52px; border-radius: 50%; display: grid; place-items: center; background: rgb(0 0 0 / 0.28); border: 1px solid var(--glass-line);
   backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); transition: background 0.15s, transform 0.15s var(--ease); animation: pop 0.18s var(--ease);
@@ -829,6 +848,7 @@ input:disabled + .switch-ui { opacity: 0.5; }
   animation: ptz-in 0.2s var(--ease); transform-origin: bottom right;
 }
 @keyframes ptz-in { from { opacity: 0; transform: scale(0.88); } }
+.pl-ptzwrap .pl-ptz.open { max-height: none; min-height: 0; }
 .ptz-top { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; }
 .ptz-more { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; font-weight: 600; color: rgb(255 255 255 / 0.8); padding: 4px 8px 4px 4px; border-radius: 8px; }
 .ptz-more:hover { background: rgb(255 255 255 / 0.1); }
@@ -864,8 +884,6 @@ input:disabled + .switch-ui { opacity: 0.5; }
 .preset-chip.failed .n { display: inline; }
 .ptz-extra { display: flex; flex-direction: column; gap: 12px; margin-top: 12px; padding-top: 12px; border-top: 1px solid rgb(255 255 255 / 0.12); max-width: 330px; }
 .ptz-sec .seg { background: rgb(21 24 30 / 0.7); }
-.ptz-zoom { display: flex; align-items: center; gap: 6px; }
-.ptz-zoom input[type="range"] { flex: 1; accent-color: var(--accent); }
 .switch-row { display: flex; align-items: center; gap: 10px; padding: 4px 0; font-size: 13px; cursor: pointer; }
 .switch-row input { position: absolute; opacity: 0; width: 1px; height: 1px; }
 .switch-row .switch-ui { width: 34px; height: 20px; }

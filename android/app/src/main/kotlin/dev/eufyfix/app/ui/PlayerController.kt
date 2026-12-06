@@ -486,6 +486,23 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         done(ok)
     }
 
+    /** The PTZ lens's optical zoom (1–8×) as last set here (the camera doesn't report it). */
+    var ptzZoom by mutableStateOf(1)
+        private set
+    private var zoomSend: Job? = null
+
+    /** Shown at once; sent once the taps pause (150 ms), so quick taps make one move. */
+    fun zoomPtz(level: Int) {
+        val z = level.coerceIn(1, 8)
+        if (z == ptzZoom) return
+        ptzZoom = z
+        zoomSend?.cancel()
+        zoomSend = scope.launch {
+            kotlinx.coroutines.delay(150)
+            try { model.backend.ptz(sn, PtzOp.Zoom(z)) } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { message = "Zoom: ${e.message}" }
+        }
+    }
+
     fun ptz(op: PtzOp) = scope.launch {
         try { model.backend.ptz(sn, op) } catch (e: Exception) { message = "PTZ: ${e.message}" }
     }

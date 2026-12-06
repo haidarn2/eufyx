@@ -1036,9 +1036,16 @@ export class Player {
       e.stopPropagation();
       this.zoom.reset(true);
     }));
-    el.ptzBox = h("div.pl-ptz.fadeable", { hidden: true });
+    el.ptzBox = h("div.pl-ptz");
+    // The PTZ lens's zoom, always in view on the S4 (like a map's): + / the level (click: back to 1x) / -, just above
+    // the joystick (or the pad when it's open).
+    el.pzIn = h("button.pz-btn", { type: "button", title: "Zoom in (+)", "aria-label": "Zoom the PTZ lens in", html: icon("plus") });
+    el.pzLevel = h("button.pz-level", { type: "button", title: "Back to 1x", "aria-label": "PTZ zoom level" }, "1×");
+    el.pzOut = h("button.pz-btn", { type: "button", title: "Zoom out (−)", "aria-label": "Zoom the PTZ lens out", html: icon("minus") });
+    el.pzRail = h("div.pz-rail", { hidden: true }, el.pzIn, el.pzLevel, el.pzOut);
+    el.ptzWrap = h("div.pl-ptzwrap.fadeable", { hidden: true }, el.pzRail, el.ptzBox);
     el.statsBox = h("div.pl-stats.fadeable", { hidden: true });
-    el.stage = h("div.stage", { dataset: { surface: "canvas" } }, el.canvas, el.liveVideo, el.clipVideo, el.dim, el.skipL, el.skipR, el.status, el.aim, el.zoomBadge, el.msg, el.hint, el.ptzBox, el.statsBox);
+    el.stage = h("div.stage", { dataset: { surface: "canvas" } }, el.canvas, el.liveVideo, el.clipVideo, el.dim, el.skipL, el.skipR, el.status, el.aim, el.zoomBadge, el.msg, el.hint, el.ptzWrap, el.statsBox);
 
     // header: back · name · route, then Events, sound, fullscreen, menu
     el.name = h("span.pl-name");
@@ -1161,7 +1168,7 @@ export class Player {
     const stage = this.el.stage;
     let down = null;
     stage.addEventListener("pointerdown", (e) => {
-      if (e.button > 0 || e.target.closest(".pl-ptz, .pl-stats, .zoom-badge, .aim, .pl-msg, button")) return;
+      if (e.button > 0 || e.target.closest(".pl-ptzwrap, .pl-stats, .zoom-badge, .aim, .pl-msg, button")) return;
       down = { x: e.clientX, y: e.clientY, t: performance.now(), id: e.pointerId, moved: false };
       // Long press on the wide lens: put the crosshair there and aim.
       clearTimeout(this.pressTimer);
@@ -1236,8 +1243,8 @@ export class Player {
         const i = SPEEDS.indexOf(this.speed);
         this.changeSpeed(SPEEDS[Math.min(SPEEDS.length - 1, Math.max(0, i + (k === "]" ? 1 : -1)))]);
       } else if (k === "0") this.zoom.reset(true);
-      else if ((k === "+" || k === "=") && this.ptz.isOpen) this.ptz.setZoom(this.ptz.zoomValue + 1);
-      else if (k === "-" && this.ptz.isOpen) this.ptz.setZoom(this.ptz.zoomValue - 1);
+      else if ((k === "+" || k === "=") && this.ptz.zoomShown()) this.ptz.setZoom(this.ptz.zoomValue + 1);
+      else if (k === "-" && this.ptz.zoomShown()) this.ptz.setZoom(this.ptz.zoomValue - 1);
       else if (k.toLowerCase() === "h" && this.ptz.isOpen) this.ptz.home();
       else return;
       e.preventDefault();
@@ -1784,21 +1791,46 @@ class TapSkip {
 
 // =========================================================================================================
 // Pan / tilt (S4): a joystick button inside the picture's bottom-right that opens a see-through pad (arrows, home,
-// presets 1–4: click to go there, press and hold to save the current view into it), with the rest (zoom, turn
-// speed, tracking switches, calibration, preset pictures) one click further.
+// presets 1–4: click to go there, press and hold to save the current view into it), with the rest (turn speed,
+// tracking switches, calibration, preset pictures) one click further. The zoom is a rail of its own above it.
 // =========================================================================================================
 
 class PtzPanel {
   constructor(p) {
     this.p = p;
     this.box = p.el.ptzBox;
+    this.wrap = p.el.ptzWrap;
     this.isOpen = false;
     this.moreOpen = false;
     this.presets = [];
     this.zoomValue = 1;
     this.lockUntil = 0;
     this.state = null;
+    this.bindZoom();
     this.render();
+  }
+
+  bindZoom() {
+    const el = this.p.el;
+    el.pzIn.addEventListener("click", () => this.setZoom(this.zoomValue + 1));
+    el.pzOut.addEventListener("click", () => this.setZoom(this.zoomValue - 1));
+    el.pzLevel.addEventListener("click", () => this.setZoom(1));
+    // The wheel over the rail steps too (one step per notch, not per pixel of a trackpad's glide).
+    let acc = 0;
+    el.pzRail.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      acc += e.deltaY;
+      if (Math.abs(acc) < 60) return;
+      this.setZoom(this.zoomValue + (acc < 0 ? 1 : -1));
+      acc = 0;
+    }, { passive: false });
+    this.syncZoom();
+  }
+
+  /** The zoom rail is up: live on the S4 with the PTZ lens in view. */
+  zoomShown() {
+    return !this.p.el.pzRail.hidden && !this.wrap.hidden;
   }
 
   get sn() {
@@ -1821,7 +1853,8 @@ class PtzPanel {
   }
 
   sync(show) {
-    setHidden(this.box, !show);
+    setHidden(this.wrap, !show);
+    setHidden(this.p.el.pzRail, !(show && this.state && this.state.zoom !== false && this.p.lens !== "wide"));
     if (!show && this.isOpen) this.stopRepeat();
   }
 
@@ -1932,10 +1965,12 @@ class PtzPanel {
     this.zoomTimer = setTimeout(() => this.act({ op: "zoom", value: v }).catch(() => {}), 150);
   }
   syncZoom() {
-    const r = this.box.querySelector(".ptz-zoom input");
-    if (r) r.value = this.zoomValue;
-    const o = this.box.querySelector(".ptz-zoom output");
-    if (o) o.textContent = `${this.zoomValue}×`;
+    const el = this.p.el;
+    el.pzLevel.textContent = `${this.zoomValue}×`;
+    el.pzLevel.disabled = this.zoomValue <= 1;
+    el.pzIn.disabled = this.zoomValue >= 8;
+    el.pzOut.disabled = this.zoomValue <= 1;
+    el.pzRail.classList.toggle("zoomed", this.zoomValue > 1);
   }
 
   // The camera sets "home" to the preset it is parked on, so park there first.
@@ -2014,14 +2049,14 @@ class PtzPanel {
   render() {
     const box = this.box;
     if (!this.isOpen) {
-      box.className = "pl-ptz fadeable closed";
+      box.className = "pl-ptz closed";
       box.replaceChildren(h("button.ptz-fab", { type: "button", title: "Pan and tilt", "aria-label": "Pan and tilt", html: icon("joystick"), onclick: () => {
         this.isOpen = true;
         this.render();
       } }));
       return;
     }
-    box.className = "pl-ptz fadeable open";
+    box.className = "pl-ptz open";
     const pad = h("div.ptz-pad", { "aria-label": "Pan and tilt" });
     const dirBtn = (dir, label) => {
       const b = h("button.pad-btn", { type: "button", title: `${label} (arrow keys · Shift for a small step)`, "aria-label": label, html: icon(dir) });
@@ -2094,15 +2129,6 @@ class PtzPanel {
   renderMore() {
     const s = this.state ?? {};
     const more = h("div.ptz-extra");
-    if (s.zoom !== false) {
-      const range = h("input", { type: "range", min: "1", max: "8", step: "1", value: String(this.zoomValue), "aria-label": "Zoom" });
-      range.addEventListener("input", () => this.setZoom(Number(range.value)));
-      more.append(h("div.ptz-sec", h("div.ptz-cap", "Zoom ", h("output", `${this.zoomValue}×`)), h("div.ptz-zoom",
-        h("button.icon-btn.sm", { type: "button", "aria-label": "Zoom out", title: "Zoom out (−)", html: icon("minus"), onclick: () => this.setZoom(this.zoomValue - 1) }),
-        range,
-        h("button.icon-btn.sm", { type: "button", "aria-label": "Zoom in", title: "Zoom in (+)", html: icon("plus"), onclick: () => this.setZoom(this.zoomValue + 1) }),
-      )));
-    }
     const speeds = [[1, "Slow"], [3, "Mid"], [5, "Fast"]];
     more.append(h("div.ptz-sec", h("div.ptz-cap", "Turn speed"), h("div.seg", speeds.map(([v, label]) => h("button", { type: "button", class: s.speed === v ? "on" : "", onclick: () => {
       this.act({ op: "speed", value: v }, `Turn speed: ${label}.`).then(() => {
@@ -2299,7 +2325,7 @@ class Zoom {
     stage.addEventListener(
       "wheel",
       (e) => {
-        if (e.target.closest(".pl-ptz, .pl-stats, .pl-menu")) return;
+        if (e.target.closest(".pl-ptzwrap, .pl-stats, .pl-menu")) return;
         if (!this.visible()) return;
         e.preventDefault();
         const px = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 400 : 1;
@@ -2310,7 +2336,7 @@ class Zoom {
     );
     stage.addEventListener("pointerdown", (e) => {
       this.suppressClick = false;
-      if (this.z <= 1.001 || e.button !== 0 || e.target.closest(".aim, .zoom-badge, .pl-ptz, .pl-stats, button")) return;
+      if (this.z <= 1.001 || e.button !== 0 || e.target.closest(".aim, .zoom-badge, .pl-ptzwrap, .pl-stats, button")) return;
       this.drag = { x: e.clientX, y: e.clientY, tx: this.tx, ty: this.ty, moved: false, id: e.pointerId };
     });
     stage.addEventListener("pointermove", (e) => {

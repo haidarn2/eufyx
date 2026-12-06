@@ -263,10 +263,17 @@ fun PlayerScreen(
                     val pr = pictureRect.value
                     val gapRight = with(density) { pr?.let { (boxW.toPx() - it.right).coerceAtLeast(0f).toDp() } ?: 0.dp }
                     val lift = if (below) panelH else if (side) 0.dp else stripH
-                    Box(
+                    // The PTZ lens's zoom rides above the joystick (or the pad), map-style, whenever that lens is in view.
+                    val zoomable = st.width > 0 && st.height > st.width * 0.9f && ctl.lens != "wide"
+                    Column(
                         Modifier.align(Alignment.BottomEnd).padding(bottom = lift).windowInsetsPadding(WindowInsets.displayCutout)
                             .padding(end = gapRight + 10.dp, bottom = 4.dp).fadeUnderCrosshair(),
+                        horizontalAlignment = Alignment.End,
                     ) {
+                        if (zoomable) {
+                            PtzZoomRail(ctl, Modifier.padding(end = 4.dp))
+                            Spacer(Modifier.height(10.dp))
+                        }
                         androidx.compose.animation.AnimatedContent(
                             ptzOpen, label = "ptz",
                             transitionSpec = {
@@ -1052,6 +1059,38 @@ private fun LivePanel(ctl: PlayerController, st: StreamPlayer.State) {
             }
         }
         if (ctl.device?.hasPtz == true) PtzPad(ctl)
+    }
+}
+
+/** The PTZ lens's zoom: + / the level (tap: back to 1×) / -, in a rail as wide as the joystick button. */
+@Composable
+private fun PtzZoomRail(ctl: PlayerController, modifier: Modifier = Modifier) {
+    val z = ctl.ptzZoom
+    val haptics = androidx.compose.ui.platform.LocalHapticFeedback.current
+    fun set(v: Int) {
+        haptics.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
+        ctl.zoomPtz(v)
+    }
+    val shape = RoundedCornerShape(22.dp)
+    Column(
+        modifier.width(44.dp).clip(shape).background(Color(0x40000000)).border(1.dp, Color(0x33FFFFFF), shape).padding(vertical = 3.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        RailButton(Ic.plus, "Zoom the PTZ lens in", z < 8) { set(z + 1) }
+        Text(
+            "$z×", color = if (z > 1) Color(0xFF111111) else Color(0xD9FFFFFF), fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1,
+            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+            modifier = Modifier.width(38.dp).clip(RoundedCornerShape(13.dp)).background(if (z > 1) Color.White else Color.Transparent)
+                .clickable(enabled = z > 1, onClickLabel = "Back to 1×") { set(1) }.padding(vertical = 5.dp),
+        )
+        RailButton(Ic.minus, "Zoom the PTZ lens out", z > 1) { set(z - 1) }
+    }
+}
+
+@Composable
+private fun RailButton(icon: ImageVector, label: String, enabled: Boolean, onClick: () -> Unit) {
+    Box(Modifier.size(38.dp).clip(CircleShape).clickable(enabled = enabled, onClick = onClick), contentAlignment = Alignment.Center) {
+        Icon(icon, label, tint = Color.White.copy(alpha = if (enabled) 1f else 0.32f), modifier = Modifier.size(18.dp))
     }
 }
 
