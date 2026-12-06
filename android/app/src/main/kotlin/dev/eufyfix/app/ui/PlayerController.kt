@@ -168,6 +168,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         watchLive()
         watchClips()
         watchCatchUp()
+        watchContHealth()
         watchToday()
         scope.launch {
             while (true) {
@@ -931,6 +932,34 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
      * stretch still being saved): carry on live, like a live stream's "back to live". Caught up = the footage
      * stopped coming near the end of the saved ranges.
      */
+    /**
+     * 24/7 playback that failed or stopped in the middle of saved footage (the HomeBase lost track after a burst of
+     * seeks, or the link hiccupped): open it afresh from where it was (or was headed), once per 15 s, rather than
+     * leaving a frozen picture. At the end of what's saved, [watchCatchUp] goes live instead.
+     */
+    private var contRecoverAt = 0L
+
+    private fun watchContHealth() = scope.launch {
+        player.state.distinctUntilChanged { a, b -> a.phase == b.phase }.collect { st ->
+            if (st.phase != StreamPlayer.Phase.ERROR && st.phase != StreamPlayer.Phase.ENDED) return@collect
+            if (tab != "playback" || mode != "cont" || backgrounded || pending != null || switching != null) return@collect
+            val asked = ((targetMs / 1000) - dayStartSec()).toInt()
+            val sec = (if (st.error?.contains("no footage") == true) null else playheadSec(st.positionMs)) ?: asked
+            val end = ranges.lastOrNull()?.second
+            if (isToday() && end != null && sec >= end - 30) return@collect
+            if (!covered(sec) && !covered(sec + 2)) return@collect
+            val now = System.currentTimeMillis()
+            if (now - contRecoverAt < 15_000) return@collect
+            contRecoverAt = now
+            kotlinx.coroutines.delay(400)
+            if (tab != "playback" || mode != "cont" || backgrounded) return@collect
+            android.util.Log.d("eufy-app", "24/7 stream ${if (st.phase == StreamPlayer.Phase.ERROR) "failed (${st.error})" else "ended"} at ${clock12(sec, seconds = true)}: opening it again")
+            showHint("Reconnecting to the recording…")
+            stopPlayback()
+            seekTo(sec)
+        }
+    }
+
     private fun watchCatchUp() = scope.launch {
         while (true) {
             kotlinx.coroutines.delay(500)
@@ -940,6 +969,17 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
             if (st.seekingTo != null || st.handingOver) continue
             val pos = playheadSec(st.positionMs) ?: continue
             val end = ranges.lastOrNull()?.second ?: continue
+            // Mid-footage, nothing for 6 s while "playing": the HomeBase has stopped sending; open it afresh.
+            val quiet = player.lastVideoNs.takeIf { it != 0L }?.let { (System.nanoTime() - it) / 1_000_000 } ?: 0L
+            if (st.phase == StreamPlayer.Phase.PLAYING && quiet > 6_000 && pos < end - 30 && covered(pos + 1) &&
+                System.currentTimeMillis() - contRecoverAt > 15_000) {
+                contRecoverAt = System.currentTimeMillis()
+                android.util.Log.d("eufy-app", "24/7 stream went quiet at ${clock12(pos, seconds = true)} (${quiet} ms): opening it again")
+                showHint("Reconnecting to the recording…")
+                stopPlayback()
+                seekTo(pos + 1)
+                continue
+            }
             val now = nowSec()
             if (now - end > PENDING_MAX_S || pos < end - 30) continue
             val quietMs = player.lastVideoNs.takeIf { it != 0L }?.let { (System.nanoTime() - it) / 1_000_000 } ?: continue

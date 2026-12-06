@@ -50,6 +50,10 @@ internal object ContinuousPlayback {
     /** Nothing at all (not one datagram) this long after asking: ask once more (the HomeBase can miss it, e.g. while
      * it's still serving a session that went away with the old network). */
     private const val REASK_MS = 4_500L
+    /** A seek's answer starts at the keyframe at or just after the time asked for: within this. */
+    private const val NEAR_MS = 120_000L
+    /** Footage further on than [NEAR_MS] is accepted only once this long has passed since asking. */
+    private const val FAR_AFTER_MS = 6_000L
     private const val IDLE_END_MS = 15_000L
     private const val HISTORY_MS = 45_000L
     private const val HISTORY_BYTES = 32L * 1024 * 1024
@@ -313,7 +317,13 @@ internal object ContinuousPlayback {
                 }
             }
             if (f.channel != PLAYBACK_CHANNEL || stopped) return
-            gotAny = true
+            // An answer to the feed asked for: video near the time asked (what's still in flight from the feed it
+            // replaced is footage from somewhere else, and must not count).
+            if (!gotAny && f.commandId == Cmd.VIDEO_FRAME && f.raw.size >= 22) {
+                val g = gate
+                val vts = f.raw.uleN(14, 6)
+                if (g == null || (vts >= g.from - 10_000 && vts <= g.from + NEAR_MS)) gotAny = true
+            }
             if (f.commandId != Cmd.VIDEO_FRAME && f.commandId != Cmd.AUDIO_FRAME) return
             synchronized(lock) {
                 if (heldResume != null || feed == 0 || deferredFeed != null) return
@@ -332,6 +342,9 @@ internal object ContinuousPlayback {
                             // Frames of the feed this one replaced can still be in flight.
                             if (!u.keyframe || ts < g.from) { accept = false; if (trace && traceRejected++ < 3) log("$tag trace: rejected +${System.currentTimeMillis() - g.at} ms key=${u.keyframe} ts ${ts - g.from} ms vs request, ${u.data.size} B") }
                             else if (g.seek && ts > g.from + 15_000 && System.currentTimeMillis() - g.at < 600) accept = false
+                            // Far past the time asked for: footage still coming from an earlier request. Only after a
+                            // while is it taken as the HomeBase's answer (its next footage, when there's a gap there).
+                            else if (ts > g.from + NEAR_MS && System.currentTimeMillis() - g.at < FAR_AFTER_MS) accept = false
                             else {
                                 if (g.seek) log("$tag seek landed: ${System.currentTimeMillis() - g.at} ms, first keyframe ${(ts - g.from) / 1000} s after the time asked for")
                                 gate = null
