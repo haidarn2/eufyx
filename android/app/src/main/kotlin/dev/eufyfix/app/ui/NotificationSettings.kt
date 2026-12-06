@@ -61,8 +61,10 @@ internal fun NotificationSettings(model: AppModel, modifier: Modifier) {
     var muted by remember { mutableStateOf(s.notifyMutedCameras) }
     val home by model.home.collectAsStateWithLifecycle()
     var unrestricted by remember { mutableStateOf(true) }
+    var bgShown by remember { mutableStateOf(false) }
     LifecycleResumeEffect(Unit) {
         unrestricted = context.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(context.packageName)
+        bgShown = PushService.backgroundNotificationShown(context)
         enabled = s.notifyEnabled
         onPauseOrDispose {}
     }
@@ -79,22 +81,20 @@ internal fun NotificationSettings(model: AppModel, modifier: Modifier) {
         }
         if (enabled && !unrestricted) {
             Divider()
-            Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                Icon(Ic.plug, null, tint = C.warn, modifier = Modifier.size(20.dp))
-                Spacer(Modifier.width(14.dp))
-                Column(Modifier.weight(1f)) {
-                    Text("Battery optimisation is on", color = C.text, fontSize = 15.sp, fontWeight = FontWeight.Medium)
-                    Text("Android may delay or drop alerts while the phone sleeps. Allow unrestricted use for reliable alerts.", color = C.muted, fontSize = 12.5.sp)
-                }
-                Spacer(Modifier.width(10.dp))
-                Text(
-                    "Allow", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.sp,
-                    modifier = Modifier.clip(RoundedCornerShape(10.dp)).background(C.accent).clickable {
-                        runCatching {
-                            context.startActivity(Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${context.packageName}")))
-                        }
-                    }.padding(horizontal = 14.dp, vertical = 8.dp),
-                )
+            ActionRow(Ic.plug, C.warn, "Battery optimisation is on",
+                "Android may delay or drop alerts while the phone sleeps. Allow unrestricted use for reliable alerts.", "Allow") {
+                context.startActivity(Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${context.packageName}")))
+            }
+        }
+        // Android shows a notification for the always-on connection and only the user can hide it: this opens the
+        // switch for it (turned off, alerts keep coming and the shade stays clear).
+        if (enabled && bgShown) {
+            Divider()
+            ActionRow(Ic.bell, C.muted, "Hide the background notification",
+                "Android shows one while alerts are on. Turn off \"Show notifications\" on the next screen; alerts keep working.", "Hide") {
+                context.startActivity(Intent(android.provider.Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                    .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, context.packageName)
+                    .putExtra(android.provider.Settings.EXTRA_CHANNEL_ID, PushService.CH_SERVICE))
             }
         }
     }
@@ -117,5 +117,23 @@ internal fun NotificationSettings(model: AppModel, modifier: Modifier) {
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ActionRow(icon: androidx.compose.ui.graphics.vector.ImageVector, tint: Color, title: String, body: String, action: String, onClick: () -> Unit) {
+    Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Icon(icon, null, tint = tint, modifier = Modifier.size(20.dp))
+        Spacer(Modifier.width(14.dp))
+        Column(Modifier.weight(1f)) {
+            Text(title, color = C.text, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+            Text(body, color = C.muted, fontSize = 12.5.sp)
+        }
+        Spacer(Modifier.width(10.dp))
+        Text(
+            action, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.sp,
+            modifier = Modifier.clip(RoundedCornerShape(10.dp)).background(C.accent).clickable { runCatching(onClick) }
+                .padding(horizontal = 14.dp, vertical = 8.dp),
+        )
     }
 }

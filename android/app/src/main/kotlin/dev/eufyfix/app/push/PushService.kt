@@ -48,12 +48,13 @@ class PushService : Service() {
         super.onCreate()
         settings = Settings(this)
         createChannels(this)
+        // Android needs a notification to keep a foreground service, and an app can't hide it (a channel created
+        // blocked is turned back on). The user can: Settings → Notifications has a "Hide" shortcut to the switch.
         val n = Notification.Builder(this, CH_SERVICE)
             .setSmallIcon(R.drawable.ic_stat_eufy)
-            .setContentTitle("Watching for events")
-            .setContentText("Notifications from your cameras are on")
+            .setContentTitle("eufyX")
+            .setContentText("Event alerts are on")
             .setContentIntent(openApp(this, null, null, 0))
-            .setOngoing(true)
             .build()
         if (Build.VERSION.SDK_INT >= 34) startForeground(ID_SERVICE, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         else startForeground(ID_SERVICE, n)
@@ -155,7 +156,9 @@ class PushService : Service() {
     }.getOrNull()
 
     companion object {
-        const val CH_SERVICE = "service"
+        /** The foreground service's notification. A new id so the old "Watching for events" channel goes away. */
+        const val CH_SERVICE = "background"
+        private const val CH_SERVICE_OLD = "service"
         const val CH_ALERTS = "alerts"
         const val CH_EVENTS = "events"
         const val CH_MOTION = "motion"
@@ -175,10 +178,19 @@ class PushService : Service() {
                 NotificationChannel(CH_EVENTS, "Vehicles, pets and packages", NotificationManager.IMPORTANCE_DEFAULT),
                 NotificationChannel(CH_MOTION, "Motion and sound", NotificationManager.IMPORTANCE_DEFAULT),
                 NotificationChannel(CH_SERVICE, "Background connection", NotificationManager.IMPORTANCE_MIN).apply {
-                    description = "The always-on notification that keeps event alerts coming"
+                    description = "Shown by Android while alerts are on. Turn it off to hide it; alerts keep working."
                     setShowBadge(false)
                 },
             ))
+            // The old, visible "Watching for events" channel.
+            runCatching { nm.deleteNotificationChannel(CH_SERVICE_OLD) }
+        }
+
+        /** Whether the user still sees the service's notification (they haven't turned its channel off). */
+        fun backgroundNotificationShown(c: Context): Boolean {
+            val nm = c.getSystemService(NotificationManager::class.java)
+            if (!nm.areNotificationsEnabled()) return false
+            return (nm.getNotificationChannel(CH_SERVICE)?.importance ?: NotificationManager.IMPORTANCE_MIN) != NotificationManager.IMPORTANCE_NONE
         }
 
         /** Start (or stop) the service to match the setting. */
