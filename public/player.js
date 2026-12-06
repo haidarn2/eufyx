@@ -133,6 +133,7 @@ export class Player {
     this.liveMode = lowLatencySupported && prefs.get("liveMode", "low-latency") !== "compatible" ? "low-latency" : "compatible";
     this.clipEnd = ["next", "loop", "stop"].includes(prefs.get("clip-end", "next")) ? prefs.get("clip-end", "next") : "next";
     this.crosshair = crosshairStyle();
+    this.sideOpen = prefs.get("side-open", true) !== false;
 
     this.build();
     this.frames = lowLatencySupported ? new FramePlayer(this.el.canvas) : null;
@@ -1045,13 +1046,14 @@ export class Player {
     el.back = btn("pl-back", "back", "Back (Esc)", () => this.hooks.onClose?.());
     el.title = h("div.glass.pl-title.fadeable", el.back, el.name, el.route);
     el.eventsBtn = h("button.glass.pl-events.fadeable", { type: "button", title: "This camera's events", onclick: () => this.hooks.onEvents?.(this.sn, this.day), html: `${icon("bell")}<span>Events</span>` });
+    el.sideBtn = btn("glass.round.fadeable.pl-side-btn", "panel", "Show the list (E)", () => this.toggleSide(true));
     el.sound = btn("glass.round.fadeable", "sound", "Sound (M)", () => this.toggleMute());
     el.full = btn("glass.round.fadeable.pl-full", "expand", "Fullscreen (F)", () => this.toggleFullscreen());
     el.more = btn("glass.round.fadeable", "more", "More", (e) => {
       e.stopPropagation();
       this.menuOpen ? this.closeMenu() : this.openMenu();
     });
-    el.head = h("header.pl-head", el.title, h("span.grow"), el.eventsBtn, el.sound, el.full, el.more);
+    el.head = h("header.pl-head", el.title, h("span.grow"), el.eventsBtn, el.sideBtn, el.sound, el.full, el.more);
 
     // the strip: clock and day · transport · speed and LIVE, then the timeline
     el.clock = h("span.pl-clock");
@@ -1088,12 +1090,14 @@ export class Player {
     );
 
     // the clip list / the day's events
-    el.listHead = h("div.pl-list-head");
+    el.listTitle = h("span.pl-list-title");
+    el.listHead = h("div.pl-list-head", el.listTitle, btn("icon-btn.sm.pl-side-close", "close", "Hide the list (E)", () => this.toggleSide(false)));
     el.list = h("div.pl-list", { role: "list" });
     el.side = h("aside.pl-side", el.listHead, el.list);
 
     el.left = h("div.pl-left", el.stage, el.head, el.strip);
     el.root = h("div.pl", { tabindex: "-1", role: "dialog", "aria-label": "Camera player" }, h("div.pl-main", el.left, el.side));
+    el.root.classList.toggle("side-closed", !this.sideOpen);
     this.root.append(el.root);
   }
 
@@ -1133,6 +1137,13 @@ export class Player {
     } catch {
       i.focus();
     }
+  }
+
+  /** Show or hide the clip / events list beside the picture (remembered). */
+  toggleSide(open = !this.sideOpen) {
+    this.sideOpen = open;
+    prefs.set("side-open", open);
+    this.el.root.classList.toggle("side-closed", !open);
   }
 
   toggleFullscreen() {
@@ -1219,6 +1230,7 @@ export class Player {
       } else if (k.toLowerCase() === "l") this.goLive();
       else if (k.toLowerCase() === "m") this.toggleMute();
       else if (k.toLowerCase() === "f") this.toggleFullscreen();
+      else if (k.toLowerCase() === "e") this.toggleSide();
       else if (k === "[" || k === "]") {
         if (this.mode !== "cont") return;
         const i = SPEEDS.indexOf(this.speed);
@@ -1486,7 +1498,7 @@ export class Player {
       el.list._k = key;
       el.list._ev = this.events;
       el.list._cur = undefined;
-      setText(el.listHead, `${tlView ? "Events" : "Clips"} · ${dayLabel(this.day)}${this.events.length ? ` · ${this.events.length}` : ""}`);
+      setText(el.listTitle, `${tlView ? "Events" : "Clips"} · ${dayLabel(this.day)}${this.events.length ? ` · ${this.events.length}` : ""}`);
       // Clips in time order (live comes after the last); a 24/7 camera's events newest first.
       const list = tlView ? [...this.events].reverse() : this.events;
       if (!list.length) {
