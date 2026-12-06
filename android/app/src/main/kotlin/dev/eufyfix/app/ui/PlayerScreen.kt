@@ -246,10 +246,9 @@ fun PlayerScreen(
                         .windowInsetsPadding(WindowInsets.displayCutout).padding(start = 8.dp, end = 8.dp, top = 18.dp, bottom = 10.dp),
                 )
                 if (live && chrome && ctl.device?.hasPtz == true) {
-                    // Open by default where there's room for it beside the picture; on a phone it folds into one
-                    // button so it doesn't sit over a third of the view. Above the strip (or the clip list).
-                    val roomy = boxW >= 600.dp && boxH >= 520.dp
-                    var ptzOpen by rememberSaveable(roomy) { mutableStateOf(roomy) }
+                    // Folded into one button to start with (tap it to open the pad), sitting just above the strip (or
+                    // the clip list).
+                    var ptzOpen by rememberSaveable { mutableStateOf(false) }
                     // Its right edge just inside the picture's (not the screen's: unfolded, the picture is narrower),
                     // above the timeline strip / clip panel.
                     val density = androidx.compose.ui.platform.LocalDensity.current
@@ -258,7 +257,7 @@ fun PlayerScreen(
                     val lift = if (below) panelH else if (side) 0.dp else stripH
                     Box(
                         Modifier.align(Alignment.BottomEnd).padding(bottom = lift).windowInsetsPadding(WindowInsets.displayCutout)
-                            .padding(end = gapRight + 10.dp, bottom = 14.dp).fadeUnderCrosshair(),
+                            .padding(end = gapRight + 10.dp, bottom = 4.dp).fadeUnderCrosshair(),
                     ) {
                         androidx.compose.animation.AnimatedContent(
                             ptzOpen, label = "ptz",
