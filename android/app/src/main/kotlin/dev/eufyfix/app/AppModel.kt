@@ -123,6 +123,12 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // (Declared before init: showCached() in init fills it.)
+    private val continuous = androidx.compose.runtime.mutableStateMapOf<String, Boolean>()
+    private var probeJob: Job? = null
+    /** A player is open (the 24/7 probe waits: range answers aren't tagged by camera, so queries must not overlap). */
+    @Volatile var playerOpen = false
+
     init {
         runCatching { connectivity?.registerDefaultNetworkCallback(networkCallback) }
         showCached()
@@ -167,10 +173,6 @@ class AppModel(app: Application) : AndroidViewModel(app) {
      * HomeBase: whether it holds any 24/7 footage for the camera (probed once a day, and whenever a player loads a
      * day's ranges). Compose state, so cards and the player follow when it's learned.
      */
-    private val continuous = androidx.compose.runtime.mutableStateMapOf<String, Boolean>()
-    private var probeJob: Job? = null
-    /** A player is open (the 24/7 probe waits: range answers aren't tagged by camera, so queries must not overlap). */
-    @Volatile var playerOpen = false
 
     /** Whether a camera records 24/7 (false while unknown). */
     fun recordsContinuously(sn: String): Boolean = continuous[sn] ?: false
