@@ -112,7 +112,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     /** Timeline zoom: seconds shown across its width (the playhead sits in the middle). */
     var span by mutableStateOf(3 * 3600f)
     /** Clips: play the next one when one ends. */
-    var autoNext by mutableStateOf(model.settings.autoNextClip)
+    var loopClips by mutableStateOf(model.settings.loopClips)
         private set
 
     /** The camera records 24/7 (see AppModel.recordsContinuously). */
@@ -863,9 +863,9 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         else togglePlay()
     }
 
-    fun toggleAutoNext() {
-        autoNext = !autoNext
-        model.settings.autoNextClip = autoNext
+    fun toggleLoop() {
+        loopClips = !loopClips
+        model.settings.loopClips = loopClips
     }
 
     /** How far into the clip the picture on screen is, 0..1 (null when no clip is playing). */
@@ -877,25 +877,19 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         return (into / dur).toFloat().coerceIn(0f, 1f)
     }
 
-    /** Clips: when one ends, the next one of the day plays (after a beat: its last frames are still being shown). */
+    /**
+     * Clips: one that has played to its end stops on its last frame (play starts it again), or, with looping on,
+     * starts again after a beat. It never moves on to another clip or to live by itself.
+     */
     private fun watchClips() = scope.launch {
         player.state.distinctUntilChanged { a, b -> a.phase == b.phase }.collect { st ->
             if (st.phase != StreamPlayer.Phase.ENDED) return@collect
             val c = clip ?: return@collect
-            fun still() = clip?.id == c.id && mode == "clip" && tab == "playback" && !timelineView && !backgrounded && autoNext &&
+            fun still() = clip?.id == c.id && mode == "clip" && tab == "playback" && !backgrounded && loopClips &&
                 player.state.value.phase == StreamPlayer.Phase.ENDED
             if (!still()) return@collect
-            kotlinx.coroutines.delay(900)
-            if (!still()) return@collect
-            val i = events.indexOfFirst { it.id == c.id }
-            if (i < 0) return@collect
-            val next = events.getOrNull(i + 1)
-            when {
-                next != null -> playClip(next)
-                // Today's last clip: carry on with live (its final frame stays until live has a picture).
-                isToday() && canLive -> goLive()
-                else -> Unit // it stays on its final frame
-            }
+            kotlinx.coroutines.delay(600)
+            if (still()) playClip(c)
         }
     }
 

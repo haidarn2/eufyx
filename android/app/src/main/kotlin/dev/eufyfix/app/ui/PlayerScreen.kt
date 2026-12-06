@@ -802,6 +802,8 @@ private fun ThinTimeline(ctl: PlayerController, st: StreamPlayer.State, nowMs: L
         dayKey = ctl.day.toEpochDay(),
         prevLabel = shortDay(ctl.day.minusDays(1)),
         nextLabel = shortDay(ctl.day.plusDays(1)),
+        // Only clips (no 24/7): live, and the events to tap; nothing to scrub through.
+        scrubbable = ctl.timelineView,
     )
 }
 
@@ -831,11 +833,11 @@ private fun MoreMenu(ctl: PlayerController, st: StreamPlayer.State, onAny: () ->
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) { for (sp in listOf(1, 2, 4, 8, 16)) Chip("$sp×", ctl.speed == sp, small = true) { ctl.changeSpeed(sp); onAny() } }
                 }
                 if (!ctl.timelineView) Row(
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable { ctl.toggleAutoNext(); onAny() }.padding(vertical = 2.dp),
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable { ctl.toggleLoop(); onAny() }.padding(vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("Play the next clip automatically", color = C.text, fontSize = 14.sp, modifier = Modifier.weight(1f))
-                    androidx.compose.material3.Switch(ctl.autoNext, onCheckedChange = { ctl.toggleAutoNext(); onAny() })
+                    Text("Loop clips", color = C.text, fontSize = 14.sp, modifier = Modifier.weight(1f))
+                    androidx.compose.material3.Switch(ctl.loopClips, onCheckedChange = { ctl.toggleLoop(); onAny() })
                 }
                 MenuRow("Timeline") {
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {

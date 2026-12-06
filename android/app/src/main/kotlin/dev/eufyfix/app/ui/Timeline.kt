@@ -103,8 +103,15 @@ fun Timeline(
     /** Labels for the days either side, drawn at midnight. */
     prevLabel: String = "",
     nextLabel: String = "",
+    /**
+     * Whether there's footage to scrub through (24/7). Without it (a camera that only records clips), the timeline
+     * just shows where the events are: a tap on one plays it, a pinch zooms, and dragging doesn't move it.
+     */
+    scrubbable: Boolean = true,
 ) {
     val text = rememberTextMeasurer()
+    val scrubNow by rememberUpdatedState(scrubbable)
+    val eventsNow by rememberUpdatedState(events)
     val scope = rememberCoroutineScope()
     val touchSlop = LocalViewConfiguration.current.touchSlop
     val snapPx = with(LocalDensity.current) { 14.dp.toPx() }
@@ -173,7 +180,8 @@ fun Timeline(
                 return
             }
         }
-        val s = sec.toInt().coerceIn(0, DAY - 1)
+        // Seconds of the day shown; below 0 is the day before, past a day the day after (the controller switches day).
+        val s = kotlin.math.floor(sec).toInt().coerceIn(-DAY, 2 * DAY - 1)
         target = s
         targetAt = System.currentTimeMillis()
         if (sentSec?.let { abs(it - s) <= 1 } == true) return
@@ -221,6 +229,33 @@ fun Timeline(
                 val down = awaitFirstDown(requireUnconsumed = false)
                 // Starting in a back-gesture strip (the timeline runs to the screen's edge): leave it to the system.
                 if (edges.inEdge(down.position.x)) return@awaitEachGesture
+                if (!scrubNow) {
+                    // Clips only: nothing to scrub through. A tap on an event plays it; a pinch zooms.
+                    var pinchedOnly = false
+                    var travel = 0f
+                    do {
+                        val ev = awaitPointerEvent()
+                        val pressed = ev.changes.filter { it.pressed }
+                        if (pressed.isEmpty()) break
+                        if (pressed.size >= 2) {
+                            pinchedOnly = true
+                            val z = ev.calculateZoom()
+                            if (z != 1f) onSpan((spanNow / z).coerceIn(MIN_SPAN, DAY.toFloat()))
+                            ev.changes.forEach { it.consume() }
+                        } else {
+                            val c = pressed[0]
+                            travel += abs(c.position.x - c.previousPosition.x) + abs(c.position.y - c.previousPosition.y)
+                        }
+                    } while (true)
+                    if (!pinchedOnly && travel <= touchSlop) {
+                        val sec = center + (down.position.x - widthPx / 2) / widthPx * spanNow
+                        val tol = snapPx / widthPx * spanNow
+                        eventsNow.filter { sec >= it.startSec - tol && sec <= it.endSec + tol }
+                            .minByOrNull { abs((it.startSec + it.endSec) / 2f - sec) }
+                            ?.let { seek(it.startSec) }
+                    }
+                    return@awaitEachGesture
+                }
                 motion?.cancel()
                 val gesture = ++gestures
                 touching = true
