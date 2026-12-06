@@ -131,7 +131,7 @@ class MainActivity : ComponentActivity() {
                                     "events" -> {
                                         model.eventsCamera = sn
                                         // From the top of today (even if the feed was scrolled back to older days).
-                                        model.loadEvents(java.time.LocalDate.now())
+                                        model.loadEvents(dev.eufyfix.core.api.HomeTime.today())
                                         tab = "events"
                                     }
                                     else -> screen = Screen.Player(sn, t, ev)
@@ -170,7 +170,7 @@ class MainActivity : ComponentActivity() {
                                     "homebase" -> s.sn.let { cam -> model.home.value.cameras.firstOrNull { it.sn == cam }?.stationSn }?.let { screen = Screen.HomeBase(it) }
                                     "events" -> {
                                         model.eventsCamera = s.sn
-                                        model.loadEvents(java.time.LocalDate.now())
+                                        model.loadEvents(dev.eufyfix.core.api.HomeTime.today())
                                         tab = "events"
                                         screen = Screen.Home
                                     }

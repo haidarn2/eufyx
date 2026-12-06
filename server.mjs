@@ -761,7 +761,7 @@ function json(res, status, value) {
   res.end(JSON.stringify(value, jsonReplacer));
 }
 
-async function serveStatic(res, urlPath) {
+async function serveStatic(req, res, urlPath) {
   let rel;
   try {
     rel = urlPath === "/" ? "index.html" : decodeURIComponent(urlPath).replace(/^\/+/, "");
@@ -770,13 +770,22 @@ async function serveStatic(res, urlPath) {
   }
   const file = path.resolve(PUBLIC, rel);
   if (!file.startsWith(PUBLIC + path.sep)) throw httpError(403, "forbidden");
+  let data, st;
   try {
-    const data = await readFile(file);
-    res.writeHead(200, { "content-type": MIME[path.extname(file)] ?? "application/octet-stream" });
-    res.end(data);
+    st = statSync(file);
+    data = await readFile(file);
   } catch {
     throw httpError(404, "not found");
   }
+  // Always revalidate (no-cache + ETag): without it the browser kept running an old player.js after an update.
+  const etag = `"${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}"`;
+  const headers = { "content-type": MIME[path.extname(file)] ?? "application/octet-stream", "cache-control": "no-cache", etag };
+  if (req.headers["if-none-match"] === etag) {
+    res.writeHead(304, headers);
+    return res.end();
+  }
+  res.writeHead(200, headers);
+  res.end(data);
 }
 
 const server = http.createServer(async (req, res) => {
@@ -970,7 +979,7 @@ const server = http.createServer(async (req, res) => {
 
     if (p.startsWith("/api/")) throw httpError(404, "unknown endpoint");
     if (req.method !== "GET") throw httpError(405, "method not allowed");
-    return await serveStatic(res, p);
+    return await serveStatic(req, res, p);
   } catch (e) {
     // The token was rejected (expired, or another client signed in as the same device): show the login
     // form instead of reporting "ok" while every call fails.

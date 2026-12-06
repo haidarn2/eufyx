@@ -714,6 +714,9 @@ export class Player {
     if (nextEvent) return this.playEvent(nextEvent);
     // Nothing recorded after it today: what comes next is live.
     if (this.isToday() && this.canLive) return this.goLive();
+    // Nothing more this day (the camera was off until after midnight): on to the next recording, on a later day
+    // (its own seekNear from midnight carries on forward, to live at the latest), never back to before the gap.
+    if (!this.isToday()) return this.crossDay(DAY);
     if (this.ranges.length) return this.seekTo(Math.max(this.ranges.at(-1)[0], this.ranges.at(-1)[1] - 10));
     if (this.events.length) return this.playEvent(this.events.at(-1));
     this.message = `Nothing recorded at ${clock12(sec)}.`;

@@ -15,7 +15,7 @@ fun clock12(sec: Int, seconds: Boolean = false): String {
 }
 
 fun dayLabel(day: LocalDate): String {
-    val today = LocalDate.now()
+    val today = dev.eufyfix.core.api.HomeTime.today()
     return when (day) {
         today -> "Today"
         today.minusDays(1) -> "Yesterday"
@@ -29,7 +29,7 @@ fun whenLabel(stamp: String?): String {
     val day = runCatching { LocalDate.parse(stamp.substring(0, 10)) }.getOrNull() ?: return ""
     val sec = stamp.substring(11, 13).toInt() * 3600 + stamp.substring(14, 16).toInt() * 60
     val t = clock12(sec)
-    val today = LocalDate.now()
+    val today = dev.eufyfix.core.api.HomeTime.today()
     return when (day) {
         today -> "today, $t"
         today.minusDays(1) -> "yesterday, $t"

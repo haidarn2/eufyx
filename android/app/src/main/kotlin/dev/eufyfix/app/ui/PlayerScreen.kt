@@ -342,7 +342,7 @@ private fun PlayerStrip(
                 if (!ctl.isToday()) SmallIcon(Ic.right, "Next day", small = true) {
                     val next = ctl.day.plusDays(1)
                     // Back to today: its right end, live.
-                    if (next == java.time.LocalDate.now() && ctl.canLive) ctl.goLive() else ctl.setDay(next, auto = "latest")
+                    if (next == dev.eufyfix.core.api.HomeTime.today() && ctl.canLive) ctl.goLive() else ctl.setDay(next, auto = "latest")
                 }
                 if (ctl.loading) CircularProgressIndicator(Modifier.padding(start = 8.dp).size(12.dp), strokeWidth = 2.dp, color = Color.White)
             }
@@ -825,7 +825,7 @@ private fun ThinTimeline(ctl: PlayerController, st: StreamPlayer.State, nowMs: L
 
 /** "Today", "Yesterday", "Thu, Dec 4": a day's name at a midnight on the timeline. */
 private fun shortDay(d: java.time.LocalDate): String {
-    val today = java.time.LocalDate.now()
+    val today = dev.eufyfix.core.api.HomeTime.today()
     return when (d) {
         today -> "Today"
         today.minusDays(1) -> "Yesterday"

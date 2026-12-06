@@ -188,7 +188,7 @@ fun EventsScreen(model: AppModel, onPlay: (RecordedEvent) -> Unit) {
                 Spacer(Modifier.width(8.dp))
                 Text(dayTitle(topDay), color = C.text, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, maxLines = 1)
             }
-            val canNext = topDay < LocalDate.now()
+            val canNext = topDay < dev.eufyfix.core.api.HomeTime.today()
             IconButton(onClick = { if (canNext) goTo(topDay.plusDays(1)) }, enabled = canNext) {
                 Icon(Ic.right, "Next day", tint = if (canNext) C.text else C.line, modifier = Modifier.size(20.dp))
             }
@@ -299,8 +299,8 @@ fun EventsScreen(model: AppModel, onPlay: (RecordedEvent) -> Unit) {
             initialSelectedDateMillis = topDay.atStartOfDay(zone).toInstant().toEpochMilli(),
             initialDisplayMode = if (tall) androidx.compose.material3.DisplayMode.Picker else androidx.compose.material3.DisplayMode.Input,
             selectableDates = object : SelectableDates {
-                override fun isSelectableDate(utcTimeMillis: Long) = Instant.ofEpochMilli(utcTimeMillis).atZone(zone).toLocalDate() <= LocalDate.now()
-                override fun isSelectableYear(year: Int) = year <= LocalDate.now().year
+                override fun isSelectableDate(utcTimeMillis: Long) = Instant.ofEpochMilli(utcTimeMillis).atZone(zone).toLocalDate() <= dev.eufyfix.core.api.HomeTime.today()
+                override fun isSelectableYear(year: Int) = year <= dev.eufyfix.core.api.HomeTime.today().year
             },
         )
         DatePickerDialog(
@@ -404,7 +404,7 @@ private fun FeedNote(text: String, action: String, onAction: () -> Unit) {
 }
 
 private fun shortDate(d: LocalDate): String =
-    d.format(java.time.format.DateTimeFormatter.ofPattern(if (d.year == LocalDate.now().year) "MMM d" else "MMM d, yyyy", java.util.Locale.getDefault()))
+    d.format(java.time.format.DateTimeFormatter.ofPattern(if (d.year == dev.eufyfix.core.api.HomeTime.today().year) "MMM d" else "MMM d, yyyy", java.util.Locale.getDefault()))
 
 @Composable
 private fun FilterChip(label: String, selected: Boolean, icon: String? = null, dropdown: Boolean = false, onClick: () -> Unit) {

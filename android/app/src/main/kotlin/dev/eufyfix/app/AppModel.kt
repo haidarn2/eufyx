@@ -61,7 +61,7 @@ data class EventsDay(
  * start day), so the page knows to go back to the top.
  */
 data class EventsState(
-    val start: LocalDate = LocalDate.now(),
+    val start: LocalDate = dev.eufyfix.core.api.HomeTime.today(),
     val days: List<EventsDay> = emptyList(),
     /** The feed holds [EVENTS_MAX_DAYS] days; no more are added (the page offers to continue from an older day). */
     val end: Boolean = false,
@@ -157,7 +157,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
             while (isActive) {
                 delay(120_000)
                 val ev = _events.value
-                if (foreground && eventsWatched && (ev.start == LocalDate.now() || ev.followsToday)) loadEvents()
+                if (foreground && eventsWatched && (ev.start == dev.eufyfix.core.api.HomeTime.today() || ev.followsToday)) loadEvents()
             }
         }
         viewModelScope.launch(Dispatchers.IO) { trimEventPictures() }
@@ -243,6 +243,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     /** Draw the home screen as last seen (devices + pictures from disk) while the live data loads. */
     private fun showCached() {
         val devices = cache.devices() ?: return
+        dev.eufyfix.core.api.HomeTime.setFrom(devices) // the house's clock before anything works out a day
         val sorted = devices.sortedBy { it.name.lowercase() }
         _home.update { it.copy(cameras = sorted.filter { d -> d.kind == DeviceKind.CAMERA }, others = sorted.filter { d -> d.kind != DeviceKind.CAMERA }) }
         applyContinuous(sorted.filter { it.kind == DeviceKind.CAMERA })
@@ -510,7 +511,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
      * move it on to today after midnight.
      */
     fun loadEvents(day: LocalDate? = null) {
-        val now = LocalDate.now()
+        val now = dev.eufyfix.core.api.HomeTime.today()
         val st = _events.value
         if (day == null && st.days.isNotEmpty() && !(st.followsToday && st.start != now)) {
             retryEventsDay(st.start)

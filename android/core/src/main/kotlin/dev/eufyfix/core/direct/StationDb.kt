@@ -1,5 +1,6 @@
 package dev.eufyfix.core.direct
 
+import dev.eufyfix.core.api.HomeTime
 import dev.eufyfix.core.api.Picture
 import dev.eufyfix.core.api.RecordedEvent
 import kotlinx.coroutines.async
@@ -69,7 +70,7 @@ internal class StationDb(private val backend: DirectBackend) {
     suspend fun stationDay(sn: String, day: String, fresh: Boolean = false): Pair<List<JsonElement>, List<JsonElement>> {
         val stationSn = backend.info(sn).stationSn
         val key = "$stationSn|$day"
-        val today = day == java.time.LocalDate.now().format(java.time.format.DateTimeFormatter.BASIC_ISO_DATE)
+        val today = day == HomeTime.today().format(java.time.format.DateTimeFormatter.BASIC_ISO_DATE)
         val maxAge = if (today) 30_000 else 600_000
         dayCache[key]?.let { if (!fresh && System.currentTimeMillis() - it.at < maxAge) return it.rows to it.crops }
         val d = shared("day|$key|$fresh") { readDay(sn, stationSn, key, day, fresh, maxAge) }
@@ -143,8 +144,8 @@ internal class StationDb(private val backend: DirectBackend) {
                 val start = r["start_time"].str!!
                 // Still recording (no end time yet): listed up to now, so it can be played while it's written,
                 // as the eufy app does from a notification.
-                val end = if (finished(r)) r["end_time"].str!! else java.time.LocalDateTime.now().format(STAMP)
-                RecordedEvent(id, sn, start, end, secOfDay(start), endSec(start, end), detectionTypes(detected[id] ?: 0))
+                val end = if (finished(r)) r["end_time"].str!! else HomeTime.now().format(STAMP)
+                RecordedEvent(id, sn, start, end, elapsedSec(ymd, start), elapsedEndSec(ymd, start, end), detectionTypes(detected[id] ?: 0))
             }
             .distinctBy { it.id }
             .sortedBy { it.start }
@@ -241,7 +242,7 @@ internal class StationDb(private val backend: DirectBackend) {
         /** A row without an end time that started in the last 10 minutes: a recording under way (older ones never finished). */
         private fun inProgress(start: String): Boolean = runCatching {
             val t = java.time.LocalDateTime.parse(start.trim().replace('T', ' ').take(19), STAMP)
-            val age = java.time.Duration.between(t, java.time.LocalDateTime.now()).seconds
+            val age = java.time.Duration.between(t, HomeTime.now()).seconds
             age in -60..600
         }.getOrDefault(false)
 
@@ -253,6 +254,27 @@ internal class StationDb(private val backend: DirectBackend) {
                 java.time.temporal.ChronoUnit.DAYS.between(java.time.LocalDate.parse(start.trim().take(10)), java.time.LocalDate.parse(end.trim().take(10)))
             }.getOrDefault(0L)
             e += (days * 86_400).toInt()
+            return maxOf(e, s)
+        }
+
+        /**
+         * Seconds from the house's midnight starting `ymd` to the house wall-clock time `stamp`, i.e. on the same
+         * scale as the 24/7 ranges (epoch − midnight). The same as [secOfDay] except on a daylight-saving change day,
+         * where the hour after the change is an hour off on the wall clock.
+         */
+        fun elapsedSec(ymd: String, stamp: String): Int = runCatching {
+            val day = java.time.LocalDate.parse(ymd, java.time.format.DateTimeFormatter.BASIC_ISO_DATE)
+            val t = java.time.LocalDateTime.parse(stamp.trim().replace('T', ' ').take(19), STAMP)
+            (HomeTime.epoch(t) - HomeTime.dayStart(day)).toInt()
+        }.getOrElse { secOfDay(stamp) }
+
+        /** [endSec] on the [elapsedSec] scale (never before the start). */
+        fun elapsedEndSec(ymd: String, start: String, end: String): Int {
+            val s = elapsedSec(ymd, start)
+            val e = runCatching {
+                java.time.LocalDateTime.parse(end.trim().replace('T', ' ').take(19), STAMP)
+                elapsedSec(ymd, end)
+            }.getOrElse { s + (endSec(start, end) - secOfDay(start)) }
             return maxOf(e, s)
         }
 

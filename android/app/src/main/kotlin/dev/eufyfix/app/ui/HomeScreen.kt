@@ -549,4 +549,4 @@ private fun DeviceTile(d: Device, onClick: (() -> Unit)? = null) {
 }
 
 @Suppress("unused")
-private fun today() = LocalDate.now()
+private fun today() = dev.eufyfix.core.api.HomeTime.today()

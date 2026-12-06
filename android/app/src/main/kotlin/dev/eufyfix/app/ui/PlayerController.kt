@@ -87,7 +87,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         private set
 
     // ---- playback state ----
-    var day: LocalDate by mutableStateOf(LocalDate.now())
+    var day: LocalDate by mutableStateOf(dev.eufyfix.core.api.HomeTime.today())
         private set
     var ranges by mutableStateOf<List<Pair<Int, Int>>>(emptyList())
         private set
@@ -127,9 +127,10 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     private var autoplay: Any? = null // true | "latest" | event id
     private var loadJob: Job? = null
 
-    private val zone = ZoneId.systemDefault()
+    // The house's clock, not the phone's: recordings are filed by the HomeBase's days (see HomeTime).
+    private val zone: ZoneId get() = dev.eufyfix.core.api.HomeTime.zone
     fun dayStartSec(d: LocalDate = day) = d.atStartOfDay(zone).toEpochSecond()
-    fun isToday() = day == LocalDate.now()
+    fun isToday() = day == dev.eufyfix.core.api.HomeTime.today()
     fun covered(sec: Int) = ranges.any { sec >= it.first && sec < it.second }
     /** Now, in seconds since the shown day's midnight. */
     fun nowSec(nowMs: Long = System.currentTimeMillis()) = ((nowMs / 1000) - dayStartSec()).toInt()
@@ -364,7 +365,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
 
     /** `afterPicture`: live is starting: let it have the link to itself until its first picture (or a few seconds). */
     private fun showToday(afterPicture: Boolean = false) {
-        val today = LocalDate.now()
+        val today = dev.eufyfix.core.api.HomeTime.today()
         if (day == today && loadedDay == today) return
         todayJob?.cancel()
         day = today
@@ -528,7 +529,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         resumeAt = null
         tab = "playback"
         message = null
-        day = event?.let { runCatching { LocalDate.parse(it.start.take(10)) }.getOrNull() } ?: LocalDate.now()
+        day = event?.let { runCatching { LocalDate.parse(it.start.take(10)) }.getOrNull() } ?: dev.eufyfix.core.api.HomeTime.today()
         autoplay = event?.id ?: true
         span = if (event != null) 1800f else 3 * 3600f
         loadDay()
@@ -550,7 +551,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     }
 
     fun setDay(d: LocalDate, auto: Any? = null) {
-        if (d > LocalDate.now()) return
+        if (d > dev.eufyfix.core.api.HomeTime.today()) return
         stopPlayback()
         resumeAt = null
         tab = "playback"
@@ -579,7 +580,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
                 val ev = orEmpty { model.backend.events(sn, p.toString()) }
                 if (day == d) prevDay = DaySpan(rg, ev)
             }
-            if (nextDay == null && d < LocalDate.now()) {
+            if (nextDay == null && d < dev.eufyfix.core.api.HomeTime.today()) {
                 val n = d.plusDays(1)
                 val rg = orEmpty { rangesOf(n) }
                 val ev = orEmpty { model.backend.events(sn, n.toString()) }
@@ -595,7 +596,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     private fun crossDay(sec: Int) {
         val forward = sec >= DAY
         val d = if (forward) day.plusDays(1) else day.minusDays(1)
-        if (d > LocalDate.now()) return
+        if (d > dev.eufyfix.core.api.HomeTime.today()) return
         val at = if (forward) sec - DAY else sec + DAY
         val cur = DaySpan(ranges, events)
         val adj = if (forward) nextDay else prevDay
@@ -712,7 +713,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
 
     private fun findLatestDay() = scope.launch {
         for (i in 1..14) {
-            val d = LocalDate.now().minusDays(i.toLong())
+            val d = dev.eufyfix.core.api.HomeTime.today().minusDays(i.toLong())
             val ev = runCatching { model.backend.events(sn, d.toString()) }.getOrNull() ?: continue
             if (tab != "playback") return@launch
             if (ev.isNotEmpty()) {
@@ -840,6 +841,10 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
             nextEvent != null -> playEvent(nextEvent)
             // Nothing recorded after it today: what comes next is live.
             isToday() && canLive -> goLive()
+            // Nothing more this day (the camera was off until after midnight): on to the next recording, on a later
+            // day (its own seekNear from midnight carries on forward, to live at the latest). Never back to before
+            // the gap: that played a time nowhere near where the timeline was left.
+            !isToday() -> crossDay(DAY)
             ranges.isNotEmpty() -> seekTo(maxOf(ranges.last().first, ranges.last().second - 10))
             events.isNotEmpty() -> playEvent(events.last())
             else -> message = "Nothing recorded at ${clock12(sec)}."
@@ -1042,7 +1047,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
             kotlinx.coroutines.delay(15_000)
             tick++
             if (backgrounded || loading) continue
-            if (tab == "live" && day != LocalDate.now()) { showToday(); continue }
+            if (tab == "live" && day != dev.eufyfix.core.api.HomeTime.today()) { showToday(); continue }
             if (!isToday()) continue
             val d = day
             if (continuous || ranges.isNotEmpty()) refreshRanges()

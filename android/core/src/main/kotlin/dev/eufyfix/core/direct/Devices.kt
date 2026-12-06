@@ -75,7 +75,8 @@ internal object DeviceMapper {
         // "power": the card's on/off switch is offered (see Control.powerWire).
         val caps = if (kind == DeviceKind.CAMERA && Control.powerWire(model, station != sn, raw["device_type"].int) != null) specCaps + "power" else specCaps
         val name = raw["device_name"].str?.takeIf { it.isNotEmpty() } ?: raw["device_alias_name"].str?.takeIf { it.isNotEmpty() } ?: sn
-        val props = Properties.resolve(model, params)
+        // The house's clock (a POSIX rule, e.g. "EST5EDT,M3.2.0,M11.1.0|…"): see HomeTime.
+        val props = Properties.resolve(model, params) + ("timeZone" to raw["time_zone"].str?.takeIf { it.isNotBlank() })
         val dev = Device(
             sn = sn, name = name, model = model, kind = kind, stationSn = station,
             channel = channel, capabilities = caps, props = props,

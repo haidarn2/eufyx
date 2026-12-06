@@ -30,6 +30,8 @@ data class Device(
             else -> CameraState.ON
         }
     val hasPtz: Boolean get() = "ptz" in capabilities
+    /** The HomeBase's time-zone rule (POSIX TZ), when the cloud record has one. */
+    val timeZone: String? get() = props["timeZone"] as? String
     /** The camera can be switched on/off from the app (`setProperty(sn, "enabled", Boolean)`). */
     val canSwitchPower: Boolean get() = "power" in capabilities
 }

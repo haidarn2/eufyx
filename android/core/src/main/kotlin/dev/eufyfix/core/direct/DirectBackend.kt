@@ -99,6 +99,7 @@ class DirectBackend(
             if (!refresh && infos.isNotEmpty()) return@withLockCompat infos
             DeviceMapper.load(cloud).also { list ->
                 infos = list; fetchedAt = System.currentTimeMillis()
+                dev.eufyfix.core.api.HomeTime.setFrom(list.map { it.device })
                 // Have each HomeBase's DSK key ready, so connecting from outside the LAN doesn't wait on it.
                 // (Only stations: the cloud has keys for those, not for the cameras on them.)
                 val stationSns = list.mapNotNull { it.stationSn }.toSet()
