@@ -74,7 +74,8 @@ internal class P2PSession(
     private val p2pDid: String,
     private val localAddress: String?,
     val adminUserId: String,
-    private val resolveCipher: (suspend (Int) -> CipherKeys?)?,
+    /** The cloud's keys for a cipher id; `fresh` = the ones held didn't open the station's envelope, ask again. */
+    private val resolveCipher: (suspend (cipherId: Int, fresh: Boolean) -> CipherKeys?)?,
     internal val log: (String) -> Unit = {},
     val label: String = stationSn.takeLast(4),
     private val broadcast: Boolean = true,
@@ -180,6 +181,8 @@ internal class P2PSession(
         // No LAN to try (e.g. on mobile data): no reason to give it a head start.
         cloudStartNs = System.nanoTime() + if (!NetworkBinder.cellular() && hasLanAddress()) CLOUD_DELAY_NS else 0L
         var soTimeoutMs = 20
+        // The first lookup now, not after the first receive timeout.
+        try { nextTimersNs = System.nanoTime() + 10_000_000L; timers(System.nanoTime()) } catch (_: Exception) {}
         try {
             while (!closed.get()) {
                 // Connected and nothing to retransmit or reorder: the next timer is the 5 s ping, so wake 5x a
@@ -229,20 +232,32 @@ internal class P2PSession(
             if (now > connectDeadlineNs) close("not reachable within 45 s (${lookupProgress()})")
             return
         }
+        // The LAN shortcut wasn't taken up (nothing of ours acknowledged): do the standard handshake instead.
+        if (fastPending && now - fastAtNs > FAST_CONFIRM_NS) {
+            fastPending = false
+            log("[p2p $label] the quick LAN handshake got no answer: falling back to CHECK_CAM")
+            peer = null
+            path = null
+            nextLookupNs = now + 100_000_000L
+            beginCheckCam(p)
+            return
+        }
         if (now >= nextPingNs) {
             nextPingNs = now + 5_000_000_000L
             pingSentNs = now
             sendTo(p, P2PWire.frameMessage(P2PWire.PING, lastPongData))
         }
-        // Retransmit our unacknowledged commands every 150 ms, for up to 3 s.
+        // Retransmit our unacknowledged commands every 150 ms, for up to 3 s. (Right after the LAN shortcut the
+        // station takes 60–120 ms to start listening and misses what came before: sooner then, until it answers.)
         val ms = System.currentTimeMillis()
+        val resendMs = if (fastPending) 30 else 150
         val resend = ArrayList<ByteArray>()
         synchronized(sendLock) {
             val it = unacked.entries.iterator()
             while (it.hasNext()) {
                 val (_, u) = it.next()
                 if (ms - u.first > 3_000) { it.remove(); continue }
-                if (ms - u.last >= 150) { u.last = ms; resend += u.datagram }
+                if (ms - u.last >= resendMs) { u.last = ms; resend += u.datagram }
             }
         }
         for (d in resend) sendTo(p, d)
@@ -252,11 +267,42 @@ internal class P2PSession(
     private fun sendLookups() {
         val payload = byteArrayOf(0, 0)
         val msg = P2PWire.frameMessage(P2PWire.LOCAL_LOOKUP, payload)
-        if (broadcast) sendTo(InetSocketAddress("255.255.255.255", P2PWire.LOCAL_LOOKUP_PORT), msg)
+        if (broadcast) {
+            sendTo(InetSocketAddress("255.255.255.255", P2PWire.LOCAL_LOOKUP_PORT), msg)
+            // Each interface's own broadcast address too: the limited broadcast doesn't leave every host (a
+            // multi-homed PC), and the address the cloud has for the station can be stale.
+            for (a in subnetBroadcasts) sendTo(InetSocketAddress(a, P2PWire.LOCAL_LOOKUP_PORT), msg)
+        }
         localAddress?.let {
             sendTo(InetSocketAddress(it, P2PWire.LOCAL_LOOKUP_PORT), msg)
         }
         sendCloudLookups(System.nanoTime())
+    }
+
+    private val subnetBroadcasts: List<InetAddress> by lazy {
+        if (NetworkBinder.cellular()) emptyList() else try {
+            java.net.NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+                .filter { it.isUp && !it.isLoopback }
+                .flatMap { ni -> ni.interfaceAddresses.mapNotNull { ia -> ia.broadcast?.takeIf { ia.address is java.net.Inet4Address && ia.address.isSiteLocalAddress } } }
+                .distinct().take(4)
+        } catch (_: Exception) { emptyList() }
+    }
+
+    // ---- the LAN shortcut (pump thread only) ----
+    // A station answers CHECK_CAM with ~270 ms of NAT punching (51 packets, 5 ms apart) before its CAM_ID. On a LAN
+    // there's nothing to punch: answering its lookup reply with P2P_RDY opens the session at once (measured on a
+    // HomeBase 3: the first command is answered ~250 ms sooner). The station sends no CAM_ID then, so the session
+    // counts as connected right away and is confirmed by the first ACK or DATA; without one, CHECK_CAM as before.
+    private var fastTried = false
+    private var fastPending = false
+    private var fastAtNs = 0L
+
+    private fun beginFast(addr: InetSocketAddress) {
+        fastTried = true
+        fastPending = true
+        fastAtNs = System.nanoTime()
+        sendTo(addr, P2PWire.frameMessage(P2PWire.P2P_RDY, P2PWire.checkCamPayload(p2pDid)))
+        onConnected(addr)
     }
 
     // ---- remote: cloud lookup, NAT punching, relay (pump thread only) ----
@@ -453,9 +499,16 @@ internal class P2PSession(
         if (DEBUG_P2P && p == null) log("[p2p $label] <<< ${from.hostAddress}:$port type=${"%02x".format(type)} len=$len")
         val fromPeer = p != null && p.address == from && p.port == port
         if (fromPeer && (type == P2PWire.R_PONG || type == P2PWire.R_ACK)) lastPeerAnswerNs = System.nanoTime()
+        if (fromPeer && fastPending && (type == P2PWire.R_ACK || type == P2PWire.R_DATA)) fastPending = false
         when (type) {
-            P2PWire.R_LOCAL_LOOKUP_RESP -> if (p == null) beginCheckCam(InetSocketAddress(from, port))
-            P2PWire.R_CAM_ID -> if (p == null) onConnected(InetSocketAddress(from, port))
+            P2PWire.R_LOCAL_LOOKUP_RESP -> if (p == null) {
+                val addr = InetSocketAddress(from, port)
+                // Only for this station's own answer (it carries its P2P id), from a LAN address, once.
+                val own = len >= 24 && b.copyOfRange(4, 24).contentEquals(didBuf)
+                if (FAST_LAN && !fastTried && own && (from.isSiteLocalAddress || from.isLinkLocalAddress)) beginFast(addr)
+                else beginCheckCam(addr)
+            }
+            P2PWire.R_CAM_ID -> if (p == null) onConnected(InetSocketAddress(from, port)) else if (fromPeer) fastPending = false
             P2PWire.R_PING -> sendTo(InetSocketAddress(from, port), P2PWire.frameMessage(P2PWire.PONG))
             P2PWire.R_PONG -> {
                 lastPongData = if (len > 4) b.copyOfRange(4, len) else null
@@ -706,14 +759,26 @@ internal class P2PSession(
         val gw = data.copyOf()
         scope.launch {
             try {
-                val keys = resolver(cipherId)
-                val ecc = keys?.ecc
+                // The envelope carries an HMAC (bytes 97..129): with it, a key that doesn't fit is noticed here
+                // rather than as a session whose every command is sealed with a wrong key.
+                val hasMac = gw.size - 4 >= 129
+                fun open(ecc: String, verify: Boolean): ByteArray? = try {
+                    if (gw.size >= 4 + 97) Crypto.eciesUnwrap(gw, 4, minOf(129, gw.size - 4), Crypto.ecPrivateFromHex(ecc), verifyHmac = verify) else null
+                } catch (_: Exception) { null }
+                var ecc = resolver(cipherId, false)?.ecc
+                var plain = ecc?.let { open(it, hasMac) }
+                if (plain == null || plain.size < 32) {
+                    // The key held (it may be one kept from an earlier run) didn't open it: ask the cloud again, once;
+                    // and should the cloud's own key not pass the check either, take it unchecked as before.
+                    if (ecc != null) log("[p2p $label] the cipher key held doesn't fit cipher $cipherId: asking the cloud again")
+                    ecc = resolver(cipherId, true)?.ecc
+                    plain = ecc?.let { open(it, hasMac) ?: open(it, false) }
+                }
                 if (ecc == null) {
                     log("[p2p $label] no ECC key for cipher $cipherId")
                     level2Signal.complete(false)
                     return@launch
                 }
-                val plain = if (gw.size >= 4 + 97) Crypto.eciesUnwrap(gw, 4, minOf(129, gw.size - 4), Crypto.ecPrivateFromHex(ecc)) else null
                 if (plain == null || plain.size < 32) {
                     log("[p2p $label] level-2 key derivation failed (cipher $cipherId)")
                     level2Signal.complete(false)
@@ -841,9 +906,20 @@ internal class P2PSession(
         val done = CompletableDeferred<List<JsonElement>>()
         val acc = java.io.ByteArrayOutputStream()
         var chunks = 0
-        dbWaiter = { chunk ->
+        dbWaiter = dbWaiter@{ chunk ->
             acc.write(chunk)
             chunks++
+            // A compressed answer (`res_unzip: 0`): a zlib stream, complete once it inflates to its end.
+            if (DatabaseText.looksZlib(acc.toByteArray())) {
+                DatabaseText.inflate(acc.toByteArray())?.let { text ->
+                    when (val r = DatabaseText.firstTableRows(text)) {
+                        is DatabaseText.Rows -> done.complete(r.rows)
+                        is DatabaseText.Refused -> done.completeExceptionally(IllegalStateException("$table refused: ${r.code}"))
+                        null -> {}
+                    }
+                }
+                return@dbWaiter
+            }
             // Re-parsing everything so far on every chunk is quadratic on a big day (and runs on the pump thread):
             // try only when this chunk could close the object, or now and then in case it ends in padding.
             var end = chunk.size - 1
@@ -867,7 +943,7 @@ internal class P2PSession(
             var rows: List<JsonElement>? = null
             while (rows == null && System.currentTimeMillis() < deadline) {
                 rows = withTimeoutOrNull(minOf(500L, maxOf(1L, deadline - System.currentTimeMillis()))) { done.await() }
-                if (rows == null && acc.size() > 0) when (val r = DatabaseText.firstTableRows(String(acc.toByteArray(), Charsets.UTF_8))) {
+                if (rows == null && acc.size() > 0 && !DatabaseText.looksZlib(acc.toByteArray())) when (val r = DatabaseText.firstTableRows(String(acc.toByteArray(), Charsets.UTF_8))) {
                     is DatabaseText.Rows -> rows = r.rows
                     is DatabaseText.Refused -> throw IllegalStateException("$table refused: ${r.code}")
                     null -> {}
@@ -951,6 +1027,10 @@ internal class P2PSession(
         private val DEBUG_P2P = try { System.getenv("EUFY_DEBUG_P2P") != null } catch (_: Exception) { false }
         val GCM_AAD = "eufy security".toByteArray()
         const val LEVEL2_SEQ_BASE = 16909056L
+        /** How long the LAN shortcut waits for the station's first ACK/DATA before falling back to CHECK_CAM. */
+        const val FAST_CONFIRM_NS = 500_000_000L
+        /** EUFY_NO_FAST_LAN=1 turns the LAN shortcut off (for comparing, or a station that minds). */
+        private val FAST_LAN = try { System.getenv("EUFY_NO_FAST_LAN") == null } catch (_: Exception) { true }
         val STATION_TABLE_QUERY = "ff00000087030000".unhex()
     }
 }
@@ -970,6 +1050,30 @@ internal object DatabaseText {
     sealed interface Result
     class Rows(val rows: List<JsonElement>) : Result
     class Refused(val code: Int) : Result
+
+    /** A zlib header (0x78 + a valid flag byte), which no JSON answer starts with. */
+    fun looksZlib(b: ByteArray): Boolean = b.size >= 2 && b[0] == 0x78.toByte() && (((b[0].toInt() and 0xff) shl 8) or (b[1].toInt() and 0xff)) % 31 == 0
+
+    /** The inflated text of a complete zlib stream; null while it's incomplete or when it isn't one. */
+    fun inflate(b: ByteArray): String? {
+        val inf = java.util.zip.Inflater()
+        return try {
+            inf.setInput(b)
+            val out = java.io.ByteArrayOutputStream(b.size * 8)
+            val buf = ByteArray(64 * 1024)
+            while (!inf.finished()) {
+                val n = inf.inflate(buf)
+                if (n == 0 && (inf.needsInput() || inf.needsDictionary())) return null
+                out.write(buf, 0, n)
+                if (out.size() > 64 * 1024 * 1024) return null
+            }
+            String(out.toByteArray(), Charsets.UTF_8)
+        } catch (_: Exception) {
+            null
+        } finally {
+            inf.end()
+        }
+    }
 
     fun firstTableRows(text: String): Result? {
         var start = text.indexOf('{')

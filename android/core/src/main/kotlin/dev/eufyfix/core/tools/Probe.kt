@@ -42,7 +42,7 @@ fun main(args: Array<String>) {
         "connect" -> runBlocking {
             val list = dev.eufyfix.core.direct.DeviceMapper.load(cloud, overlay = false)
             val hb = list.first { it.device.kind == dev.eufyfix.core.api.DeviceKind.HOMEBASE }
-            val stations = dev.eufyfix.core.direct.Stations(cloud) { System.err.println(it) }
+            val stations = dev.eufyfix.core.direct.Stations(cloud, { System.err.println(it) })
             val addr = dev.eufyfix.core.direct.Stations.StationAddr(hb.sn, hb.p2pDid!!, dev.eufyfix.core.direct.DeviceMapper.freshestLanIp(hb.raw), hb.adminUserId!!)
             val t0 = System.currentTimeMillis()
             val s = stations.controlSession(addr)
@@ -73,6 +73,7 @@ fun main(args: Array<String>) {
                 }
             }
         }
+        "research" -> Research.run(args.drop(1), store)
         "auth" -> runBlocking {
             println("resume: ${dev.eufyfix.core.direct.DirectAuth(store).resume()}")
         }

@@ -13,12 +13,22 @@ import java.util.concurrent.ConcurrentHashMap
 internal class Stations(
     private val cloud: EufyCloud,
     private val log: (String) -> Unit,
+    /** Where the cipher keys are kept between runs (encrypted by whoever supplies it); null = memory only. */
+    private val cipherStore: CipherStore? = null,
 ) {
+    /** Keeps the cloud's cipher keys between runs, so the first connect after a start doesn't wait on the cloud (~0.3 s). */
+    interface CipherStore {
+        fun load(): Map<Int, CipherKeys>
+        fun save(all: Map<Int, CipherKeys>)
+    }
+
     private val control = ConcurrentHashMap<String, P2PSession>()
     private val openLocks = ConcurrentHashMap<String, Mutex>()
     /** stationSn → the last failed control connect, reused for [FAILURE_REUSE_MS] instead of retrying at once. */
     private val lastFailure = ConcurrentHashMap<String, Pair<Long, Exception>>()
-    private val cipherCache = ConcurrentHashMap<Int, CipherKeys>()
+    private val cipherCache = ConcurrentHashMap<Int, CipherKeys>().also { m ->
+        runCatching { cipherStore?.load()?.let { m.putAll(it) } }
+    }
     /** stationSn -> how its latest connected session reached it ("LAN" | "direct" | "relay"). */
     private val paths = ConcurrentHashMap<String, String>()
 
@@ -44,15 +54,20 @@ internal class Stations(
     /** `cloud`: how to reach the station from outside the LAN (null = LAN only). */
     class StationAddr(val sn: String, val p2pDid: String, val lanIp: String?, val adminUserId: String, val cloud: CloudLookup? = null)
 
-    private suspend fun cipherKeys(cipherId: Int, adminUserId: String, stationSn: String): CipherKeys? {
-        cipherCache[cipherId]?.let { return it }
+    /** `fresh`: the key held didn't open the station's envelope (a kept one gone stale): drop it and ask the cloud. */
+    private suspend fun cipherKeys(cipherId: Int, adminUserId: String, stationSn: String, fresh: Boolean = false): CipherKeys? {
+        if (!fresh) cipherCache[cipherId]?.let { return it }
         return cipherLock.withLockCompat {
+            if (fresh) cipherCache.remove(cipherId)
             cipherCache[cipherId] ?: run {
                 val list = cloud.ciphers(listOf(cipherId), adminUserId, stationSn)
                 var c = list.firstOrNull { it["cipher_id"].int == cipherId }
                 if (c?.get("ecc_private_key") == null && list.firstOrNull()?.get("ecc_private_key") != null) c = list.first()
                 val keys = c?.let { CipherKeys(it["ecc_private_key"].str, it["private_key"].str) }
-                if (keys != null && (keys.ecc != null || keys.rsa != null)) cipherCache[cipherId] = keys
+                if (keys != null && (keys.ecc != null || keys.rsa != null)) {
+                    cipherCache[cipherId] = keys
+                    runCatching { cipherStore?.save(HashMap(cipherCache)) }
+                }
                 keys
             }
         }
@@ -83,7 +98,7 @@ internal class Stations(
         p2pDid = addr.p2pDid,
         localAddress = addr.lanIp,
         adminUserId = addr.adminUserId,
-        resolveCipher = { id -> cipherKeys(id, addr.adminUserId, addr.sn) },
+        resolveCipher = { id, fresh -> cipherKeys(id, addr.adminUserId, addr.sn, fresh) },
         log = log,
         label = label,
         cloud = addr.cloud,

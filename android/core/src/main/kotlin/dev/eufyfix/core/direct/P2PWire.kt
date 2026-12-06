@@ -13,6 +13,8 @@ internal object P2PWire {
     // Request message types
     val LOCAL_LOOKUP = byteArrayOf(0xF1.toByte(), 0x30)
     val CHECK_CAM = byteArrayOf(0xF1.toByte(), 0x41)
+    /** "Ready" (the station's CAM_ID, sent by us): on a LAN it opens the session without the punch routine. */
+    val P2P_RDY = byteArrayOf(0xF1.toByte(), 0x42)
     val PING = byteArrayOf(0xF1.toByte(), 0xE0.toByte())
     val PONG = byteArrayOf(0xF1.toByte(), 0xE1.toByte())
     val DATA = byteArrayOf(0xF1.toByte(), 0xD0.toByte())
@@ -252,6 +254,7 @@ internal object Cmd {
     const val VIDEO_FRAME = 1300
     const val AUDIO_FRAME = 1301
     const val DOWNLOAD_FINISH = 1304
+    const val DOWNLOAD_CANCEL = 1051
     const val DATABASE = 1306
     const val DATABASE_IMAGE = 1308
     const val SET_PAYLOAD = 1350

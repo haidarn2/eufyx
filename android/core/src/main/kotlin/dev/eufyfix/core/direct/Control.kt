@@ -239,15 +239,34 @@ internal object Control {
 
     private val NV_NAMES = mapOf("off" to 0, "infrared" to 1, "full color" to 2, "fullcolor" to 2, "spotlight" to 2, "color" to 2)
 
+    fun nightVisionValue(value: Any): Int = when (value) {
+        is Number -> value.toInt()
+        is String -> value.toIntOrNull() ?: NV_NAMES[value.lowercase()] ?: throw IllegalArgumentException("unknown night vision mode $value")
+        else -> throw IllegalArgumentException("nightVision takes 0 (off), 1 (infrared) or 2 (full colour)")
+    }
+
+    /**
+     * What the eufy app stores in the cloud after this write (its plugins' `update: {needUpdate, cmd, paramValue}`),
+     * or null when it stores nothing we know of:
+     *  - nightVision by 1277: `{cmd: NIGHT_VISION_TYPE (1277), paramValue: asIntToString(mode)}`;
+     *  - on/off: `{cmd: COMMAND_APP_PRIVACY (6250) | CAMERA_SWITCH (1035), paramValue: "1" off | "0" on}`, the same
+     *    param and value as the wire write ([powerWire]).
+     * The older night vision write (1013, cameras reporting 2002) isn't answered by the station, so nothing is stored.
+     */
+    fun cloudParam(name: String, value: Any, model: String, attached: Boolean, deviceType: Int?, params: Set<Int>): EufyCloud.CloudParam? = when (name) {
+        "nightVision" -> if (params.contains(2002) && !params.contains(NIGHT_VISION_TYPE)) null
+            else EufyCloud.CloudParam(NIGHT_VISION_TYPE, nightVisionValue(value).toString())
+        // On/off: not uploaded for now. The HomeBase reports it to the cloud itself, and the plugins' variants of this
+        // action disagree; enable once the night-vision upload is confirmed on the real account:
+        // "enabled" -> powerWire(model, attached, deviceType)?.let { EufyCloud.CloudParam(it, if (asOn(value)) "0" else "1") }
+        else -> null
+    }
+
     suspend fun setProperty(b: DirectBackend, sn: String, name: String, value: Any) {
         val info = b.info(sn)
         when (name) {
             "nightVision" -> {
-                val nv = when (value) {
-                    is Number -> value.toInt()
-                    is String -> value.toIntOrNull() ?: NV_NAMES[value.lowercase()] ?: throw IllegalArgumentException("unknown night vision mode $value")
-                    else -> throw IllegalArgumentException("nightVision takes 0 (off), 1 (infrared) or 2 (full colour)")
-                }
+                val nv = nightVisionValue(value)
                 val on2002 = info.params.containsKey(2002) && !info.params.containsKey(NIGHT_VISION_TYPE)
                 if (on2002) {
                     require(nv in 0..3) { "nightVision must be 0–3" }

@@ -81,14 +81,10 @@ internal class StationDb(private val backend: DirectBackend) {
         val groups = queued(stationSn) {
             // Another read may have filled it while this one waited its turn.
             dayCache[key]?.let { if (!fresh && System.currentTimeMillis() - it.at < maxAge) return@queued null }
-            backend.controlSession(sn).readDatabase(
-                "history_record_info", ALBUM_QUERY,
-                linkedMapOf(
-                    "count" to DAY_COUNT, "start_date" to day, "end_date" to day, "start_id" to 0, "end_id" to 1, "flag" to 0,
-                    "need_ai" to 1, "res_unzip" to 1, "update_time" to "0", "start_time" to "0", "alarm_id" to "",
-                ),
-                timeoutMs = 30_000,
-            )
+            // need_ai 0: without the face tables (person / face feature / re-id rows: ~430 KiB the day list never
+            // uses; names come from [people]). res_unzip 0: the answer as a zlib stream (19 KiB instead of 300 for
+            // 149 rows). Should the compressed form fail, the second try asks for the plain one.
+            read(sn, "history_record_info", ALBUM_QUERY) { attempt -> dayQuery(day, compressed = attempt == 0) }
         } ?: return dayCache.getValue(key)
         fun table(name: String) = groups.firstOrNull { it["table_name"].str == name }?.get("payload").arr ?: emptyList()
         val d = Day(System.currentTimeMillis(), table("history_record_info"), table("record_crop_picture_info"))
@@ -99,6 +95,29 @@ internal class StationDb(private val backend: DirectBackend) {
     }
 
     /**
+     * One table read with a timeout that fits how long a read takes (0.25–0.55 s on the LAN) and one more try. The
+     * station answers one database read at a time, whoever asks: of two sent together (this app and another client
+     * of the same HomeBase) one gets no answer at all, which used to mean waiting out a 30 s timeout.
+     */
+    private suspend fun read(sn: String, table: String, innerCmd: Int, query: (attempt: Int) -> Any?): List<JsonElement> {
+        var last: Exception? = null
+        for (attempt in 0..1) {
+            val session = backend.controlSession(sn)
+            val timeout = if (session.path == "LAN") READ_TIMEOUT_LAN_MS else READ_TIMEOUT_REMOTE_MS
+            try {
+                return session.readDatabase(table, innerCmd, query(attempt), timeout)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: IllegalStateException) {
+                if (e.message?.contains("refused") == true) throw e
+                last = e
+                if (attempt == 0) backend.log("[db] $table: no answer in $timeout ms, asking once more")
+            }
+        }
+        throw last ?: IllegalStateException("no answer to the $table read")
+    }
+
+    /**
      * The station's face roster (`person_basic_info`, inner cmd 10000 = whole table; SDK `requestFaces`):
      * person id -> name. Auto-named unfamiliar faces ("stranger12") are kept; callers decide how to show them.
      */
@@ -106,14 +125,12 @@ internal class StationDb(private val backend: DirectBackend) {
         val stationSn = backend.info(sn).stationSn
         val rows = shared("people|$stationSn") {
             queued(stationSn) {
-                backend.controlSession(sn).readDatabase(
-                    "person_basic_info", FULL_TABLE,
+                read(sn, "person_basic_info", FULL_TABLE) {
                     linkedMapOf(
                         "count" to 2000, "start_date" to "", "end_date" to "", "start_id" to 0, "end_id" to 1, "flag" to 0,
                         "need_ai" to 1, "res_unzip" to 1, "update_time" to "0", "start_time" to "0", "alarm_id" to "",
-                    ),
-                    timeoutMs = 15_000,
-                )
+                    )
+                }
             }
         }
         val out = LinkedHashMap<String, String>()
@@ -166,7 +183,7 @@ internal class StationDb(private val backend: DirectBackend) {
             hit = shared("thumbs|$stationSn") {
                 queued(stationSn) {
                     thumbPaths[stationSn]?.takeIf { System.currentTimeMillis() - it.first <= 20_000 } ?: run {
-                        val rows = backend.controlSession(sn).readDatabase("history_record_info", EVENT_COUNT_QUERY, emptyMap<String, Any>(), 15_000)
+                        val rows = read(sn, "history_record_info", EVENT_COUNT_QUERY) { emptyMap<String, Any>() }
                         val m = HashMap<String, String>()
                         for (r in rows) {
                             val dsn = r["device_sn"].str ?: continue
@@ -223,6 +240,14 @@ internal class StationDb(private val backend: DirectBackend) {
         const val FULL_TABLE = 10000
         const val EVENT_COUNT_QUERY = 10013
         const val DAY_COUNT = 250
+        const val READ_TIMEOUT_LAN_MS = 4_000L
+        const val READ_TIMEOUT_REMOTE_MS = 10_000L
+
+        /** The event album query for one day (`yyyyMMdd`); see [readDay] for `need_ai` / `res_unzip`. */
+        fun dayQuery(day: String, compressed: Boolean): Map<String, Any?> = linkedMapOf(
+            "count" to DAY_COUNT, "start_date" to day, "end_date" to day, "start_id" to 0, "end_id" to 1, "flag" to 0,
+            "need_ai" to 0, "res_unzip" to (if (compressed) 0 else 1), "update_time" to "0", "start_time" to "0", "alarm_id" to "",
+        )
         val PATH_RE = Regex("^/zx/[a-z0-9_]+/Camera\\d+/\\d{6}/\\d{14}/\\d{14}\\.zxvideo$")
         val THUMB_RE = Regex("^/zx/[a-z0-9_]+/Camera\\d+/\\d{6}/\\d{14}/[A-Za-z0-9_]+\\.jpg$")
 

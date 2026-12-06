@@ -326,6 +326,30 @@ class EufyCloud(
         list?.mapNotNull { it.obj } ?: emptyList()
     }
 
+    /** One setting as eufy's cloud keeps it: the param type and its value as text. */
+    data class CloudParam(val type: Int, val value: String)
+
+    /** What [uploadDevsParams] sends (for showing it without sending it). */
+    class ParamUpload(val host: String, val path: String, val body: Map<String, Any?>)
+
+    fun paramUpload(deviceSn: String, stationSn: String, params: List<CloudParam>) =
+        ParamUpload(securityAppHost(), PARAM_UPLOAD_PATH, paramUploadBody(deviceSn, stationSn, params))
+
+    /**
+     * Store device params in eufy's cloud copy, as the eufy app does after a setting write the device accepted (the
+     * plugins' `update: {needUpdate, cmd, paramValue}`). Without it the cloud keeps the old value and hands it back
+     * to the camera when it next restarts. Endpoint and body are the ones eufy's plugin scripts spell out for their
+     * own cloud-only settings: `{http: {path: "v3/app/upload_devs_params", method: "post", domain: "eufy_security",
+     * body: {device_sn, station_sn, params: [{param_type, param_value}]}}}`, sent like the other security-app calls.
+     *
+     * THIS WRITES TO THE ACCOUNT. Only ever called after a setting change the user made; never from a probe or test.
+     */
+    suspend fun uploadDevsParams(deviceSn: String, stationSn: String, params: List<CloudParam>): Unit = withContext(Dispatchers.IO) {
+        val r = paramUpload(deviceSn, stationSn, params)
+        postSignedBlocking(r.host, r.path, r.body, true)
+        Unit
+    }
+
     // ---------------------------------------------------------------------------------------------
     // Password login (ported for completeness; the backend never runs it by itself)
 
@@ -400,6 +424,15 @@ class EufyCloud(
     }
 
     companion object {
+        const val PARAM_UPLOAD_PATH = "/v3/app/upload_devs_params"
+
+        /** `{device_sn, station_sn, params: [{param_type, param_value}]}`; values are text, as the cloud stores them. */
+        fun paramUploadBody(deviceSn: String, stationSn: String, params: List<CloudParam>): Map<String, Any?> = linkedMapOf(
+            "device_sn" to deviceSn,
+            "station_sn" to stationSn,
+            "params" to params.map { linkedMapOf("param_type" to it.type, "param_value" to it.value) },
+        )
+
         const val APP_VERSION = "6.0.41_26142"
         const val EUFY_MEGA_LOCAL_KEY_HEX = "2500a7d5617812f9d52515b2c8f20a3d"
         const val EUFYLIFE_LOCAL_KEY_HEX = "118c12c81e211149304bd70a0c071d01"

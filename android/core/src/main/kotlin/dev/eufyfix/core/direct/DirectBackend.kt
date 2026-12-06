@@ -30,13 +30,37 @@ import okhttp3.OkHttpClient
  */
 class DirectBackend(
     store: SessionStore,
-    private val log: (String) -> Unit = {},
+    internal val log: (String) -> Unit = {},
     http: OkHttpClient? = null,
     /** Keeps the HomeBases' DSK keys between runs (so a cold start away from home doesn't wait on the cloud). */
     private val remoteKeys: SessionStore? = null,
 ) : EufyBackend {
     val cloud = EufyCloud(store, log, http)
-    internal val stations = Stations(cloud, log)
+
+    /**
+     * The cloud's cipher keys (what a P2P session's level-2 key is opened with), kept in [remoteKeys] under
+     * [CIPHERS_KEY] beside the DSK keys, so the first connect after a start doesn't wait for the cloud. A kept key that
+     * no longer fits is noticed by the session, which asks the cloud again.
+     */
+    private val heldCiphers = java.util.concurrent.ConcurrentHashMap<Int, CipherKeys>()
+    private val cipherStore = object : Stations.CipherStore {
+        override fun load(): Map<Int, CipherKeys> {
+            val o = remoteKeys?.load()?.let { kotlinx.serialization.json.Json.parseToJsonElement(it) as? kotlinx.serialization.json.JsonObject }
+            for ((id, v) in (o?.get(CIPHERS_KEY) as? kotlinx.serialization.json.JsonObject).orEmpty()) {
+                val n = id.toIntOrNull() ?: continue
+                val keys = CipherKeys(v["ecc"].str, v["rsa"].str)
+                if (keys.ecc != null || keys.rsa != null) heldCiphers[n] = keys
+            }
+            return HashMap(heldCiphers)
+        }
+
+        override fun save(all: Map<Int, CipherKeys>) {
+            heldCiphers.clear()
+            heldCiphers.putAll(all)
+            saveDskKeys()
+        }
+    }
+    internal val stations = Stations(cloud, log, if (remoteKeys != null) cipherStore else null)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val listLock = Mutex()
     @Volatile private var infos: List<DeviceInfo> = emptyList()
@@ -146,6 +170,12 @@ class DirectBackend(
                     put("key", kotlinx.serialization.json.JsonPrimitive(d.key))
                     put("at", kotlinx.serialization.json.JsonPrimitive(d.at))
                     d.expires?.let { put("expires", kotlinx.serialization.json.JsonPrimitive(it)) }
+                })
+                if (heldCiphers.isNotEmpty()) put(CIPHERS_KEY, kotlinx.serialization.json.buildJsonObject {
+                    for ((id, k) in heldCiphers) put(id.toString(), kotlinx.serialization.json.buildJsonObject {
+                        k.ecc?.let { put("ecc", kotlinx.serialization.json.JsonPrimitive(it)) }
+                        k.rsa?.let { put("rsa", kotlinx.serialization.json.JsonPrimitive(it)) }
+                    })
                 })
             }
             store.save(o.toString())
@@ -359,8 +389,42 @@ class DirectBackend(
 
     override suspend fun ptz(sn: String, op: PtzOp) = io { Control.ptz(this, sn, op) }
 
+    /**
+     * Store a setting the station just accepted in eufy's cloud copy too, as the eufy app does (see
+     * [EufyCloud.uploadDevsParams]); otherwise a camera restart brings the old value back. In the background: a
+     * failed upload never fails the change itself; it's logged and tried once more a little later.
+     */
+    @Volatile var storeSettingsInCloud = true
+
+    private fun storeInCloud(sn: String, name: String, value: Any) {
+        if (!storeSettingsInCloud) return
+        scope.launch {
+            try {
+                val i = info(sn)
+                val p = Control.cloudParam(name, value, i.model, i.attached, i.raw["device_type"].int, i.params.keys) ?: return@launch
+                for (attempt in 0..1) {
+                    try {
+                        cloud.uploadDevsParams(sn, i.stationSn, listOf(p))
+                        log("[control ${sn.takeLast(4)}] $name stored in the cloud (param ${p.type})")
+                        return@launch
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        log("[control ${sn.takeLast(4)}] storing $name in the cloud failed${if (attempt == 0) ", trying again in 30 s" else " again; the camera has it, the cloud copy may not"}: ${e.message}")
+                        if (attempt == 0) delay(30_000)
+                    }
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log("[control ${sn.takeLast(4)}] $name not stored in the cloud: ${e.message}")
+            }
+        }
+    }
+
     override suspend fun setProperty(sn: String, name: String, value: Any) = io {
         Control.setProperty(this, sn, name, value)
+        storeInCloud(sn, name, value)
         if (name == "enabled") {
             val on = Control.asOn(value)
             val cloud = cloudInfos(false).firstOrNull { it.sn == sn }?.device?.props?.get("enabled")
@@ -371,6 +435,11 @@ class DirectBackend(
 
     /** All network work runs off the caller's thread (Android forbids sockets on the main thread). */
     private suspend inline fun <T> io(crossinline block: suspend () -> T): T = kotlinx.coroutines.withContext(Dispatchers.IO) { block() }
+
+    private companion object {
+        /** The entry of the remote-keys store that holds the cipher keys (no station serial looks like it). */
+        const val CIPHERS_KEY = "_ciphers"
+    }
 
     override fun close() {
         stations.closeAll()
