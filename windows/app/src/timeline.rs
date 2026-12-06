@@ -186,9 +186,12 @@ impl Timeline {
                 }
             }
         }
-        // Follow the picture, unless the timeline is held or a seek hasn't landed yet.
+        // Follow the picture, unless the timeline is held or a seek hasn't landed yet. Not in the frame a seek was just
+        // sent from: the inputs still describe the old stream (e.g. live), and following them would glide back to it
+        // before the seek lands.
         let smooth = inp.now_sec.is_some() && w / span > 0.25 && (inp.live || inp.now_sec.map(|n| (n as f32 - self.center).abs() < span * 0.6).unwrap_or(false));
-        if !self.touching && self.anim.is_none() {
+        let just_sent = out.seek.is_some();
+        if !self.touching && self.anim.is_none() && !just_sent {
             if let Some(p) = inp.playhead {
                 if inp.live {
                     self.target = None;
