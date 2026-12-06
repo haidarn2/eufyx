@@ -7,7 +7,10 @@ import androidx.compose.runtime.setValue
 import dev.eufyfix.app.AppModel
 import dev.eufyfix.app.media.RealtimeSink
 import dev.eufyfix.app.media.StreamPlayer
+import dev.eufyfix.core.api.CameraState
+import dev.eufyfix.core.api.MediaSink
 import dev.eufyfix.core.api.PtzOp
+import dev.eufyfix.core.api.StreamHandle
 import dev.eufyfix.core.api.RecordedEvent
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -18,15 +21,40 @@ import java.time.LocalDate
 import java.time.ZoneId
 
 /**
- * The player's logic, Live and Playback: which stream runs, the day being browsed, autoplay, seeking.
- * Compose state, so the screen recomposes from it.
+ * The player's logic: one view where the right edge of today's timeline is live and everything left of it is the
+ * recordings. Which stream runs, the day being browsed, autoplay, seeking, and switching between live and a
+ * recording without the picture going blank (the outgoing stream stays on screen until the incoming one has a
+ * picture: [StreamPlayer.handover]). Compose state, so the screen recomposes from it.
  */
 class PlayerController(val model: AppModel, val sn: String, private val scope: CoroutineScope) {
     val player = StreamPlayer().apply { muted = model.settings.muted }
     val device get() = model.device(sn)
 
+    /** What the view is showing (or headed to): "live" (the live edge) or "playback" (a recording, behind live). */
     var tab by mutableStateOf("live")
         private set
+    /** Live can be shown: the camera is on (an off or offline camera has only its recordings). */
+    val canLive: Boolean get() = device?.state.let { it == null || it == CameraState.ON }
+    /** A short note that comes and goes on its own (e.g. why it went live instead of a time not saved yet). */
+    var hint by mutableStateOf<String?>(null)
+        private set
+    private var hintJob: Job? = null
+
+    fun showHint(text: String) {
+        hint = text
+        hintJob?.cancel()
+        hintJob = scope.launch { kotlinx.coroutines.delay(3_500); hint = null }
+    }
+
+    /**
+     * A switch between kinds of stream under way, make before break: "live" | "cont" | "clip" until its first
+     * picture (the outgoing stream stays on screen meanwhile).
+     */
+    var pending by mutableStateOf<String?>(null)
+        private set
+    /** The kind of stream on screen: "live" | "cont" | "clip" | null. */
+    private var onScreen: String? = null
+    private var switchSeq = 0
     var lens by mutableStateOf(model.settings.lensView(sn))
         private set
     var muted by mutableStateOf(model.settings.muted)
@@ -96,12 +124,44 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     fun dayStartSec(d: LocalDate = day) = d.atStartOfDay(zone).toEpochSecond()
     fun isToday() = day == LocalDate.now()
     fun covered(sec: Int) = ranges.any { sec >= it.first && sec < it.second }
+    /** Now, in seconds since the shown day's midnight. */
+    fun nowSec(nowMs: Long = System.currentTimeMillis()) = ((nowMs / 1000) - dayStartSec()).toInt()
+
+    /**
+     * Today, a camera recording 24/7: where the stretch the HomeBase hasn't saved yet starts (it runs to now), i.e.
+     * the end of the last 24/7 range, when that's recent (further back it's a gap in the recording, not a wait).
+     */
+    fun pendingFrom(now: Int = nowSec()): Int? {
+        if (!isToday()) return null
+        val end = ranges.lastOrNull()?.second ?: return null
+        return end.takeIf { now - it in 0..PENDING_MAX_S }
+    }
+
+    /**
+     * Where the recording being shown is (seconds of the day): the picture's time, or, mid-switch from live (live's
+     * picture still on screen), where it's going.
+     */
+    fun headSec(st: StreamPlayer.State): Int? {
+        val seeking = st.seekingTo
+        if (st.handingOver && pending == "cont" && seeking != null) return ((seeking / 1000) - dayStartSec()).toInt()
+        if (st.handingOver && pending == "clip") clip?.let { return it.startSec }
+        return playheadSec(st.positionMs)
+    }
+
+    /** How far behind live the picture is (seconds), today; null when live or on another day. */
+    fun behindSec(st: StreamPlayer.State, nowMs: Long = System.currentTimeMillis()): Int? {
+        if (tab == "live" || !isToday()) return null
+        val at = st.seekingTo?.let { ((it / 1000) - dayStartSec()).toInt() } ?: headSec(st) ?: return null
+        return (nowSec(nowMs) - at).coerceAtLeast(0)
+    }
 
     fun open(startTab: String, event: RecordedEvent?, at: Long? = null, record: String? = null) {
         wantRecord = record
         model.playerOpen = true
         watchLive()
         watchClips()
+        watchCatchUp()
+        watchToday()
         scope.launch {
             while (true) {
                 route = model.backend.route(sn)
@@ -120,7 +180,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
                     // Make before break: the current stream plays on (its session is pinned to the old network)
                     // until the new one, over the new network, has a picture. Only if that takes a while (the old
                     // network is already gone, e.g. leaving Wi-Fi) does the switch show.
-                    player.handover { sink -> model.backend.live(sn, sink, audio = true) }
+                    liveHandover()
                     kotlinx.coroutines.delay(1500)
                     if (player.state.value.handingOver) {
                         showSwitch(kind)
@@ -163,7 +223,9 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         // the first start has no position yet, and must not erase the one we had.)
         resumeAt = if (tab == "playback") {
             val st = player.state.value
-            playheadSec(st.positionMs) ?: st.seekingTo?.let { ((it / 1000) - dayStartSec()).toInt() } ?: resumeAt
+            val headed = st.seekingTo?.let { ((it / 1000) - dayStartSec()).toInt() }
+            // (Mid-switch from live, the picture on screen is still live's: where it was headed is the place.)
+            (if (st.handingOver) headed else null) ?: playheadSec(st.positionMs) ?: headed ?: resumeAt
         } else null
         resumePaused = tab == "playback" && paused
         stopPlayback()
@@ -173,21 +235,136 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     fun onForeground() {
         if (!backgrounded) return
         backgrounded = false
-        if (tab == "live") showLive()
-        else resumeAt?.let { sec -> if (covered(sec)) seekTo(sec, hold = resumePaused) else events.firstOrNull { sec in it.startSec..it.endSec }?.let { playClip(it) } }
+        if (tab == "live") return showLive()
+        val sec = resumeAt ?: return
+        val clipThere = events.firstOrNull { sec in it.startSec..it.endSec }
+        when {
+            covered(sec) -> seekTo(sec, hold = resumePaused)
+            clipThere != null -> playClip(clipThere)
+            // It had reached the stretch not saved yet: carry on live.
+            canLive && pendingFrom()?.let { sec >= it } == true -> showLive()
+        }
     }
 
     // ---- live -----------------------------------------------------------------------------
 
+    /** Live from scratch (opening the player, back from the background, trying again after it failed). */
     fun showLive() {
         stopPlayback()
         tab = "live"
         message = null
         retries.clear()
         startLive()
+        showToday(afterPicture = true)
     }
 
-    private fun startLive() = player.play { sink -> model.backend.live(sn, sink, audio = true) }
+    /**
+     * To the live edge from wherever the view is: the recording on screen stays until live has a picture. `band`:
+     * asked for a moment in the stretch that isn't saved yet (say so).
+     */
+    fun goLive(band: Boolean = false) {
+        if (!canLive) {
+            message = if (device?.state == CameraState.OFFLINE) "Live isn't available: the camera is offline." else "Live isn't available: the camera is off."
+            return
+        }
+        if (band) pendingFrom()?.let { showHint(pendingMessage(nowSec() - it)) }
+        val st = player.state.value
+        if (tab == "live") {
+            // Already live: tapping LIVE after the stream failed tries again.
+            if (pending == null && (st.phase == StreamPlayer.Phase.ERROR || st.phase == StreamPlayer.Phase.ENDED || st.phase == StreamPlayer.Phase.IDLE)) showLive()
+            return
+        }
+        message = null
+        retries.clear()
+        tab = "live"
+        mode = null
+        clip = null
+        paused = false
+        resumeAt = null
+        showToday()
+        when {
+            // Still on its way to a recording, live still on screen: just stay.
+            onScreen == "live" && st.handingOver -> cancelSwitch()
+            hasPicture(st) -> switchStream("live", 1, null, ::openLive) { startLive() }
+            else -> startLive()
+        }
+    }
+
+    private fun openLive(sink: MediaSink) = model.backend.live(sn, sink, audio = true)
+
+    private fun startLive() = direct("live") { player.play(open = ::openLive) }
+
+    /** A fresh live stream taking over from the current one (network switch, stall): the picture stays meanwhile. */
+    private fun liveHandover() {
+        switchSeq++
+        pending = null
+        onScreen = "live"
+        player.handover(open = ::openLive)
+    }
+
+    /** A picture on screen to keep while the next stream opens. */
+    private fun hasPicture(st: StreamPlayer.State) =
+        onScreen != null && st.width > 0 && (st.phase == StreamPlayer.Phase.PLAYING || st.phase == StreamPlayer.Phase.ENDED)
+
+    /** Start a stream the plain way (the screen waits for it), ending any switch under way. */
+    private fun direct(kind: String, start: () -> Unit) {
+        switchSeq++
+        pending = null
+        onScreen = kind
+        start()
+    }
+
+    private fun cancelSwitch() {
+        switchSeq++
+        pending = null
+        player.cancelHandover()
+    }
+
+    /**
+     * Make before break: open the `kind` of stream beside the one on screen and switch on its first picture. If it
+     * fails (or shows nothing for a while), `fallback` starts it the plain way.
+     */
+    private fun switchStream(kind: String, speed: Int, seekingTo: Long?, open: (MediaSink) -> StreamHandle, fallback: () -> Unit) {
+        val seq = ++switchSeq
+        pending = kind
+        android.util.Log.d("eufy-app", "switch: ${onScreen ?: "nothing"} -> $kind")
+        player.handover(speed = speed, seekingTo = seekingTo, onResult = { ok ->
+            scope.launch {
+                if (seq != switchSeq) return@launch
+                if (ok) { pending = null; onScreen = kind }
+                else { android.util.Log.d("eufy-app", "switch to $kind failed; starting it afresh"); fallback() }
+            }
+        }, open = open)
+        scope.launch {
+            kotlinx.coroutines.delay(SWITCH_TIMEOUT_MS)
+            if (seq == switchSeq && pending == kind && player.state.value.handingOver && !backgrounded) {
+                android.util.Log.d("eufy-app", "switch to $kind: no picture after ${SWITCH_TIMEOUT_MS / 1000} s; starting it afresh")
+                fallback()
+            }
+        }
+    }
+
+    /** The view is on today (the live edge is there): load it if another day is shown. */
+    private var loadedDay: LocalDate? = null
+
+    private var todayJob: Job? = null
+
+    /** `afterPicture`: live is starting: let it have the link to itself until its first picture (or a few seconds). */
+    private fun showToday(afterPicture: Boolean = false) {
+        val today = LocalDate.now()
+        if (day == today && loadedDay == today) return
+        todayJob?.cancel()
+        day = today
+        autoplay = null
+        loadedDay = today
+        if (!afterPicture) return loadDay()
+        ranges = emptyList()
+        events = emptyList()
+        todayJob = scope.launch {
+            kotlinx.coroutines.withTimeoutOrNull(4_000) { player.state.first { it.phase == StreamPlayer.Phase.PLAYING } }
+            if (day == today && loadJob?.isActive != true) loadDay()
+        }
+    }
 
     // Live reconnects on its own when the stream drops (Wi-Fi hiccup, HomeBase hang-up): at most 5 tries a
     // minute, backing off 1, 2, 4… s, like the web player.
@@ -211,7 +388,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
             var lastRecoveryMs = 0L
             while (true) {
                 kotlinx.coroutines.delay(500)
-                if (tab != "live" || backgrounded || switching != null) continue
+                if (tab != "live" || onScreen != "live" || backgrounded || switching != null) continue
                 val st = player.state.value
                 if (st.phase != StreamPlayer.Phase.PLAYING || st.handingOver) continue
                 val last = player.lastVideoNs
@@ -223,7 +400,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
                 recoveries++
                 android.util.Log.d("eufy-app", "live: no video for $quietMs ms; moving to a fresh session")
                 runCatching { model.backend.linkStalled(sn) }
-                player.handover { sink -> model.backend.live(sn, sink, audio = true) }
+                liveHandover()
                 // Taking a while (the HomeBase or Wi-Fi still settling): say so over the frozen picture.
                 kotlinx.coroutines.delay(2_500)
                 if (player.state.value.handingOver) {
@@ -247,7 +424,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
                 val now = System.currentTimeMillis()
                 while (retries.isNotEmpty() && now - retries.first() > 60_000) retries.removeFirst()
                 if (retries.size >= 5) {
-                    message = "The live stream keeps dropping (${st.error ?: "ended"}). Tap Live to try again."
+                    message = "The live stream keeps dropping (${st.error ?: "ended"}). Tap LIVE to try again."
                     return@collect
                 }
                 retries.addLast(now)
@@ -312,7 +489,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     // ---- playback -------------------------------------------------------------------------
 
     fun showPlayback(event: RecordedEvent? = null) {
-        player.stopStream()
+        stopPlayback()
         resumeAt = null
         tab = "playback"
         message = null
@@ -327,7 +504,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     private var wantRecord: String? = null
 
     fun showPlaybackAt(atSec: Long) {
-        player.stopStream()
+        stopPlayback()
         resumeAt = null
         tab = "playback"
         message = null
@@ -341,6 +518,8 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         if (d > LocalDate.now()) return
         stopPlayback()
         resumeAt = null
+        tab = "playback"
+        message = null
         day = d
         autoplay = auto
         loadDay()
@@ -349,6 +528,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     private fun loadDay() {
         loadJob?.cancel()
         val d = day
+        loadedDay = d
         loading = true
         ranges = emptyList()
         events = emptyList()
@@ -363,8 +543,8 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
             val ev = evD.await()
             events = ev.getOrDefault(emptyList())
             loading = false
-            if (ev.isFailure && rg.isFailure) message = "Couldn't load this day: ${ev.exceptionOrNull()?.message}"
-            else if (events.isEmpty() && ranges.isEmpty() && autoplay == null) message = "Nothing recorded on this day."
+            if (ev.isFailure && rg.isFailure) { if (tab == "playback") message = "Couldn't load this day: ${ev.exceptionOrNull()?.message}" }
+            else if (events.isEmpty() && ranges.isEmpty() && autoplay == null && tab == "playback") message = "Nothing recorded on this day."
             maybeAutoplay()
         }
     }
@@ -462,36 +642,66 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         if (covered(e.startSec)) seekTo(e.startSec - 2) else playClip(e)
     }
 
-    /** 24/7 from `sec` of the day: in the running stream if there is one, else a new one. */
+    /**
+     * 24/7 from `sec` of the day: in the running stream if there is one, else a new one (from live: opened beside
+     * it, live staying on screen until the recording has a picture). Today, in the stretch not saved yet: live.
+     */
     fun seekTo(sec: Int, hold: Boolean = false) {
+        if (canLive) pendingFrom()?.let { if (sec >= it) return goLive(band = true) }
         val ms = (dayStartSec() + sec.coerceAtLeast(0)) * 1000L
         message = null
         paused = hold
-        android.util.Log.d("eufy-app", "seekTo ${clock12(sec, seconds = true)} in-stream=${mode == "cont" && player.state.value.phase.let { it == StreamPlayer.Phase.PLAYING || it == StreamPlayer.Phase.CONNECTING }}")
-        if (mode == "cont" && player.state.value.phase.let { it == StreamPlayer.Phase.PLAYING || it == StreamPlayer.Phase.CONNECTING }) {
+        val st = player.state.value
+        val streaming = st.phase == StreamPlayer.Phase.PLAYING || st.phase == StreamPlayer.Phase.CONNECTING
+        android.util.Log.d("eufy-app", "seekTo ${clock12(sec, seconds = true)} on-screen=$onScreen pending=$pending phase=${st.phase}")
+        tab = "playback"
+        clip = null
+        targetMs = ms
+        targetHold = hold
+        if (pending == "cont" && st.handingOver) {
+            // Still opening the recording (from live): it starts from the new time instead.
+            mode = "cont"
+            player.seek(ms, hold)
+            return
+        }
+        if (onScreen == "cont" && streaming) {
+            if (pending != null) cancelSwitch() // e.g. on its way to live: stay in this stream
+            mode = "cont"
             player.seek(ms, hold)
             return
         }
         mode = "cont"
-        clip = null
-        player.play(speed, seekingTo = ms) { sink -> model.backend.playback(sn, ms / 1000, sink, speed = speed, audio = !muted).also { if (hold) it.seek(ms, true) } }
+        val open = { sink: MediaSink -> model.backend.playback(sn, ms / 1000, sink, speed = speed, audio = !muted).also { if (hold) it.seek(ms, true) } }
+        if (onScreen == "live" && hasPicture(st)) switchStream("cont", speed, ms, open) {
+            // The switch didn't work out: start the recording the plain way, from the latest place asked for.
+            val at = targetMs
+            val h = targetHold
+            direct("cont") { player.play(speed, seekingTo = at) { sink -> model.backend.playback(sn, at / 1000, sink, speed = speed, audio = !muted).also { if (h) it.seek(at, true) } } }
+        } else direct("cont") { player.play(speed, seekingTo = ms, open = open) }
     }
 
+    /** The last 24/7 time asked for (and whether to hold there), for a switch from live that has to start afresh. */
+    private var targetMs = 0L
+    private var targetHold = false
+
     fun playClip(e: RecordedEvent) {
+        tab = "playback"
         mode = "clip"
         clip = e
         paused = false
         message = null
-        player.play(1) { sink ->
+        val open = { sink: MediaSink ->
             // One handle for both, so whoever closes the stream closes the pacing thread too.
             val rt = RealtimeSink(sink)
             val inner = model.backend.eventPlayback(sn, e.id, rt)
-            object : dev.eufyfix.core.api.StreamHandle by inner {
+            object : StreamHandle by inner {
                 override fun close() { rt.close(); inner.close() }
                 override fun pause() { rt.paused = true; inner.pause() }
                 override fun resume() { rt.paused = false; inner.resume() }
             }
         }
+        val fresh = { direct("clip") { player.play(1, open = open) } }
+        if (onScreen == "live" && hasPicture(player.state.value)) switchStream("clip", 1, null, open) { if (clip?.id == e.id) fresh() } else fresh()
     }
 
     /**
@@ -500,7 +710,22 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
      */
     fun seekNear(sec: Int) {
         android.util.Log.d("eufy-app", "seekNear ${clock12(sec, seconds = true)} mode=$mode phase=${player.state.value.phase} covered=${covered(sec)}")
-        if (isToday() && sec >= System.currentTimeMillis() / 1000 - dayStartSec()) { message = "That hasn't happened yet."; return }
+        if (isToday()) {
+            // The live edge, or the stretch just before it that isn't saved yet: live (or, with the camera off,
+            // the newest footage there is).
+            val now = nowSec()
+            val pf = pendingFrom(now)
+            val inBand = pf != null && sec >= pf
+            if (inBand || sec >= now) {
+                if (canLive) return goLive(band = inBand && sec < now - 5)
+                if (pf != null) {
+                    showHint(pendingMessage(now - pf))
+                    return seekTo(maxOf(ranges.last().first, pf - 10))
+                }
+                message = "That hasn't happened yet."
+                return
+            }
+        }
         if (covered(sec)) return seekTo(sec)
         events.firstOrNull { sec >= it.startSec - 2 && sec <= it.endSec }?.let { return playClip(it) }
         val nextRange = ranges.firstOrNull { it.first > sec }?.first
@@ -508,6 +733,8 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         when {
             nextRange != null && (nextEvent == null || nextRange <= nextEvent.startSec) -> seekTo(nextRange)
             nextEvent != null -> playEvent(nextEvent)
+            // Nothing recorded after it today: what comes next is live.
+            isToday() && canLive -> goLive()
             ranges.isNotEmpty() -> seekTo(maxOf(ranges.last().first, ranges.last().second - 10))
             events.isNotEmpty() -> playEvent(events.last())
             else -> message = "Nothing recorded at ${clock12(sec)}."
@@ -528,7 +755,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     }
 
     fun skip(seconds: Int) {
-        val pos = playheadSec(player.state.value.positionMs) ?: return
+        val pos = headSec(player.state.value) ?: return
         val target = (pos + seconds).coerceIn(0, DAY - 1)
         if (mode == "cont") seekTo(target) else clip?.let { c -> if (covered(target)) seekTo(target) else if (target < c.startSec || target > c.endSec) tap(target) }
     }
@@ -540,9 +767,13 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     }
 
     fun nextEvent(forward: Boolean) {
-        val pos = playheadSec(player.state.value.positionMs) ?: 0
+        val pos = headSec(player.state.value) ?: 0
         val e = if (forward) events.firstOrNull { it.startSec > pos + 3 } else events.lastOrNull { it.startSec < pos - 3 }
-        e?.let { playEvent(it) }
+        when {
+            e != null -> playEvent(e)
+            // Past the day's last event: what comes next is live.
+            forward && isToday() && canLive -> goLive()
+        }
     }
 
 
@@ -596,14 +827,89 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
             kotlinx.coroutines.delay(900)
             if (!still()) return@collect
             val i = events.indexOfFirst { it.id == c.id }
-            if (i >= 0) events.getOrNull(i + 1)?.let { playClip(it) } // the day's last clip: it stays on its final frame
+            if (i < 0) return@collect
+            val next = events.getOrNull(i + 1)
+            when {
+                next != null -> playClip(next)
+                // Today's last clip: carry on with live (its final frame stays until live has a picture).
+                isToday() && canLive -> goLive()
+                else -> Unit // it stays on its final frame
+            }
+        }
+    }
+
+    // ---- live edge -------------------------------------------------------------------------
+
+    /**
+     * 24/7 playback that caught up with the end of what's saved (played faster than real time, or ran into the
+     * stretch still being saved): carry on live, like a live stream's "back to live". Caught up = the footage
+     * stopped coming near the end of the saved ranges.
+     */
+    private fun watchCatchUp() = scope.launch {
+        while (true) {
+            kotlinx.coroutines.delay(500)
+            if (tab != "playback" || mode != "cont" || onScreen != "cont" || pending != null) continue
+            if (paused || backgrounded || switching != null || !canLive || !isToday()) continue
+            val st = player.state.value
+            if (st.seekingTo != null || st.handingOver) continue
+            val pos = playheadSec(st.positionMs) ?: continue
+            val end = ranges.lastOrNull()?.second ?: continue
+            val now = nowSec()
+            if (now - end > PENDING_MAX_S || pos < end - 30) continue
+            val quietMs = player.lastVideoNs.takeIf { it != 0L }?.let { (System.nanoTime() - it) / 1_000_000 } ?: continue
+            val starved = st.phase == StreamPlayer.Phase.ENDED || (st.phase == StreamPlayer.Phase.PLAYING && quietMs > 2_500)
+            if (!starved) continue
+            android.util.Log.d("eufy-app", "playback caught up with the saved footage (${clock12(pos, seconds = true)}); going live")
+            showHint("Caught up · now live")
+            goLive()
+        }
+    }
+
+    /**
+     * Today: keep the timeline current while it's open: the saved 24/7 ranges every 30 s (the stretch still being
+     * saved shrinks as the HomeBase stores it), the events every minute (new ones appear as they're recorded).
+     * Past midnight, live moves on to the new day.
+     */
+    private fun watchToday() = scope.launch {
+        var tick = 0
+        while (true) {
+            kotlinx.coroutines.delay(30_000)
+            tick++
+            if (backgrounded || loading) continue
+            if (tab == "live" && day != LocalDate.now()) { showToday(); continue }
+            if (!isToday()) continue
+            val d = day
+            val from = dayStartSec(d)
+            if (continuous || ranges.isNotEmpty()) {
+                val rg = runCatching { model.backend.continuousRanges(sn, from, System.currentTimeMillis() / 1000) }.getOrNull()
+                if (rg != null && day == d && !loading) {
+                    val fresh = rg.map { r -> Pair((r.startSec - from).toInt().coerceAtLeast(0), (r.endSec - from).toInt().coerceAtMost(DAY)) }.filter { it.second > it.first }
+                    if (fresh.isNotEmpty() && fresh != ranges) ranges = fresh
+                }
+            }
+            if (tick % 2 == 0) {
+                val ev = runCatching { model.backend.events(sn, d.toString(), fresh = true) }.getOrNull()
+                if (ev != null && day == d && !loading && ev != events) events = ev
+            }
         }
     }
 
     private fun stopPlayback() {
         player.stopStream()
+        switchSeq++
+        pending = null
+        onScreen = null
         mode = null
         clip = null
         paused = false
     }
 }
+
+/** How long a switch between live and a recording may go without a picture before it's started afresh. */
+private const val SWITCH_TIMEOUT_MS = 10_000L
+
+/** A gap after the last saved 24/7 footage longer than this is a gap in the recording, not footage still being saved. */
+const val PENDING_MAX_S = 15 * 60
+
+/** The stretch the HomeBase hasn't saved yet (`gap` seconds of it): what to say about it. */
+fun pendingMessage(gap: Int): String = "Still being saved · ready in " + if (gap <= 120) "about a minute" else "a few minutes"
