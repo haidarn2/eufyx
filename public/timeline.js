@@ -1,7 +1,7 @@
 // eufyX web — the player's timeline (a port of the Android app's Timeline.kt).
 //
 // One day of a camera's recordings on a canvas. The playhead stays fixed in the middle and the day moves under it:
-// drag (with fling) or wheel to move through time, ctrl-wheel or pinch to zoom (1 min .. 24 h), click a moment to
+// drag (with fling) to move through time, wheel or pinch to zoom (1 min .. 24 h) around the playhead, click a moment to
 // jump to it. Nothing is asked for while the timeline is moving: one seek goes out when it comes to rest (or when a
 // drag holds still for a moment), so the HomeBase isn't asked to restart its feed on every movement. While playing,
 // the timeline follows the picture.
@@ -302,47 +302,18 @@ export class Timeline {
       this.hoverX = null;
     });
 
+    // The wheel (and a touchpad's scroll or pinch) zooms in and out around the playhead, which stays in the middle:
+    // it never moves through time, so it never seeks. Dragging does that.
     cv.addEventListener(
       "wheel",
       (e) => {
         e.preventDefault();
         const px = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? this.width : 1;
-        const dx = e.deltaX * px;
-        const dy = e.deltaY * px;
-        const nowMs = performance.now();
-        if (e.ctrlKey || e.metaKey) {
-          // Pinch on a trackpad (ctrl-wheel) or ctrl + wheel: zoom around the playhead. A touchpad pinch starts
-          // as a few plain scroll events before it's recognised: undo that scroll and don't seek for it.
-          this.lastZoomAt = nowMs;
-          if (this.wheeling) {
-            clearTimeout(this.wheelTimer);
-            this.wheeling = false;
-            if (nowMs - this.wheelStartAt < 600) this.center = this.wheelStartCenter;
-            this.touching = false;
-          }
-          this.setSpan(this.span * Math.exp(dy * 0.01));
-          this.h.onSpan?.(this.span);
-          return;
-        }
-        if (!this.s.scrubbable) return;
-        // The tail of a pinch (fingers lifting, momentum) arrives as plain scrolls: not a move through time.
-        if (nowMs - (this.lastZoomAt || 0) < 500) return;
-        if (!this.wheeling) {
-          this.wheeling = true;
-          this.wheelStartAt = nowMs;
-          this.wheelStartCenter = this.center;
-          this.gesture++;
-          this.sentSec = null;
-        }
-        this.anim = null;
-        this.touching = true;
-        const delta = Math.abs(dx) > Math.abs(dy) ? dx : dy;
-        this.center = this.clamp(this.center + (delta / this.width) * this.span * 0.6);
-        clearTimeout(this.wheelTimer);
-        this.wheelTimer = setTimeout(() => {
-          this.wheeling = false;
-          this.settle();
-        }, 260);
+        const d = (Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX) * px;
+        // A pinch (ctrl-wheel) sends small steps; a mouse wheel ~100 a notch (about 1.3x per notch).
+        const k = e.ctrlKey || e.metaKey ? 0.01 : 0.0025;
+        this.setSpan(this.span * Math.exp(d * k));
+        this.h.onSpan?.(this.span);
       },
       { passive: false },
     );
