@@ -16,6 +16,13 @@
 //!     pub async fn continuous_ranges(&self, sn: &str, from_sec: i64, to_sec: i64) -> Result<Vec<Range>>;
 //!     pub async fn events(&self, sn: &str, day: &str, fresh: bool) -> Result<Vec<RecordedEvent>>;
 //!     pub async fn people(&self, sn: &str) -> Result<People>;
+//!     pub async fn faces(&self, sn: &str, fresh: bool) -> Result<Vec<Person>>;           // the face roster (read)
+//!     pub async fn face_picture(&self, sn: &str, person_id: &str) -> Result<Option<Picture>>;
+//!     pub async fn set_favorite(&self, sn: &str, event_id: &str, favorite: bool) -> Result<bool>;
+//!     pub async fn delete_events(&self, sn: &str, event_ids: &[String]) -> Result<DeleteOutcome>;
+//!     pub async fn lock_door(&self, sn: &str, lock: bool) -> Result<LockOutcome>;       // T8506, own P2P session
+//!     pub async fn auto_lock(&self, sn: &str) -> Result<AutoLock>;                        // read from the lock
+//!     pub async fn set_auto_lock(&self, sn: &str, enabled: bool, delay_seconds: i32) -> Result<LockOutcome>;
 //!     pub async fn latest_picture(&self, sn: &str) -> Result<Option<Picture>>;
 //!     pub async fn event_picture(&self, sn: &str, event_id: &str) -> Result<Option<Picture>>;
 //!     pub async fn snapshot(&self, sn: &str) -> Result<Option<Picture>>;
@@ -63,10 +70,13 @@ mod continuous;
 mod control;
 mod crypto;
 mod devices;
+mod event_edit;
 mod event_playback;
+mod faces;
 mod json;
 mod keys;
 mod live;
+mod locks;
 mod media;
 mod p2p;
 mod param_tables;

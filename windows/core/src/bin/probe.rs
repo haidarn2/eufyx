@@ -17,6 +17,10 @@
 //!   event <sn> <eventId> [out]
 //!   storage <sn>
 //!   people <sn>
+//!   faces <sn>                           the face roster: counts, path shapes, one picture's size (no names)
+//!   evflags <sn> <yyyy-MM-dd>            how many events are favourites / name people
+//!   lockstate                            each lock's state and battery from the cloud
+//!   autolock <lockSn>                    the lock's auto-lock setting (a settings read over P2P to the lock)
 //!   presets <sn>                         the PTZ preset list (read-only query 6034)
 //!   presetpic <sn> <id> [out.jpg]        a preset's picture (read-only query 6097)
 //!   ptzsettings <sn>                     PTZ settings from the camera's params (and which PTZ params it reports)
@@ -343,6 +347,60 @@ fn main() {
                 Ok(p) => println!("{} people in {} ms ({} named, {} strangers)", p.len(), t.elapsed().as_millis(),
                     p.values().filter(|n| !n.to_lowercase().starts_with("stranger")).count(), p.values().filter(|n| n.to_lowercase().starts_with("stranger")).count()),
                 Err(e) => println!("people failed: {e}"),
+            }
+            b.close();
+        }
+        "faces" => {
+            // Counts and path shapes only: never names, never pictures on disk.
+            let sn = need(1, "sn");
+            let b = backend();
+            let _ = block(b.devices(false));
+            let t = Instant::now();
+            match block(b.faces(&sn, true)) {
+                Ok(list) => {
+                    let named = list.iter().filter(|p| !p.is_stranger()).count();
+                    println!("{} people in {} ms: {} named, {} unnamed, {} with a picture", list.len(), t.elapsed().as_millis(), named, list.len() - named, list.iter().filter(|p| p.has_picture).count());
+                    for p in list.iter().take(5) { println!("  id {} named={} faces={} last_seen={:?} picture={}", p.id, !p.is_stranger(), p.faces, p.last_seen, p.has_picture); }
+                    if let Ok(paths) = block(b.probe_face_paths(&sn, 3)) { for p in paths { println!("  path shape: {p}"); } }
+                    if let Some(p) = list.iter().find(|p| p.has_picture) {
+                        let t = Instant::now();
+                        match block(b.face_picture(&sn, &p.id)) {
+                            Ok(Some(pic)) => println!("  one face picture: {} bytes in {} ms, jpeg={}", pic.jpeg.len(), t.elapsed().as_millis(), pic.jpeg.starts_with(&[0xFF, 0xD8])),
+                            Ok(None) => println!("  no face picture"),
+                            Err(e) => println!("  face picture failed after {} ms: {e}", t.elapsed().as_millis()),
+                        }
+                    }
+                }
+                Err(e) => println!("faces failed: {e}"),
+            }
+            b.close();
+        }
+        "evflags" => {
+            let (sn, day) = (need(1, "sn"), need(2, "day"));
+            let b = backend();
+            let _ = block(b.devices(false));
+            match block(b.events(&sn, &day, true)) {
+                Ok(list) => println!("{} events: {} favourites, {} with recognised people", list.len(), list.iter().filter(|e| e.favorite).count(), list.iter().filter(|e| !e.person_ids.is_empty()).count()),
+                Err(e) => println!("events failed: {e}"),
+            }
+            b.close();
+        }
+        "lockstate" => {
+            let b = backend();
+            for d in block(b.devices(true)).unwrap_or_default().into_iter().filter(|d| d.kind == DeviceKind::Lock) {
+                println!("lock …{}: state {:?} (raw {:?}) battery {:?}", &d.sn[d.sn.len().saturating_sub(4)..], d.lock_state(), d.props.get("lockState"), d.battery());
+            }
+            b.close();
+        }
+        "autolock" => {
+            // A read: the lock's settings (GET_SETTINGS) over a short P2P session to the lock.
+            let sn = need(1, "sn");
+            let b = backend();
+            let _ = block(b.devices(false));
+            let t = Instant::now();
+            match block(b.auto_lock(&sn)) {
+                Ok(a) => println!("auto-lock {:?} in {} ms", a, t.elapsed().as_millis()),
+                Err(e) => println!("auto-lock read failed after {} ms: {e}", t.elapsed().as_millis()),
             }
             b.close();
         }

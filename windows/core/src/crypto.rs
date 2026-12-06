@@ -210,6 +210,47 @@ pub(crate) fn rsa_pkcs1_decrypt(key: &rsa::RsaPrivateKey, data: &[u8]) -> Option
     key.decrypt(rsa::Pkcs1v15Encrypt, data).ok()
 }
 
+/// An RSA private key as the cloud's `get_ciphers` gives it: PEM (PKCS#8 or PKCS#1) or base64 PKCS#8 DER.
+pub(crate) fn rsa_private_from_text(text: &str) -> Option<rsa::RsaPrivateKey> {
+    use rsa::pkcs1::DecodeRsaPrivateKey;
+    use rsa::pkcs8::DecodePrivateKey;
+    let t = text.trim();
+    if t.contains("-----BEGIN") {
+        return rsa::RsaPrivateKey::from_pkcs8_pem(t).ok().or_else(|| rsa::RsaPrivateKey::from_pkcs1_pem(t).ok());
+    }
+    let der = crate::bytes::base64_lenient(t)?;
+    rsa::RsaPrivateKey::from_pkcs8_der(&der).ok().or_else(|| rsa::RsaPrivateKey::from_pkcs1_der(&der).ok())
+}
+
+/// The AES-128-ECB level-2 key in an RSA-kind CMD_GATEWAYINFO (SDK `deriveLevel2KeyFromRsaGatewayInfo`): RSA without
+/// padding over `gw[4 .. 4 + modulus bytes]`, then a PKCS#1 type-2 block read by hand (`00 02`, a zero separator at
+/// index 10 or later, a 16-byte key after it).
+pub(crate) fn rsa_gateway_key(gw: &[u8], rsa_private: &str) -> Option<[u8; 16]> {
+    use rsa::traits::{PrivateKeyParts, PublicKeyParts};
+    let key = rsa_private_from_text(rsa_private)?;
+    let len = key.size();
+    if gw.len() < 4 + len { return None; }
+    let c = rsa::BigUint::from_bytes_be(&gw[4..4 + len]);
+    if &c >= key.n() { return None; }
+    let m = c.modpow(key.d(), key.n()).to_bytes_be();
+    if m.len() > len { return None; }
+    let mut block = vec![0u8; len - m.len()];
+    block.extend_from_slice(&m);
+    pkcs1_type2_key(&block)
+}
+
+/// The session key in a PKCS#1 v1.5 type-2 block, by the SDK's rules.
+pub(crate) fn pkcs1_type2_key(block: &[u8]) -> Option<[u8; 16]> {
+    if block.len() < 12 || block[0] != 0 || block[1] != 2 { return None; }
+    let sep = block[2..].iter().position(|&b| b == 0)? + 2;
+    if sep < 10 { return None; }
+    let k = &block[sep + 1..];
+    if k.len() != 16 { return None; }
+    let mut out = [0u8; 16];
+    out.copy_from_slice(k);
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,6 +283,35 @@ mod tests {
         let iv = [2u8; 16];
         let c = aes_cbc_encrypt(&k, &iv, b"some text", true);
         assert_eq!(aes_cbc_decrypt(&k, &iv, &c, true).unwrap(), b"some text");
+    }
+
+    #[test]
+    fn rsa_gateway() {
+        use rsa::pkcs8::EncodePrivateKey;
+        use rsa::traits::PublicKeyParts;
+        let pair = generate_rsa1024().unwrap();
+        let session = [0x5Au8; 16];
+        let ct = pair.key.to_public_key().encrypt(&mut rand::rngs::OsRng, rsa::Pkcs1v15Encrypt, &session).unwrap();
+        assert_eq!(ct.len(), pair.key.size());
+        let mut gw = vec![0x34, 0x12, 0, 0];
+        gw.extend_from_slice(&ct);
+        let der = pair.key.to_pkcs8_der().unwrap();
+        let b64 = crate::bytes::b64(der.as_bytes());
+        assert_eq!(rsa_gateway_key(&gw, &b64), Some(session));
+        let pem = pair.key.to_pkcs8_pem(rsa::pkcs8::LineEnding::LF).unwrap();
+        assert_eq!(rsa_gateway_key(&gw, pem.as_str()), Some(session));
+        assert_eq!(rsa_gateway_key(&gw[..20], &b64), None);
+        // The block rules.
+        let mut b = vec![0u8, 2];
+        b.extend_from_slice(&[7u8; 9]);
+        b.push(0);
+        b.extend_from_slice(&[1u8; 16]);
+        assert_eq!(pkcs1_type2_key(&b), Some([1u8; 16]));
+        b[1] = 1;
+        assert_eq!(pkcs1_type2_key(&b), None);
+        let mut short = vec![0u8, 2, 9, 9, 0];
+        short.extend_from_slice(&[1u8; 16]);
+        assert_eq!(pkcs1_type2_key(&short), None);
     }
 
     #[test]

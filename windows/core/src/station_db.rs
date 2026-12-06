@@ -184,6 +184,9 @@ pub(crate) async fn people(core: &Arc<Core>, sn: &str) -> Result<People, Error> 
     Ok(out)
 }
 
+/// The row is a favourite: `has_lock` = 1 (eufy's "lock" against automatic deletion, shown as a star).
+pub(crate) fn is_favorite(r: &Value) -> bool { j::l(r.get("has_lock")) == Some(1) }
+
 pub(crate) fn record_id(r: &Value) -> String { j::plain_text(r.get("record_id")).unwrap_or_default() }
 
 fn finished(r: &Value) -> bool { j::s(r.get("end_time")).map(|e| !e.is_empty() && !e.starts_with("0000")).unwrap_or(false) }
@@ -246,9 +249,15 @@ pub(crate) async fn events(core: &Arc<Core>, sn: &str, day: &str, fresh: bool) -
     let ymd = normalize_day(day)?;
     let (rows, crops) = station_day(core, sn, &ymd, fresh).await?;
     let mut detected: HashMap<String, i64> = HashMap::new();
+    let mut persons: HashMap<String, Vec<String>> = HashMap::new();
     for c in crops.iter() {
         let Some(id) = j::plain_text(c.get("record_id")) else { continue };
-        *detected.entry(id).or_insert(0) |= j::l(c.get("detection_type")).unwrap_or(0);
+        *detected.entry(id.clone()).or_insert(0) |= j::l(c.get("detection_type")).unwrap_or(0);
+        // A recognised (or remembered unfamiliar) face: the crop names its person.
+        if let Some(p) = j::l(c.get("person_id")).filter(|p| *p > 0) {
+            let v = persons.entry(id).or_default();
+            if !v.contains(&p.to_string()) { v.push(p.to_string()); }
+        }
     }
     let mut out: Vec<RecordedEvent> = Vec::new();
     for r in rows.iter() {
@@ -262,7 +271,10 @@ pub(crate) async fn events(core: &Arc<Core>, sn: &str, day: &str, fresh: bool) -
         let end = if done { j::s(r.get("end_time")).unwrap() } else { home_time::now().format("%Y-%m-%d %H:%M:%S").to_string() };
         out.push(RecordedEvent {
             sn: sn.to_string(), start_sec: elapsed_sec(&ymd, &start), end_sec: elapsed_end_sec(&ymd, &start, &end),
-            types: detection_types(*detected.get(&id).unwrap_or(&0)), start, end, id,
+            types: detection_types(*detected.get(&id).unwrap_or(&0)), start, end,
+            favorite: is_favorite(r),
+            person_ids: persons.get(&id).cloned().unwrap_or_default(),
+            id,
         });
     }
     out.sort_by(|a, b| a.start.cmp(&b.start));

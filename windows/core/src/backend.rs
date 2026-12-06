@@ -187,7 +187,7 @@ impl Core {
 
 /// The native backend. See the module docs for threading.
 pub struct Backend {
-    core: Arc<Core>,
+    pub(crate) core: Arc<Core>,
     rt: Mutex<Option<tokio::runtime::Runtime>>,
 }
 
@@ -208,7 +208,7 @@ impl Backend {
     }
 
     /// Run on the core's runtime and await from anywhere.
-    async fn run<T: Send + 'static>(&self, f: impl Future<Output = Result<T>> + Send + 'static) -> Result<T> {
+    pub(crate) async fn run<T: Send + 'static>(&self, f: impl Future<Output = Result<T>> + Send + 'static) -> Result<T> {
         self.core.rt.spawn(f).await.map_err(|e| Error::Other(if e.is_cancelled() { "backend closed".into() } else { format!("task failed: {e}") }))?
     }
 
