@@ -18,6 +18,8 @@ import { DAY, clock12 } from "./util.js";
 export { DAY };
 export const LIVE_RED = "#FF3B30";
 const MIN_SPAN = 60;
+/** Zoomed right out: three days (the day before, this one, and the next on a past day: what's loaded). */
+const MAX_SPAN = 3 * 86400;
 const STILL_MS = 280;
 const SENT_LIVE = -1e9;
 const H = 64; // CSS px
@@ -122,7 +124,7 @@ export class Timeline {
   }
 
   setSpan(span) {
-    this.span = Math.min(DAY, Math.max(MIN_SPAN, span));
+    this.span = Math.min(MAX_SPAN, Math.max(MIN_SPAN, span));
   }
 
   maxSec(s = this.s) {
@@ -504,9 +506,9 @@ export class Timeline {
     ctx.restore();
 
     // Ticks: labelled majors at least ~76 px apart, unlabelled minors down to ~9 px apart. 12-hour labels.
-    const steps = [1, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600];
+    const steps = [1, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400];
     const pps = w / span;
-    const major = steps.find((st) => st * pps >= 76) ?? 21600;
+    const major = steps.find((st) => st * pps >= 76) ?? 86400;
     const minor = steps.find((st) => st * pps >= 9 && major % st === 0 && st < major);
     const lo = Math.max(-DAY, a);
     const hi = Math.min(endSec, a + span);

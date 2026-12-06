@@ -51,6 +51,8 @@ import kotlin.math.min
 
 const val DAY = 86400
 const val MIN_SPAN = 60f
+/** Zoomed right out: three days (the day before, this one, and the next on a past day: what's loaded). */
+const val MAX_SPAN = 3 * 86400f
 private const val STILL_MS = 280L
 /** [Timeline]'s "seek sent" marker for going live. */
 private const val SENT_LIVE = -1_000_000
@@ -286,7 +288,7 @@ fun Timeline(
                         if (pressed.size >= 2) {
                             pinchedOnly = true
                             val z = ev.calculateZoom()
-                            if (z != 1f) onSpan((spanNow / z).coerceIn(MIN_SPAN, DAY.toFloat()))
+                            if (z != 1f) onSpan((spanNow / z).coerceIn(MIN_SPAN, MAX_SPAN))
                             ev.changes.forEach { it.consume() }
                         } else {
                             val c = pressed[0]
@@ -324,7 +326,7 @@ fun Timeline(
                     if (pressed.size >= 2) {
                         pinched = true
                         val z = ev.calculateZoom()
-                        if (z != 1f) onSpan((spanNow / z).coerceIn(MIN_SPAN, DAY.toFloat()))
+                        if (z != 1f) onSpan((spanNow / z).coerceIn(MIN_SPAN, MAX_SPAN))
                         ev.changes.forEach { it.consume() }
                     } else if (!pinched) {
                         val c = pressed[0]
@@ -474,8 +476,8 @@ private fun DrawScope.drawTimeline(
     }
     // Ticks: labelled majors at least ~76 dp apart, unlabelled minors down to ~9 dp apart, so the scale stays
     // readable at every zoom (seconds when zoomed right in, hours when out). 12-hour labels.
-    val steps = listOf(1, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600)
-    val major = steps.firstOrNull { it / s * w >= 76.dp.toPx() } ?: 21600
+    val steps = listOf(1, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400)
+    val major = steps.firstOrNull { it / s * w >= 76.dp.toPx() } ?: 86400
     val minor = steps.firstOrNull { it / s * w >= 9.dp.toPx() && major % it == 0 }?.takeIf { it < major }
     val lo = max(-DAY.toFloat(), a)
     val hi = min(endSec.toFloat(), a + s)
