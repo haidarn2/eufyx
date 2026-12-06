@@ -75,7 +75,7 @@ internal class P2PSession(
     private val localAddress: String?,
     val adminUserId: String,
     private val resolveCipher: (suspend (Int) -> CipherKeys?)?,
-    private val log: (String) -> Unit = {},
+    internal val log: (String) -> Unit = {},
     val label: String = stationSn.takeLast(4),
     private val broadcast: Boolean = true,
     private val cloud: CloudLookup? = null,

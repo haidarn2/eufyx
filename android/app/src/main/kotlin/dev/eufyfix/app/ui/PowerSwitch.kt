@@ -49,7 +49,7 @@ private val TRACK_H = 26.dp
 private val KNOB = 20.dp
 private val KNOB_INSET = 3.dp
 private val trackOff = Color(0x8C0F1116)
-private val trackOn = Color(0xD92FBF71) // C.ok, a little see-through
+private val trackOn = Color(0xF2FFFFFF) // flat white, like the Live pill
 private val edge = Color(0x40FFFFFF)
 
 /**
@@ -124,7 +124,7 @@ internal fun PowerSwitch(
         }
         val knobX by animateDpAsState(if (shown) TRACK_W - KNOB - KNOB_INSET * 2 else 0.dp, label = "knob")
         val track by animateColorAsState(if (shown) trackOn else trackOff, label = "track")
-        val glyph by animateColorAsState(if (shown) C.ok else Color(0xFF59606E), label = "glyph")
+        val glyph by animateColorAsState(if (shown) Color.White else Color(0xFF59606E), label = "glyph")
         // 44 dp of touch around the 46×26 capsule.
         Box(
             Modifier.size(width = TRACK_W + 10.dp, height = 44.dp)
@@ -151,7 +151,7 @@ internal fun PowerSwitch(
                 contentAlignment = Alignment.CenterStart,
             ) {
                 Box(
-                    Modifier.offset(x = knobX).size(KNOB).clip(CircleShape).background(if (shown) Color.White else Color(0xFFC7CCD6)),
+                    Modifier.offset(x = knobX).size(KNOB).clip(CircleShape).background(if (shown) Color(0xFF15181E) else Color(0xFFC7CCD6)),
                     contentAlignment = Alignment.Center,
                 ) {
                     if (busy) CircularProgressIndicator(Modifier.size(12.dp), color = glyph, strokeWidth = 1.8.dp)

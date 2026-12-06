@@ -105,7 +105,11 @@ internal object Control {
     private suspend fun answered(session: P2PSession, commandId: Int, channel: Int, timeoutMs: Long = 10_000, send: () -> Boolean) {
         for (attempt in 0..1) {
             val result = CompletableDeferred<Int>()
-            val l: (P2PFrame) -> Unit = { f -> if (f.commandId == commandId && f.channel == channel) session.resultCode(f)?.let { result.complete(it) } }
+            val l: (P2PFrame) -> Unit = { f ->
+                // Diagnostics while a write waits: what the station says on this channel.
+                if (f.channel == channel || f.commandId == commandId) session.log("[control] waiting for $commandId ch$channel: got ${f.commandId} ch${f.channel} ${f.data.size} B${if (f.json != null) " json" else ""}")
+                if (f.commandId == commandId && f.channel == channel) session.resultCode(f)?.let { result.complete(it) }
+            }
             session.frameListeners += l
             try {
                 if (!send()) throw IllegalStateException("command $commandId not sent (session not ready)")
