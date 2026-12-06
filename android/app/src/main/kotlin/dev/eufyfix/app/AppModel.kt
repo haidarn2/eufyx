@@ -161,11 +161,68 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     /** Whether the events page is on screen (only then is today's list kept fresh). */
     @Volatile var eventsWatched = false
 
+    /**
+     * Cameras that record 24/7 (serial → true), the same answer for the home card's buttons and the player's view.
+     * The camera's own setting where the cloud reports it (param 3103, `continuousRecording`); else learned from the
+     * HomeBase: whether it holds any 24/7 footage for the camera (probed once a day, and whenever a player loads a
+     * day's ranges). Compose state, so cards and the player follow when it's learned.
+     */
+    private val continuous = androidx.compose.runtime.mutableStateMapOf<String, Boolean>()
+    private var probeJob: Job? = null
+    /** A player is open (the 24/7 probe waits: range answers aren't tagged by camera, so queries must not overlap). */
+    @Volatile var playerOpen = false
+
+    /** Whether a camera records 24/7 (false while unknown). */
+    fun recordsContinuously(sn: String): Boolean = continuous[sn] ?: false
+
+    /** Seen by a player: this camera has (`true`) or lacks 24/7 footage. Its own setting, if reported, still wins. */
+    fun learnContinuous(sn: String, has: Boolean) {
+        settings.setContinuous(sn, has)
+        if (explicitContinuous(device(sn)) == null) continuous[sn] = has
+    }
+
+    private fun explicitContinuous(d: Device?): Boolean? = d?.props?.get("continuousRecording") as? Boolean
+
+    private fun applyContinuous(cams: List<Device>) {
+        for (d in cams) (explicitContinuous(d) ?: settings.continuous(d.sn)?.first)?.let { continuous[d.sn] = it }
+    }
+
+    /**
+     * For cameras that don't report the setting: ask the HomeBase (read-only range query, one camera at a time) for
+     * the last two days' 24/7 footage, at most once a day per camera, after the cards' pictures.
+     */
+    private fun probeContinuous(cams: List<Device>) {
+        probeJob?.cancel()
+        val todo = cams.filter { d ->
+            explicitContinuous(d) == null &&
+                (settings.continuous(d.sn)?.second?.let { System.currentTimeMillis() - it > 20 * 3600_000L } ?: true)
+        }
+        if (todo.isEmpty()) return
+        probeJob = viewModelScope.launch {
+            delay(8_000)
+            for (d in todo) {
+                while (playerOpen || !foreground) delay(5_000)
+                val now = System.currentTimeMillis() / 1000
+                val r = try {
+                    backend.continuousRanges(d.sn, now - 2 * 86400, now)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    android.util.Log.w("eufy-app", "24/7 probe for ${d.sn.takeLast(4)} failed: ${e.message ?: e}")
+                    continue
+                }
+                android.util.Log.d("eufy-app", "24/7 probe ${d.sn.takeLast(4)}: ${r.size} ranges")
+                learnContinuous(d.sn, r.isNotEmpty())
+            }
+        }
+    }
+
     /** Draw the home screen as last seen (devices + pictures from disk) while the live data loads. */
     private fun showCached() {
         val devices = cache.devices() ?: return
         val sorted = devices.sortedBy { it.name.lowercase() }
         _home.update { it.copy(cameras = sorted.filter { d -> d.kind == DeviceKind.CAMERA }, others = sorted.filter { d -> d.kind != DeviceKind.CAMERA }) }
+        applyContinuous(sorted.filter { it.kind == DeviceKind.CAMERA })
         viewModelScope.launch {
             for (d in sorted.filter { it.kind == DeviceKind.CAMERA }) launch(Dispatchers.Default) {
                 val (jpeg, at) = cache.picture(d.sn) ?: return@launch
@@ -300,6 +357,8 @@ class AppModel(app: Application) : AndroidViewModel(app) {
             }
             // Pictures in parallel (the HomeBase serialises them anyway; the first ones show quickly).
             for (d in sorted.filter { it.kind == DeviceKind.CAMERA }) launch { loadPicture(d.sn) }
+            applyContinuous(sorted.filter { it.kind == DeviceKind.CAMERA })
+            probeContinuous(sorted.filter { it.kind == DeviceKind.CAMERA })
             if (eventsWatched) loadEvents()
             if (settings.notifyEnabled) refreshPeople(sorted.filter { it.kind == DeviceKind.CAMERA })
         }
@@ -431,6 +490,20 @@ class Settings(context: Context) {
     var playbackSpeed: Int
         get() = prefs.getInt("pbSpeed", 1)
         set(v) = prefs.edit().putInt("pbSpeed", v).apply()
+
+    /** Clips (cameras without 24/7): play the next one when one ends. */
+    var autoNextClip: Boolean
+        get() = prefs.getBoolean("autoNextClip", true)
+        set(v) = prefs.edit().putBoolean("autoNextClip", v).apply()
+
+    /** Learned from the HomeBase: whether a camera has 24/7 footage, and when that was seen (ms); null = never checked. */
+    fun continuous(sn: String): Pair<Boolean, Long>? {
+        val v = prefs.getString("cont.$sn", null)?.split(':') ?: return null
+        return Pair(v.getOrNull(0) == "1", v.getOrNull(1)?.toLongOrNull() ?: 0L)
+    }
+
+    fun setContinuous(sn: String, has: Boolean) =
+        prefs.edit().putString("cont.$sn", "${if (has) 1 else 0}:${System.currentTimeMillis()}").apply()
 
     /** Event notifications on (the push connection runs while this is set). */
     var notifyEnabled: Boolean

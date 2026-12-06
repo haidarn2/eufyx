@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.heightIn
@@ -67,6 +68,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.eufyfix.app.AppModel
 import dev.eufyfix.app.media.StreamPlayer
+import dev.eufyfix.core.api.CameraState
 import dev.eufyfix.core.api.PtzOp
 import dev.eufyfix.core.api.RecordedEvent
 import kotlinx.coroutines.delay
@@ -124,11 +126,24 @@ fun PlayerScreen(
         val tiny = maxWidth < 420.dp
         val boxH = maxHeight
         val boxW = maxWidth
+        // A camera without 24/7: Playback is the day's events as clips. Where to put the list: under the picture when
+        // there's room (portrait), beside it on a big landscape screen, else a strip over the picture's foot.
+        val clips = playback && !ctl.timelineView
+        val headerH = WindowInsets.displayCutout.asPaddingValues().calculateTopPadding() + 64.dp
+        val minPanel = 300.dp
+        val below = clips && boxH - headerH - boxW * (9f / 16f) >= minPanel
+        val side = clips && !below && boxW >= 1000.dp
+        val shownH = if (st.width > 0 && st.height > st.width * 0.9f && ctl.lens != "both") st.height / 2f else st.height.toFloat()
+        val aspect = if (st.width > 0 && st.height > 0) (shownH / st.width).coerceIn(0.4f, 1.2f) else 9f / 16f
+        val videoH = minOf(boxW * aspect, boxH - headerH - minPanel)
 
         Row(Modifier.fillMaxSize()) {
             Box(Modifier.weight(1f).fillMaxHeight()) {
-                VideoSurface(ctl.player, st.width, st.height, ctl.lens, Modifier.fillMaxSize(), onTwoFinger = { pinching = it })
-                StatusOverlay(st, ctl, Modifier.align(Alignment.Center))
+                Box(if (below) Modifier.padding(top = headerH).fillMaxWidth().height(videoH) else Modifier.fillMaxSize()) {
+                    VideoSurface(ctl.player, st.width, st.height, ctl.lens, Modifier.fillMaxSize(), onTwoFinger = { pinching = it })
+                    StatusOverlay(st, ctl, Modifier.align(Alignment.Center))
+                }
+                if (below) ClipPanel(ctl, st, Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(boxH - headerH - videoH))
                 if (chrome) {
                     Row(
                         Modifier.align(Alignment.TopStart).fillMaxWidth()
@@ -150,7 +165,12 @@ fun PlayerScreen(
                             }
                             Spacer(Modifier.width(8.dp))
                         }
-                        PlayerTabs(ctl.tab, narrow) {
+                        val actions = playerActions(
+                            on = ctl.device?.state.let { it == null || it == CameraState.ON },
+                            continuous = ctl.timelineView,
+                            showingLive = ctl.tab == "live",
+                        )
+                        PlayerTabs(actions, ctl.tab, narrow) {
                             when (it) {
                                 "live" -> ctl.showLive()
                                 "playback" -> ctl.showPlayback()
@@ -170,7 +190,8 @@ fun PlayerScreen(
                     Text(it, color = Color.White, fontSize = 13.sp, modifier = Modifier.align(Alignment.TopCenter).padding(top = 72.dp)
                         .background(Color(0x99000000), RoundedCornerShape(8.dp)).padding(horizontal = 10.dp, vertical = 6.dp))
                 }
-                if (playback && chrome) {
+                if (clips && chrome && !below && !side) ClipOverlay(ctl, st, short = boxH < 480.dp, modifier = Modifier.align(Alignment.BottomCenter))
+                if (playback && !clips && chrome) {
                     Column(
                         Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                             .background(androidx.compose.ui.graphics.Brush.verticalGradient(listOf(Color.Transparent, Color(0xC0000000))))
@@ -236,19 +257,25 @@ fun PlayerScreen(
                     }
                 }
             }
+            if (side) ClipPanel(ctl, st, Modifier.width(360.dp).fillMaxHeight().windowInsetsPadding(WindowInsets.displayCutout))
         }
     }
 }
 
-/** Live / Playback / Events at the top of the player: icons, see-through. Narrow: only the chosen one is labelled. */
+/**
+ * The camera's tabs at the top of the player (the same names and icons as its home card's buttons, see
+ * playerActions): icons, see-through. Narrow: only the chosen one is labelled.
+ */
 @Composable
-private fun PlayerTabs(selected: String, narrow: Boolean, onSelect: (String) -> Unit) {
-    val tabs = listOf(Triple("live", "Live", Ic.live), Triple("playback", "Playback", Ic.history), Triple("events", "Events", Ic.bell))
+private fun PlayerTabs(tabs: List<CameraAction>, selected: String, narrow: Boolean, onSelect: (String) -> Unit) {
     Row(
         Modifier.clip(RoundedCornerShape(12.dp)).background(Color(0x59000000)).border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(12.dp)).padding(3.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        for ((value, label, icon) in tabs) {
+        for (t in tabs) {
+            val value = t.tab
+            val label = t.label
+            val icon = t.icon
             val on = value == selected
             Row(
                 Modifier.clip(RoundedCornerShape(9.dp)).background(if (on) C.accent.copy(alpha = 0.8f) else Color.Transparent)
@@ -457,10 +484,17 @@ private fun MoreMenu(ctl: PlayerController, st: StreamPlayer.State, onAny: () ->
             Column(Modifier.padding(horizontal = 14.dp, vertical = 6.dp).width(270.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 val dual = st.width > 0 && st.height > st.width * 0.9f
                 if (dual) MenuRow("Lens") { Segmented(listOf("both" to "Both", "wide" to "Wide", "ptz" to "PTZ"), ctl.lens, small = true) { ctl.chooseLens(it); onAny() } }
-                if (ctl.tab == "playback" && ctl.mode != "clip") MenuRow("Speed") {
+                if (ctl.tab == "playback" && ctl.timelineView && ctl.mode != "clip") MenuRow("Speed") {
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) { for (sp in listOf(1, 2, 4, 8, 16)) Chip("$sp×", ctl.speed == sp, small = true) { ctl.changeSpeed(sp); onAny() } }
                 }
-                if (ctl.tab == "playback") MenuRow("Timeline") {
+                if (ctl.tab == "playback" && !ctl.timelineView) Row(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable { ctl.toggleAutoNext(); onAny() }.padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Play the next clip automatically", color = C.text, fontSize = 14.sp, modifier = Modifier.weight(1f))
+                    androidx.compose.material3.Switch(ctl.autoNext, onCheckedChange = { ctl.toggleAutoNext(); onAny() })
+                }
+                if (ctl.tab == "playback" && ctl.timelineView) MenuRow("Timeline") {
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         for ((span, label) in listOf(86400f to "24h", 21600f to "6h", 3600f to "1h", 600f to "10m", 60f to "1m")) {
                             Chip(label, kotlin.math.abs(ctl.span - span) < 1f, small = true) { ctl.span = span; onAny() }

@@ -77,6 +77,17 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         private set
     /** Timeline zoom: seconds shown across its width (the playhead sits in the middle). */
     var span by mutableStateOf(3 * 3600f)
+    /** Clips: play the next one when one ends. */
+    var autoNext by mutableStateOf(model.settings.autoNextClip)
+        private set
+
+    /** The camera records 24/7 (see AppModel.recordsContinuously). */
+    val continuous: Boolean get() = model.recordsContinuously(sn)
+    /**
+     * Playback as a day timeline (24/7 footage to scrub through), else as the day's events as a list of clips. A
+     * camera without 24/7 gets the clip list, unless the day being shown does hold 24/7 footage after all.
+     */
+    val timelineView: Boolean get() = continuous || ranges.isNotEmpty()
 
     private var autoplay: Any? = null // true | "latest" | event id
     private var loadJob: Job? = null
@@ -88,7 +99,9 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
 
     fun open(startTab: String, event: RecordedEvent?, at: Long? = null, record: String? = null) {
         wantRecord = record
+        model.playerOpen = true
         watchLive()
+        watchClips()
         scope.launch {
             while (true) {
                 route = model.backend.route(sn)
@@ -132,6 +145,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     }
 
     fun close() {
+        model.playerOpen = false
         stopPlayback()
         player.release()
     }
@@ -322,6 +336,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
             val rgD = async { runCatching { if (to > from) model.backend.continuousRanges(sn, from, to) else emptyList() } }
             val rg = rgD.await()
             ranges = rg.getOrDefault(emptyList()).map { r -> Pair((r.startSec - from).toInt().coerceAtLeast(0), (r.endSec - from).toInt().coerceAtMost(DAY)) }.filter { it.second > it.first }
+            if (ranges.isNotEmpty()) model.learnContinuous(sn, true)
             val ev = evD.await()
             events = ev.getOrDefault(emptyList())
             loading = false
@@ -348,9 +363,9 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
                 val sec = ((a - dayStartSec()) - 10).toInt().coerceAtLeast(0)
                 when {
                     e != null -> playEvent(e)
-                    covered(sec) -> seekTo(sec)
+                    timelineView && covered(sec) -> seekTo(sec)
                     // Not in the list yet: the push comes while the camera is still recording. Read the day again
-                    // (not the cached answer) a few times before giving up.
+                    // (not the cached answer) right away, then a few more times.
                     else -> waitForEventAt(a)
                 }
             }
@@ -367,7 +382,8 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
                 )
             }
             ranges.isNotEmpty() -> seekTo(ranges.first().first)
-            events.isNotEmpty() -> playClip(events.first())
+            // Clips start from the newest (what just happened), a 24/7 camera's day from its first event.
+            events.isNotEmpty() -> playClip(if (timelineView) events.first() else events.last())
             else -> findLatestDay()
         }
     }
@@ -506,6 +522,60 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         e?.let { playEvent(it) }
     }
 
+
+    // ---- clips (cameras without 24/7) ------------------------------------------------------
+
+    /** The previous / next clip of the day (in time order) from the one playing; the first or last if none is. */
+    fun stepClip(forward: Boolean) {
+        val list = events
+        if (list.isEmpty()) return
+        val i = clip?.let { c -> list.indexOfFirst { it.id == c.id } } ?: -1
+        val j = if (i < 0) (if (forward) 0 else list.lastIndex) else i + if (forward) 1 else -1
+        list.getOrNull(j)?.let { playClip(it) } // (the buttons are dimmed at either end: see hasClip)
+    }
+
+    fun hasClip(forward: Boolean): Boolean {
+        val c = clip ?: return events.isNotEmpty()
+        val i = events.indexOfFirst { it.id == c.id }
+        return if (forward) i in 0 until events.lastIndex else i > 0
+    }
+
+    /** Play / pause the clip; once it has ended (or failed), play it again. */
+    fun clipPlayPause() {
+        val c = clip
+        val phase = player.state.value.phase
+        if (c != null && mode == "clip" && (phase == StreamPlayer.Phase.ENDED || phase == StreamPlayer.Phase.ERROR)) playClip(c)
+        else togglePlay()
+    }
+
+    fun toggleAutoNext() {
+        autoNext = !autoNext
+        model.settings.autoNextClip = autoNext
+    }
+
+    /** How far into the clip the picture on screen is, 0..1 (null when no clip is playing). */
+    fun clipProgress(positionMs: Long): Float? {
+        val c = clip ?: return null
+        if (mode != "clip" || positionMs <= 0) return null
+        val dur = (c.endSec - c.startSec).coerceAtLeast(1)
+        val into = if (positionMs > 1_000_000_000_000L) positionMs / 1000.0 - dayStartSec() - c.startSec else positionMs / 1000.0
+        return (into / dur).toFloat().coerceIn(0f, 1f)
+    }
+
+    /** Clips: when one ends, the next one of the day plays (after a beat: its last frames are still being shown). */
+    private fun watchClips() = scope.launch {
+        player.state.distinctUntilChanged { a, b -> a.phase == b.phase }.collect { st ->
+            if (st.phase != StreamPlayer.Phase.ENDED) return@collect
+            val c = clip ?: return@collect
+            fun still() = clip?.id == c.id && mode == "clip" && tab == "playback" && !timelineView && !backgrounded && autoNext &&
+                player.state.value.phase == StreamPlayer.Phase.ENDED
+            if (!still()) return@collect
+            kotlinx.coroutines.delay(900)
+            if (!still()) return@collect
+            val i = events.indexOfFirst { it.id == c.id }
+            if (i >= 0) events.getOrNull(i + 1)?.let { playClip(it) } // the day's last clip: it stays on its final frame
+        }
+    }
 
     private fun stopPlayback() {
         player.stopStream()
