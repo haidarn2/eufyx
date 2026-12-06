@@ -13,7 +13,7 @@ import java.io.File
 
 /** Desktop probe for exercising the protocol against the real HomeBase. */
 fun main(args: Array<String>) {
-    println("eufy-fix core probe: ${args.joinToString(" ")}")
+    println("eufyx core probe: ${args.joinToString(" ")}")
     val sessionFile = File(System.getenv("EUFY_SESSION") ?: "C:/Users/you/Documents/eufy-fix/.eufy-session.json")
     // Read-only: resumed into memory, never written back to the Node server's file.
     val store = FileSessionStore(sessionFile, readOnly = true)

@@ -80,7 +80,7 @@ fun SettingsPage(model: AppModel) {
             }
             Section("About") {
                 Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("eufy-fix for Android", color = C.text, fontSize = 15.sp, modifier = Modifier.weight(1f))
+                    Text("eufyx for Android", color = C.text, fontSize = 15.sp, modifier = Modifier.weight(1f))
                     Text("Version $version", color = C.muted, fontSize = 13.sp)
                 }
             }

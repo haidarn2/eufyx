@@ -331,7 +331,7 @@ private fun TopBar(onRefresh: () -> Unit) {
             contentAlignment = Alignment.Center,
         ) { Icon(Ic.home, null, tint = Color.White, modifier = Modifier.size(18.dp)) }
         Spacer(Modifier.width(10.dp))
-        Text("eufy-fix", fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = C.text)
+        Text(Wordmark, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = C.text)
         Spacer(Modifier.weight(1f))
         IconButton(onClick = onRefresh) { Icon(Ic.refresh, "Refresh", tint = C.text, modifier = Modifier.size(20.dp)) }
     }
