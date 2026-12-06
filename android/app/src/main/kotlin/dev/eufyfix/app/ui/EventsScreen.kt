@@ -49,7 +49,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -60,19 +64,27 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.eufyfix.app.AppModel
+import dev.eufyfix.app.EVENTS_MAX_DAYS
+import dev.eufyfix.app.EventsState
 import dev.eufyfix.core.api.RecordedEvent
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneOffset
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 
 /**
- * Every camera's events for one day, newest first (like the eufy app's Events tab): pick the day, filter by camera
- * and by what was detected, tap one to play it. Each event shows the snapshot the HomeBase keeps with it.
+ * Every camera's events, newest first, as one feed across days (like the eufy app's Events tab): it starts at the
+ * picked day (today by default) and older days load one at a time as the list nears its end. The date selector shows
+ * the day at the top of the list while scrolling; picking a day jumps to it. Filter by camera and by what was
+ * detected, tap an event to play it. Each event shows the snapshot the HomeBase keeps with it.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -88,23 +100,77 @@ fun EventsScreen(model: AppModel, onPlay: (RecordedEvent) -> Unit) {
     var camera by model::eventsCamera
     var type by rememberSaveable { mutableStateOf<String?>(null) }
     var picking by remember { mutableStateOf(false) }
-    val all = st.events
-    val shown = remember(all, camera, type) {
-        all?.filter { e -> (camera == null || e.sn == camera) && (type == null || type in e.types.ifEmpty { listOf("motion") }) }
-    }
+    // After EMPTY_PAUSE days in a row with nothing to show, the feed stops looking further back until asked; days
+    // before this index don't count towards that.
+    var resumeAt by rememberSaveable { mutableIntStateOf(0) }
+    val feed = remember(st, camera, type, resumeAt) { buildFeed(st, camera, type, resumeAt) }
+    val rows = feed.rows
     val order = model.settings.cameraOrder
     val cams = remember(home.cameras, order) {
         home.cameras.sortedWith(compareBy({ order.indexOf(it.sn).let { i -> if (i < 0) Int.MAX_VALUE else i } }, { it.name.lowercase() }))
     }
     val names = remember(home.cameras) { home.cameras.associate { it.sn to it.name } }
     val gridState = rememberLazyGridState()
-    // Back to the top when the day or a filter changes (not when the page comes back from the player).
-    var listKey by rememberSaveable { mutableStateOf("") }
-    LaunchedEffect(st.day, camera, type) {
-        val k = "${st.day}|$camera|$type"
-        if (listKey.isNotEmpty() && listKey != k) gridState.scrollToItem(0)
-        listKey = k
+    val scope = rememberCoroutineScope()
+    // The day at the top of the list, for the date selector: follows the scrolling (and loads nothing).
+    val topDay by remember(feed) { derivedStateOf { rows.getOrNull(gridState.firstVisibleItemIndex)?.day ?: feed.start } }
+    // A day to bring to the top once its header is in the list (after a filter change, or ‹ onto the day loading).
+    var pendingDay by remember { mutableStateOf<LocalDate?>(null) }
+    LaunchedEffect(feed, pendingDay) {
+        val p = pendingDay ?: return@LaunchedEffect
+        val i = rows.indexOfFirst { it is DayRow && it.day == p }
+        if (i >= 0) {
+            pendingDay = null
+            gridState.scrollToItem(i)
+        }
     }
+    // The user scrolling takes over from a jump still waiting for its day.
+    LaunchedEffect(gridState) { snapshotFlow { gridState.isScrollInProgress }.collect { if (it) pendingDay = null } }
+    // A new feed (another start day) starts at the top; a filter change starts the count of empty days again.
+    // (Not when the page comes back from the player: the saved key still matches.)
+    var seen by rememberSaveable { mutableStateOf("") }
+    LaunchedEffect(st.generation, camera, type) {
+        val k = "${st.generation}|$camera|$type"
+        val prev = seen
+        seen = k
+        if (prev.isEmpty() || prev == k) return@LaunchedEffect
+        resumeAt = 0
+        if (prev.substringBefore('|') != st.generation.toString()) {
+            pendingDay = null
+            gridState.scrollToItem(0)
+        }
+    }
+    // Near the end of the list: the next older day (one at a time; the model ignores the call while one loads).
+    LaunchedEffect(feed) {
+        if (feed.paused || st.end || rows.isEmpty()) return@LaunchedEffect
+        snapshotFlow { gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1 }
+            .map { it >= rows.size - PREFETCH_ROWS }
+            .distinctUntilChanged()
+            .collect { if (it) model.loadOlderEvents() }
+    }
+
+    // Show a day: scroll to it when it's in the feed, else start the feed over from it (or load it next if it's the
+    // day just below the feed's end).
+    fun goTo(d: LocalDate) {
+        val i = rows.indexOfFirst { it is DayRow && it.day == d }
+        val last = st.days.lastOrNull()
+        when {
+            i >= 0 -> scope.launch { gridState.scrollToItem(i) }
+            last != null && d == last.day.minusDays(1) && !st.end && last.events != null && st.days.none { it.loading } -> {
+                resumeAt = st.days.size
+                pendingDay = d
+                model.loadOlderEvents()
+            }
+            else -> model.loadEvents(d)
+        }
+    }
+    // Filters apply to the whole feed; the day on top stays on top.
+    fun filter(change: () -> Unit) {
+        pendingDay = topDay
+        change()
+    }
+    val top = st.days.firstOrNull()
+    val dayCount = feed.counts[topDay]
 
     androidx.compose.foundation.layout.BoxWithConstraints(
         Modifier.fillMaxSize().background(C.bg).windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)),
@@ -113,19 +179,24 @@ fun EventsScreen(model: AppModel, onPlay: (RecordedEvent) -> Unit) {
     val short = maxHeight < 480.dp
     Column(Modifier.fillMaxSize().wrapContentWidth(Alignment.CenterHorizontally).widthIn(max = 744.dp)) {
         val dayPicker: @Composable () -> Unit = {
-            IconButton(onClick = { model.loadEvents(st.day.minusDays(1)) }) { Icon(Ic.left, "Previous day", tint = C.text, modifier = Modifier.size(20.dp)) }
+            IconButton(onClick = { goTo(topDay.minusDays(1)) }) { Icon(Ic.left, "Previous day", tint = C.text, modifier = Modifier.size(20.dp)) }
             Row(
                 Modifier.clip(RoundedCornerShape(10.dp)).clickable { picking = true }.padding(horizontal = 10.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Icon(Ic.calendar, null, tint = C.muted, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(8.dp))
-                Text(dayTitle(st.day), color = C.text, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, maxLines = 1)
+                Text(dayTitle(topDay), color = C.text, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, maxLines = 1)
             }
-            val canNext = st.day < LocalDate.now()
-            IconButton(onClick = { if (canNext) model.loadEvents(st.day.plusDays(1)) }, enabled = canNext) {
+            val canNext = topDay < LocalDate.now()
+            IconButton(onClick = { if (canNext) goTo(topDay.plusDays(1)) }, enabled = canNext) {
                 Icon(Ic.right, "Next day", tint = if (canNext) C.text else C.line, modifier = Modifier.size(20.dp))
             }
+        }
+        // The refresh button: the top day again, and back up to it.
+        val refresh: () -> Unit = {
+            model.loadEvents()
+            scope.launch { gridState.scrollToItem(0) }
         }
         if (short) {
             Row(Modifier.fillMaxWidth().height(56.dp).padding(start = 20.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -133,20 +204,20 @@ fun EventsScreen(model: AppModel, onPlay: (RecordedEvent) -> Unit) {
                 Spacer(Modifier.width(12.dp))
                 dayPicker()
                 Spacer(Modifier.weight(1f))
-                if (shown != null) Text(plural(shown.size, "event"), color = C.muted, fontSize = 12.sp, maxLines = 1)
-                IconButton(onClick = { model.loadEvents() }) { Icon(Ic.refresh, "Refresh", tint = C.text, modifier = Modifier.size(20.dp)) }
+                if (dayCount != null) Text(plural(dayCount, "event"), color = C.muted, fontSize = 12.sp, maxLines = 1)
+                IconButton(onClick = refresh) { Icon(Ic.refresh, "Refresh", tint = C.text, modifier = Modifier.size(20.dp)) }
             }
         } else {
             // Title and refresh.
             Row(Modifier.fillMaxWidth().height(56.dp).padding(start = 20.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("Events", fontWeight = FontWeight.SemiBold, fontSize = 20.sp, color = C.text, modifier = Modifier.weight(1f))
-                IconButton(onClick = { model.loadEvents() }) { Icon(Ic.refresh, "Refresh", tint = C.text, modifier = Modifier.size(20.dp)) }
+                IconButton(onClick = refresh) { Icon(Ic.refresh, "Refresh", tint = C.text, modifier = Modifier.size(20.dp)) }
             }
             // Day: ‹ label ›, the label opens a calendar.
             Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 dayPicker()
                 Spacer(Modifier.weight(1f))
-                if (shown != null) Text(plural(shown.size, "event"), color = C.muted, fontSize = 12.sp, maxLines = 1, modifier = Modifier.padding(end = 12.dp))
+                if (dayCount != null) Text(plural(dayCount, "event"), color = C.muted, fontSize = 12.sp, maxLines = 1, modifier = Modifier.padding(end = 12.dp))
             }
         }
         // Filters: camera (menu), then what was detected.
@@ -159,62 +230,60 @@ fun EventsScreen(model: AppModel, onPlay: (RecordedEvent) -> Unit) {
                 Box {
                     FilterChip(camera?.let { names[it] ?: it } ?: "All cameras", selected = camera != null, dropdown = true) { open = true }
                     DropdownMenu(open, onDismissRequest = { open = false }, containerColor = C.panel) {
-                        DropdownMenuItem(text = { Text("All cameras", color = C.text) }, onClick = { camera = null; open = false })
-                        for (c in cams) DropdownMenuItem(text = { Text(c.name, color = C.text) }, onClick = { camera = c.sn; open = false })
+                        DropdownMenuItem(text = { Text("All cameras", color = C.text) }, onClick = { filter { camera = null }; open = false })
+                        for (c in cams) DropdownMenuItem(text = { Text(c.name, color = C.text) }, onClick = { filter { camera = c.sn }; open = false })
                     }
                 }
             }
-            item(key = "all") { FilterChip("All", selected = type == null) { type = null } }
+            item(key = "all") { FilterChip("All", selected = type == null) { filter { type = null } } }
             for (t in listOf("person", "vehicle", "pet", "motion")) item(key = t) {
-                FilterChip(EVENT_LABEL[t] ?: t, selected = type == t, icon = t) { type = if (type == t) null else t }
+                FilterChip(EVENT_LABEL[t] ?: t, selected = type == t, icon = t) { filter { type = if (type == t) null else t } }
             }
         }
 
         PullToRefreshBox(
-            isRefreshing = st.loading && all != null,
+            isRefreshing = top != null && top.loading && top.events != null,
             onRefresh = { model.loadEvents() },
             modifier = Modifier.fillMaxSize(),
         ) {
-            when {
-                all == null && st.error == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(Modifier.size(26.dp), strokeWidth = 2.dp, color = C.muted)
-                }
-                all == null -> Message("Couldn't load events: ${st.error}")
-                shown.isNullOrEmpty() -> Message(
-                    when {
-                        all.isEmpty() -> if (st.day == LocalDate.now()) "Nothing recorded yet today." else "Nothing recorded on this day."
-                        else -> "No events match these filters."
-                    },
-                )
-                else -> LazyVerticalGrid(
-                    state = gridState,
-                    // One column on every screen (same list folded or unfolded); rows stop growing past 720 dp.
-                    columns = GridCells.Fixed(1),
-                    contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 16.dp + LocalBottomClearance.current),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                    modifier = Modifier.fillMaxSize(),
-                ) {
-                    // Grouped by hour: "5 PM".
-                    var lastHour = -1
-                    var headers = 0
-                    for (e in shown) {
-                        val h = e.startSec / 3600
-                        if (h != lastHour) {
-                            lastHour = h
-                            headers++
-                            // Unique even if an hour comes round again (keys must never repeat in a lazy list).
-                            item(key = "h$h#$headers", span = { GridItemSpan(maxLineSpan) }) {
-                                Text(hourLabel(h), color = C.muted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(start = 8.dp, top = 12.dp, bottom = 4.dp))
-                            }
+            if (rows.isEmpty()) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(Modifier.size(26.dp), strokeWidth = 2.dp, color = C.muted)
+            } else LazyVerticalGrid(
+                state = gridState,
+                // One column on every screen (same list folded or unfolded); rows stop growing past 720 dp.
+                columns = GridCells.Fixed(1),
+                contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 16.dp + LocalBottomClearance.current),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                items(
+                    rows,
+                    key = { it.key },
+                    span = { if (it is EventItem) GridItemSpan(1) else GridItemSpan(maxLineSpan) },
+                    contentType = { it.type },
+                ) { r ->
+                    when (r) {
+                        is DayRow -> DayHeader(r.day, r.count, r.first)
+                        // Grouped by hour: "5 PM".
+                        is HourRow -> Text(hourLabel(r.hour), color = C.muted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(start = 8.dp, top = 12.dp, bottom = 4.dp))
+                        is EventItem -> EventRow(model, r.e, names[r.e.sn] ?: r.e.sn) { onPlay(r.e) }
+                        is LoadingRow -> Box(Modifier.fillMaxWidth().padding(vertical = 18.dp), contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = C.muted)
                         }
-                        item(key = e.sn + e.id) { EventRow(model, e, names[e.sn] ?: e.sn) { onPlay(e) } }
+                        is ErrorRow -> FeedNote("Couldn't load ${dayLabel(r.day).let { if (it == "Today" || it == "Yesterday") it.lowercase() else it }}: ${r.message}", "Retry") {
+                            model.retryEventsDay(r.day)
+                        }
+                        is PauseRow -> FeedNote(r.message, "Look further back") { resumeAt = st.days.size }
+                        is EndRow -> FeedNote("Showing $EVENTS_MAX_DAYS days, back to ${shortDate(r.day)}.", "Continue from ${shortDate(r.next)}") {
+                            model.loadEvents(r.next)
+                        }
                     }
                 }
             }
-            if (st.error != null && all != null) {
+            if (top != null && top.error != null && top.events != null) {
                 Text(
-                    "Couldn't refresh: ${st.error}", color = C.text, fontSize = 12.sp,
+                    "Couldn't refresh: ${top.error}", color = C.text, fontSize = 12.sp,
                     modifier = Modifier.align(Alignment.BottomCenter).padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 16.dp + LocalBottomClearance.current)
                         .background(C.panel2, RoundedCornerShape(10.dp)).padding(horizontal = 12.dp, vertical = 8.dp),
                 )
@@ -227,7 +296,7 @@ fun EventsScreen(model: AppModel, onPlay: (RecordedEvent) -> Unit) {
         val zone = ZoneOffset.UTC
         val tall = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp >= 560
         val state = rememberDatePickerState(
-            initialSelectedDateMillis = st.day.atStartOfDay(zone).toInstant().toEpochMilli(),
+            initialSelectedDateMillis = topDay.atStartOfDay(zone).toInstant().toEpochMilli(),
             initialDisplayMode = if (tall) androidx.compose.material3.DisplayMode.Picker else androidx.compose.material3.DisplayMode.Input,
             selectableDates = object : SelectableDates {
                 override fun isSelectableDate(utcTimeMillis: Long) = Instant.ofEpochMilli(utcTimeMillis).atZone(zone).toLocalDate() <= LocalDate.now()
@@ -238,7 +307,7 @@ fun EventsScreen(model: AppModel, onPlay: (RecordedEvent) -> Unit) {
             onDismissRequest = { picking = false },
             confirmButton = {
                 TextButton(onClick = {
-                    state.selectedDateMillis?.let { model.loadEvents(Instant.ofEpochMilli(it).atZone(zone).toLocalDate()) }
+                    state.selectedDateMillis?.let { goTo(Instant.ofEpochMilli(it).atZone(zone).toLocalDate()) }
                     picking = false
                 }) { Text("Show") }
             },
@@ -248,12 +317,94 @@ fun EventsScreen(model: AppModel, onPlay: (RecordedEvent) -> Unit) {
     }
 }
 
+/** Rows this close to the end of the list start loading the next older day (about a screen ahead). */
+private const val PREFETCH_ROWS = 12
+
+/** Days in a row with nothing to show before the feed stops looking further back on its own. */
+private const val EMPTY_PAUSE = 7
+
+/** One row of the events list, with the day it belongs to (the date selector follows the top row's day). */
+private sealed class FeedRow(val key: String, val day: LocalDate, val type: Int)
+private class DayRow(day: LocalDate, val count: Int?, val first: Boolean) : FeedRow("d$day", day, 0)
+private class HourRow(day: LocalDate, val hour: Int, n: Int) : FeedRow("d$day-h$hour#$n", day, 1)
+private class EventItem(day: LocalDate, val e: RecordedEvent) : FeedRow("e${e.sn}${e.id}", day, 2)
+private class LoadingRow(day: LocalDate) : FeedRow("l$day", day, 3)
+private class ErrorRow(day: LocalDate, val message: String) : FeedRow("x$day", day, 4)
+private class PauseRow(day: LocalDate, val message: String) : FeedRow("pause", day, 4)
+private class EndRow(day: LocalDate, val next: LocalDate) : FeedRow("end", day, 4)
+
+private class Feed(val start: LocalDate, val rows: List<FeedRow>, val counts: Map<LocalDate, Int>, val paused: Boolean)
+
+/** The feed's days as list rows, filtered: per day a header, then its events under hour headers. */
+private fun buildFeed(st: EventsState, camera: String?, type: String?, resumeAt: Int): Feed {
+    val rows = ArrayList<FeedRow>()
+    val counts = HashMap<LocalDate, Int>()
+    val filtered = camera != null || type != null
+    var emptyRun = 0
+    var emptyNewest: LocalDate? = null
+    for ((i, d) in st.days.withIndex()) {
+        val shown = d.events?.let { all ->
+            if (!filtered) all else all.filter { e -> (camera == null || e.sn == camera) && (type == null || type in e.types.ifEmpty { listOf("motion") }) }
+        }
+        rows += DayRow(d.day, shown?.size, i == 0)
+        when {
+            shown == null && d.error != null -> rows += ErrorRow(d.day, d.error)
+            shown == null -> rows += LoadingRow(d.day)
+            else -> {
+                counts[d.day] = shown.size
+                var lastHour = -1
+                var headers = 0
+                for (e in shown) {
+                    val h = e.startSec / 3600
+                    if (h != lastHour) {
+                        lastHour = h
+                        headers++
+                        // Unique even if an hour comes round again (keys must never repeat in a lazy list).
+                        rows += HourRow(d.day, h, headers)
+                    }
+                    rows += EventItem(d.day, e)
+                }
+                if (shown.isNotEmpty()) emptyRun = 0
+                else if (i >= resumeAt) {
+                    if (emptyRun == 0) emptyNewest = d.day
+                    emptyRun++
+                }
+            }
+        }
+    }
+    val last = st.days.lastOrNull()
+    val paused = emptyRun >= EMPTY_PAUSE && !st.end && last != null && !last.loading && last.events != null
+    if (paused && last != null) {
+        val what = if (filtered) "No matching events" else "No events"
+        rows += PauseRow(last.day, "$what from ${shortDate(last.day)} to ${shortDate(emptyNewest ?: last.day)}.")
+    }
+    if (st.end && last != null) rows += EndRow(last.day, last.day.minusDays(1))
+    return Feed(st.start, rows, counts, paused)
+}
+
+/** A day's header in the feed: "Today", "Yesterday", "Thu, Dec 3", with its count (once loaded) on the right. */
 @Composable
-private fun Message(text: String) {
-    Box(Modifier.fillMaxSize().padding(32.dp), contentAlignment = Alignment.TopCenter) {
-        Text(text, color = C.muted, fontSize = 14.sp, modifier = Modifier.padding(top = 40.dp))
+private fun DayHeader(day: LocalDate, count: Int?, first: Boolean) {
+    Row(
+        Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = if (first) 4.dp else 20.dp, bottom = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(dayLabel(day), color = C.text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, modifier = Modifier.weight(1f))
+        if (count != null) Text(if (count == 0) "No events" else plural(count, "event"), color = C.muted, fontSize = 12.sp, maxLines = 1)
     }
 }
+
+/** A line of text in the feed with an action under it (a day's error, the end of the feed). */
+@Composable
+private fun FeedNote(text: String, action: String, onAction: () -> Unit) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(text, color = C.muted, fontSize = 13.sp, textAlign = TextAlign.Center)
+        TextButton(onClick = onAction) { Text(action) }
+    }
+}
+
+private fun shortDate(d: LocalDate): String =
+    d.format(java.time.format.DateTimeFormatter.ofPattern(if (d.year == LocalDate.now().year) "MMM d" else "MMM d, yyyy", java.util.Locale.getDefault()))
 
 @Composable
 private fun FilterChip(label: String, selected: Boolean, icon: String? = null, dropdown: Boolean = false, onClick: () -> Unit) {

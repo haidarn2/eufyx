@@ -25,6 +25,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -46,13 +47,30 @@ data class HomeState(
     val noPicture: Set<String> = emptySet(),
 )
 
-/** The events page: one day's events across all cameras, newest first (null while the first load runs). */
-data class EventsState(
-    val day: LocalDate = LocalDate.now(),
+/** One day of the events feed: every camera's events, newest first (`events` null until it has loaded once). */
+data class EventsDay(
+    val day: LocalDate,
     val events: List<RecordedEvent>? = null,
     val error: String? = null,
     val loading: Boolean = false,
 )
+
+/**
+ * The events page: a feed of days, newest first, from [start] back. Older days are added one at a time as the list
+ * is scrolled (at most [EVENTS_MAX_DAYS] per feed). [generation] changes whenever the feed starts over (another
+ * start day), so the page knows to go back to the top.
+ */
+data class EventsState(
+    val start: LocalDate = LocalDate.now(),
+    val days: List<EventsDay> = emptyList(),
+    /** The feed holds [EVENTS_MAX_DAYS] days; no more are added (the page offers to continue from an older day). */
+    val end: Boolean = false,
+    val generation: Int = 0,
+    /** Started on "today": moves on to the new day after midnight. */
+    val followsToday: Boolean = true,
+)
+
+const val EVENTS_MAX_DAYS = 30
 
 /** Everything the screens share: the backend, the device list, card pictures and the events page. */
 class AppModel(app: Application) : AndroidViewModel(app) {
@@ -70,7 +88,9 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     private var refreshJob: Job? = null
     @Volatile private var foreground = true
     private var eventsAt = 0L
-    private var eventsJob: Job? = null
+    /** Parent of the events feed's loads; replaced (and the loads cancelled) when the feed starts over. */
+    private var eventsJob: Job = kotlinx.coroutines.SupervisorJob(viewModelScope.coroutineContext[Job])
+    private var eventsGen = 0
     private val _events = MutableStateFlow(EventsState())
     val events: StateFlow<EventsState> = _events.asStateFlow()
     /** Event pictures: decoded in memory (by size), JPEGs on disk (they never change). */
@@ -136,7 +156,8 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             while (isActive) {
                 delay(120_000)
-                if (foreground && eventsWatched && _events.value.day == LocalDate.now()) loadEvents()
+                val ev = _events.value
+                if (foreground && eventsWatched && (ev.start == LocalDate.now() || ev.followsToday)) loadEvents()
             }
         }
         viewModelScope.launch(Dispatchers.IO) { trimEventPictures() }
@@ -260,8 +281,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         runCatching { backend.close() }
         backend = Backends.create(getApplication(), settings)
         _home.value = HomeState()
-        eventsJob?.cancel()
-        _events.value = EventsState()
+        clearEvents()
         startBackend()
     }
 
@@ -321,8 +341,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         backend = Backends.create(getApplication(), settings)
         pictureFailed.clear()
         cache.clear()
-        eventsJob?.cancel()
-        _events.value = EventsState()
+        clearEvents()
         eventPics.evictAll()
         withContext(Dispatchers.IO) {
             eventDir.listFiles()?.forEach { it.delete() }
@@ -397,26 +416,88 @@ class AppModel(app: Application) : AndroidViewModel(app) {
 
     fun snapshot(sn: String) = viewModelScope.launch { loadPicture(sn, live = true) }
 
-    /** Load a day's events for every camera (`day` null = the day shown). Keeps the old list up meanwhile. */
+    /**
+     * `day` given: start the events feed over at that day (it lands at the top of the page). `day` null: freshen the
+     * feed's top day in place (the rest stays, the scroll position too), or start the feed if there is none yet, or
+     * move it on to today after midnight.
+     */
     fun loadEvents(day: LocalDate? = null) {
-        val d = day ?: _events.value.day
-        eventsJob?.cancel()
-        _events.update { if (it.day == d) it.copy(loading = true, error = null) else EventsState(d, null, null, true) }
-        eventsJob = viewModelScope.launch {
-            // Right after launch the device list may still be on its way.
-            val cams = kotlinx.coroutines.withTimeoutOrNull(30_000) { home.first { it.cameras.isNotEmpty() || !it.loading } }?.cameras.orEmpty()
-            val results = kotlinx.coroutines.coroutineScope {
-                cams.map { c -> async { runCatching { backend.events(c.sn, d.toString()) } } }.awaitAll()
+        val now = LocalDate.now()
+        val st = _events.value
+        if (day == null && st.days.isNotEmpty() && !(st.followsToday && st.start != now)) {
+            retryEventsDay(st.start)
+            return
+        }
+        val d = minOf(day ?: if (st.followsToday) now else st.start, now)
+        eventsJob.cancel()
+        eventsJob = kotlinx.coroutines.SupervisorJob(viewModelScope.coroutineContext[Job])
+        val gen = ++eventsGen
+        _events.value = EventsState(start = d, days = listOf(EventsDay(d, loading = true)), generation = gen, followsToday = d == now)
+        viewModelScope.launch(eventsJob) { fetchEventsDay(gen, d) }
+    }
+
+    /**
+     * Add the next older day to the feed. One day at a time (the HomeBase answers one database read at a time):
+     * nothing happens while a day is loading, after a day failed (it has its own retry), or once the feed is full.
+     */
+    fun loadOlderEvents() {
+        val st = _events.value
+        val last = st.days.lastOrNull() ?: return
+        if (st.end || st.days.any { it.loading } || last.events == null) return
+        if (st.days.size >= EVENTS_MAX_DAYS) {
+            _events.update { if (it.generation == st.generation) it.copy(end = true) else it }
+            return
+        }
+        val d = last.day.minusDays(1)
+        _events.update { if (it.generation == st.generation) it.copy(days = it.days + EventsDay(d, loading = true)) else it }
+        viewModelScope.launch(eventsJob) { fetchEventsDay(st.generation, d) }
+    }
+
+    /** Load one of the feed's days again (its error's retry; the top day for a refresh). Its old list stays up meanwhile. */
+    fun retryEventsDay(day: LocalDate) {
+        val st = _events.value
+        val cur = st.days.firstOrNull { it.day == day } ?: return
+        if (cur.loading) return
+        _events.update { s ->
+            if (s.generation != st.generation) s
+            else s.copy(days = s.days.map { if (it.day == day) it.copy(loading = true, error = null) else it })
+        }
+        viewModelScope.launch(eventsJob) { fetchEventsDay(st.generation, day) }
+    }
+
+    private fun clearEvents() {
+        eventsJob.cancel()
+        eventsJob = kotlinx.coroutines.SupervisorJob(viewModelScope.coroutineContext[Job])
+        _events.value = EventsState(generation = ++eventsGen)
+    }
+
+    /** Every camera's events for a day, into the feed of generation `gen` (dropped if the feed started over). */
+    private suspend fun fetchEventsDay(gen: Int, d: LocalDate) {
+        // Right after launch the device list may still be on its way.
+        val cams = kotlinx.coroutines.withTimeoutOrNull(30_000) { home.first { it.cameras.isNotEmpty() || !it.loading } }?.cameras.orEmpty()
+        val results = kotlinx.coroutines.coroutineScope {
+            cams.map { c -> async { runCatching { backend.events(c.sn, d.toString()) } } }.awaitAll()
+        }
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        val ok = results.mapNotNull { it.getOrNull() }
+        val failed = results.firstNotNullOfOrNull { it.exceptionOrNull() }
+        if (ok.isEmpty() && failed != null) {
+            android.util.Log.w("eufy-app", "events for $d failed: ${failed.message ?: failed}")
+            _events.update { s ->
+                if (s.generation != gen) s
+                else s.copy(days = s.days.map { if (it.day == d) it.copy(loading = false, error = failed.message ?: failed.toString()) else it })
             }
-            val ok = results.mapNotNull { it.getOrNull() }
-            val failed = results.firstNotNullOfOrNull { it.exceptionOrNull() }
-            if (ok.isEmpty() && failed != null) {
-                _events.update { if (it.day == d) it.copy(loading = false, error = failed.message ?: failed.toString()) else it }
-                return@launch
-            }
-            eventsAt = System.currentTimeMillis()
-            val list = ok.flatten().distinctBy { it.sn + it.id }.sortedByDescending { it.start }
-            _events.update { if (it.day == d) it.copy(events = list, loading = false, error = null) else it }
+            return
+        }
+        val list = ok.flatten().distinctBy { it.sn + it.id }.sortedByDescending { it.start }
+        _events.update { s ->
+            if (s.generation != gen) return@update s
+            if (d == s.start) eventsAt = System.currentTimeMillis()
+            // An event must not show under two days (the list's keys have to be unique).
+            val elsewhere = HashSet<String>()
+            for (o in s.days) if (o.day != d) o.events?.forEach { elsewhere += it.sn + it.id }
+            val mine = if (elsewhere.isEmpty()) list else list.filter { it.sn + it.id !in elsewhere }
+            s.copy(days = s.days.map { if (it.day == d) it.copy(events = mine, loading = false, error = null) else it })
         }
     }
 
