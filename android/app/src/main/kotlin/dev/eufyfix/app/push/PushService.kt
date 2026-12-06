@@ -99,31 +99,32 @@ class PushService : Service() {
         val name = d?.name ?: e.deviceName ?: "Camera"
         // A recognised face: its name from the push, else from the HomeBase's roster the app saved.
         val who = (e.personName ?: People.name(this, e.personId))?.trim()?.takeIf { it.isNotEmpty() && (e.personId != null || e.code == 3111) }
+        // eufy's own phrasing: "<camera>: <who> has been spotted".
         val what = when (e.kind) {
             "person" -> when {
-                who != null && People.isStranger(who) -> "Stranger detected"
-                who != null -> "$who detected"
-                e.code == 3111 -> "Someone familiar detected"
-                else -> "Person detected"
+                who != null && People.isStranger(who) -> "A stranger has been spotted"
+                who != null -> "$who has been spotted"
+                else -> "Someone has been spotted"
             }
-            "stranger" -> "Stranger detected"
-            "ring" -> "Someone rang the doorbell"
-            "vehicle" -> "Vehicle detected"
-            "pet" -> "Pet detected"
-            "motion" -> "Motion detected"
-            "sound" -> "Sound detected"
-            "crying" -> "Crying detected"
+            "stranger" -> "A stranger has been spotted"
+            "ring" -> "Someone is ringing the doorbell"
+            "vehicle" -> "A vehicle has been spotted"
+            "pet" -> "A pet has been spotted"
+            "motion" -> "Motion has been detected"
+            "sound" -> "Sound has been detected"
+            "crying" -> "Crying has been detected"
             "package" -> "Package activity"
-            "alarm" -> "Alarm"
+            "alarm" -> "The alarm went off"
             else -> e.body ?: "New event"
         }
+        val text = "$name: $what"
         val channel = when (e.kind) { "person", "stranger", "ring", "alarm" -> CH_ALERTS; "motion", "sound" -> CH_MOTION; else -> CH_EVENTS }
         val id = (sn ?: "").hashCode() xor (e.sentMs / 1000).toInt()
         val atSec = e.sentMs / 1000
         val b = Notification.Builder(this, channel)
             .setSmallIcon(R.drawable.ic_stat_eufy)
-            .setContentTitle(name)
-            .setContentText(what)
+            .setContentTitle(e.title?.takeIf { it.isNotBlank() } ?: "Eufy Security")
+            .setContentText(text)
             .setWhen(e.sentMs).setShowWhen(true)
             .setAutoCancel(true)
             .setCategory(if (e.kind == "ring") Notification.CATEGORY_CALL else Notification.CATEGORY_EVENT)
@@ -137,7 +138,7 @@ class PushService : Service() {
         val bmp = pic?.let { runCatching { BitmapFactory.decodeByteArray(it, 0, it.size) }.getOrNull() }
         if (bmp != null) {
             b.setLargeIcon(bmp)
-            b.setStyle(Notification.BigPictureStyle().bigPicture(bmp).setSummaryText(what))
+            b.setStyle(Notification.BigPictureStyle().bigPicture(bmp).setSummaryText(text))
         }
         getSystemService(NotificationManager::class.java).notify(id, b.build())
     }
