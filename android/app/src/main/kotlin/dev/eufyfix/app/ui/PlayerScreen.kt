@@ -832,12 +832,8 @@ private fun MoreMenu(ctl: PlayerController, st: StreamPlayer.State, onAny: () ->
                 if (ctl.tab == "playback" && ctl.timelineView && ctl.mode != "clip") MenuRow("Speed") {
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) { for (sp in listOf(1, 2, 4, 8, 16)) Chip("$sp×", ctl.speed == sp, small = true) { ctl.changeSpeed(sp); onAny() } }
                 }
-                if (!ctl.timelineView) Row(
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable { ctl.toggleLoop(); onAny() }.padding(vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text("Loop clips", color = C.text, fontSize = 14.sp, modifier = Modifier.weight(1f))
-                    androidx.compose.material3.Switch(ctl.loopClips, onCheckedChange = { ctl.toggleLoop(); onAny() })
+                if (!ctl.timelineView) MenuRow("When a clip ends") {
+                    Segmented(listOf("next" to "Next", "loop" to "Loop", "stop" to "Stop"), ctl.clipEnd, small = true) { ctl.chooseClipEnd(it); onAny() }
                 }
                 MenuRow("Timeline") {
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {

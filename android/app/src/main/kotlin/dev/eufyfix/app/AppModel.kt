@@ -618,10 +618,10 @@ class Settings(context: Context) {
         set(v) = prefs.edit().putInt("pbSpeed", v).apply()
 
     /** Clips (cameras without 24/7): play the next one when one ends. */
-    /** A clip that has played to its end starts again (else it stops on its last frame). */
-    var loopClips: Boolean
-        get() = prefs.getBoolean("loopClips", false)
-        set(v) = prefs.edit().putBoolean("loopClips", v).apply()
+    /** When a clip has played to its end: "next" (the next clip in the list), "loop" (it again) or "stop". */
+    var clipEnd: String
+        get() = prefs.getString("clipEnd", null) ?: "next"
+        set(v) = prefs.edit().putString("clipEnd", v).apply()
 
     /** Learned from the HomeBase: whether a camera has 24/7 footage, and when that was seen (ms); null = never checked. */
     fun continuous(sn: String): Pair<Boolean, Long>? {

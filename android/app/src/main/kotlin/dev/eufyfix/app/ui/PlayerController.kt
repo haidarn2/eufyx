@@ -112,7 +112,8 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     /** Timeline zoom: seconds shown across its width (the playhead sits in the middle). */
     var span by mutableStateOf(3 * 3600f)
     /** Clips: play the next one when one ends. */
-    var loopClips by mutableStateOf(model.settings.loopClips)
+    /** When a clip ends: "next" | "loop" | "stop" (see Settings.clipEnd). */
+    var clipEnd by mutableStateOf(model.settings.clipEnd)
         private set
 
     /** The camera records 24/7 (see AppModel.recordsContinuously). */
@@ -863,9 +864,9 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         else togglePlay()
     }
 
-    fun toggleLoop() {
-        loopClips = !loopClips
-        model.settings.loopClips = loopClips
+    fun chooseClipEnd(v: String) {
+        clipEnd = v
+        model.settings.clipEnd = v
     }
 
     /** How far into the clip the picture on screen is, 0..1 (null when no clip is playing). */
@@ -878,18 +879,22 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     }
 
     /**
-     * Clips: one that has played to its end stops on its last frame (play starts it again), or, with looping on,
-     * starts again after a beat. It never moves on to another clip or to live by itself.
+     * Clips: one that has played to its end (after a beat: its last frames are still being shown) is followed by
+     * the next one in the list (later in the day), or plays again, or stays on its last frame (play starts it
+     * again), as chosen in the menu. After the list's last clip it stops: it never goes to live by itself.
      */
     private fun watchClips() = scope.launch {
         player.state.distinctUntilChanged { a, b -> a.phase == b.phase }.collect { st ->
             if (st.phase != StreamPlayer.Phase.ENDED) return@collect
             val c = clip ?: return@collect
-            fun still() = clip?.id == c.id && mode == "clip" && tab == "playback" && !backgrounded && loopClips &&
+            fun still() = clip?.id == c.id && mode == "clip" && tab == "playback" && !backgrounded && clipEnd != "stop" &&
                 player.state.value.phase == StreamPlayer.Phase.ENDED
             if (!still()) return@collect
-            kotlinx.coroutines.delay(600)
-            if (still()) playClip(c)
+            kotlinx.coroutines.delay(700)
+            if (!still()) return@collect
+            if (clipEnd == "loop") return@collect playClip(c)
+            val i = events.indexOfFirst { it.id == c.id }
+            events.getOrNull(i + 1)?.takeIf { i >= 0 }?.let { playClip(it) }
         }
     }
 
