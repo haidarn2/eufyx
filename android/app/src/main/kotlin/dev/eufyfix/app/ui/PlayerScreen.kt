@@ -176,6 +176,14 @@ fun PlayerScreen(
                         pictureRect = pictureRect,
                         onDoubleTap = if (!canSkip) null else { p, w -> tapSkip.tap(if (p.x < w / 2) -1 else 1, skipScope) },
                         onTap = { p, w ->
+                            // Live on a PTZ camera: a tap on the wide lens puts the crosshair there and aims.
+                            val r = wideRect.value
+                            if (canAim && ctl.crosshair != CrosshairStyle.OFF && r != null && r.contains(p)) {
+                                haptics.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
+                                aimPos.value = androidx.compose.ui.geometry.Offset((p.x - r.left) / r.width, (p.y - r.top) / r.height)
+                                ctl.aimAt(aimPos.value.x, aimPos.value.y)
+                                return@VideoSurface
+                            }
                             // A further tap while a skip is adding up counts too (like a video app's).
                             val dir = if (p.x < w / 2) -1 else 1
                             if (canSkip && tapSkip.active(dir)) tapSkip.tap(dir, skipScope)

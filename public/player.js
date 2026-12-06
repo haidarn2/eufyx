@@ -1144,7 +1144,7 @@ export class Player {
     return this.mode === "clip" || (this.mode == null && !this.timelineView);
   }
 
-  // ---- stage input: double-click / double-tap to skip, long-press to aim, zoom and pan -----------------
+  // ---- stage input: double-click / double-tap to skip, click (or long-press) to aim, zoom and pan --------
 
   bindStage() {
     const stage = this.el.stage;
@@ -1175,6 +1175,16 @@ export class Player {
       down = null;
       if (!d || d.moved || d.aimed || e.pointerId !== d.id || this.zoom.suppressClick) return;
       if (performance.now() - d.t > 500) return;
+      // Live on a PTZ camera: a click (or tap) on the wide lens puts the crosshair there and turns the PTZ lens to it.
+      if (this.tab === "live" && this.aim.enabled()) {
+        const p = this.aim.toWide(e.clientX, e.clientY, false);
+        if (p) {
+          this.aim.pos = p;
+          this.aim.update(true);
+          this.aim.go();
+          return;
+        }
+      }
       // Double-click / double-tap either side to skip 10 s (playback); more clicks on that side add 10 s each.
       if (!(this.tab === "playback" && (this.mode === "cont" || this.mode === "clip"))) return;
       const r = stage.getBoundingClientRect();
