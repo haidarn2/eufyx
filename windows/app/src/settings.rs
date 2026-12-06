@@ -66,6 +66,10 @@ impl Settings {
     pub fn ptz_zoom(&self, sn: &str) -> i32 { self.map_get("ptzZoom", sn).and_then(Value::as_i64).unwrap_or(1) as i32 }
     pub fn set_ptz_zoom(&mut self, sn: &str, v: i32) { self.map_set("ptzZoom", sn, json!(v)) }
 
+    /// The player's list beside the picture (the clips, or a 24/7 camera's events) shown; E toggles it.
+    pub fn side_open(&self) -> bool { self.v.get("sideOpen").and_then(Value::as_bool).unwrap_or(true) }
+    pub fn set_side_open(&mut self, v: bool) { self.set("sideOpen", json!(v)) }
+
     pub fn playback_speed(&self) -> i32 { self.v.get("pbSpeed").and_then(Value::as_i64).unwrap_or(1) as i32 }
     pub fn set_playback_speed(&mut self, v: i32) { self.set("pbSpeed", json!(v)) }
 

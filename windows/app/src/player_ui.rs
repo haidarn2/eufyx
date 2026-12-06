@@ -131,7 +131,8 @@ impl PlayerScreen {
         let full = ui.max_rect();
         ui.painter().rect_filled(full, 0, Color32::BLACK);
         let live = self.ctl.tab == "live";
-        let list = !self.ctl.timeline_view();
+        let side_open = m.settings.side_open();
+        let list = !self.ctl.timeline_view() && side_open;
         let header_h = 64.0;
         let narrow = full.width() < 560.0;
         let tiny = full.width() < 420.0;
@@ -140,8 +141,12 @@ impl PlayerScreen {
         let min_panel = 300.0;
         let below = list && full.height() - header_h - full.width() * (9.0 / 16.0) >= min_panel;
         let side = list && !below && full.width() >= 1000.0;
+        // A 24/7 camera: its day's events beside the picture in a wide window (the strip stays over the picture).
+        let tl_side = self.ctl.timeline_view() && side_open && full.width() >= 1000.0 && full.height() >= 400.0;
+        // Room for the list, closed: the header's button opens it.
+        let can_side = full.width() >= 1000.0 || (!self.ctl.timeline_view() && full.height() - header_h - full.width() * (9.0 / 16.0) >= min_panel);
         let video_h = (full.width() * aspect).min(full.height() - header_h - min_panel);
-        let main = if side { Rect::from_min_max(full.min, Pos2::new(full.right() - 360.0, full.bottom())) } else { full };
+        let main = if side || tl_side { Rect::from_min_max(full.min, Pos2::new(full.right() - 360.0, full.bottom())) } else { full };
         let video_rect = if below { Rect::from_min_size(Pos2::new(full.left(), full.top() + header_h), Vec2::new(full.width(), video_h)) } else { main };
 
         // Keyboard.
@@ -213,7 +218,8 @@ impl PlayerScreen {
             let list_rect = Rect::from_min_max(Pos2::new(panel.left(), used + 1.0), panel.max);
             let mut lc = ui.new_child(egui::UiBuilder::new().max_rect(list_rect));
             lc.set_clip_rect(list_rect);
-            self.clip_list(&mut lc, m);
+            let current = self.ctl.clip.as_ref().map(|c| c.id.clone());
+            self.clip_list(&mut lc, m, current, false);
             if self.ctl.hint.is_some() {
                 hint_pill(ui, self.ctl.hint.as_deref().unwrap(), Pos2::new(video_rect.center().x, video_rect.bottom() - 24.0));
             }
@@ -226,6 +232,23 @@ impl PlayerScreen {
             let mut c = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(Pos2::new(r.left() + 8.0, r.top() + 18.0), Pos2::new(r.right() - 8.0, r.bottom() - 10.0))));
             self.strip(&mut c, m, &st, now, inline, false);
             strip_h = rows;
+        }
+        if tl_side {
+            let panel = Rect::from_min_max(Pos2::new(main.right(), full.top()), full.max);
+            ui.painter().rect_filled(panel, 0, BG);
+            ui.painter().rect_filled(Rect::from_min_size(panel.min, Vec2::new(1.0, panel.height())), 0, LINE);
+            let head = Rect::from_min_size(panel.min, Vec2::new(panel.width(), 48.0));
+            let n = self.ctl.events.len();
+            let title = format!("Events · {}{}", day_label(self.ctl.day), if n > 0 { format!(" · {n}") } else { String::new() });
+            text_clipped(ui, Pos2::new(head.left() + 16.0, head.center().y), Align2::LEFT_CENTER, &title, bold(12.5), MUTED, head.width() - 64.0);
+            if icon_button(ui, Pos2::new(head.right() - 24.0, head.center().y), 32.0, Icon::Close, 14.0, MUTED, Id::unique("pl-side-close"), true).on_hover_text("Hide the list (E)").clicked() {
+                m.settings.set_side_open(false);
+            }
+            let list_rect = Rect::from_min_max(Pos2::new(panel.left() + 1.0, head.bottom()), panel.max);
+            let mut lc = ui.new_child(egui::UiBuilder::new().max_rect(list_rect));
+            lc.set_clip_rect(list_rect);
+            let current = self.current_event(&st).map(|e| e.id);
+            self.clip_list(&mut lc, m, current, true);
         }
 
         // The header.
@@ -273,6 +296,16 @@ impl PlayerScreen {
         if eresp.clicked() {
             nav = Some(Nav::Events { sn: self.ctl.sn.clone(), day: self.ctl.day });
         }
+        // The list closed: a button to show it again.
+        let er = if can_side && !side_open {
+            let c = Pos2::new(er.left() - 26.0, hr.center().y);
+            if glass_button(ui, c, 40.0, Icon::Panel, 18.0, Id::unique("pl-side-open")).on_hover_text("Show the list (E)").clicked() {
+                m.settings.set_side_open(true);
+            }
+            Rect::from_min_max(Pos2::new(c.x - 20.0, er.top()), er.max)
+        } else {
+            er
+        };
         // Snapshot, and recording live.
         if picture {
             let y = hr.center().y;
@@ -350,9 +383,13 @@ impl PlayerScreen {
         if ui.ctx().egui_wants_keyboard_input() {
             return;
         }
-        let (space, left, right, up, down, shift, mkey, lkey, esc) = ui.input(|i| {
-            (i.key_pressed(Key::Space), i.key_pressed(Key::ArrowLeft), i.key_pressed(Key::ArrowRight), i.key_pressed(Key::ArrowUp), i.key_pressed(Key::ArrowDown), i.modifiers.shift, i.key_pressed(Key::M), i.key_pressed(Key::L), i.key_pressed(Key::Escape))
+        let (space, left, right, up, down, shift, mkey, lkey, esc, ekey) = ui.input(|i| {
+            (i.key_pressed(Key::Space), i.key_pressed(Key::ArrowLeft), i.key_pressed(Key::ArrowRight), i.key_pressed(Key::ArrowUp), i.key_pressed(Key::ArrowDown), i.modifiers.shift, i.key_pressed(Key::M), i.key_pressed(Key::L), i.key_pressed(Key::Escape), i.key_pressed(Key::E))
         });
+        if ekey {
+            let open = m.settings.side_open();
+            m.settings.set_side_open(!open);
+        }
         let live = self.ctl.tab == "live";
         if esc && self.more.open {
             self.more.open = false;
@@ -977,10 +1014,12 @@ impl PlayerScreen {
         }
     }
 
-    /// A camera without 24/7: the day's clips as rows, the one playing highlighted and kept in view.
-    fn clip_list(&mut self, ui: &mut Ui, m: &mut Model) {
-        let events = self.ctl.events.clone();
-        let current = self.ctl.clip.as_ref().map(|c| c.id.clone());
+    /// The day's clips as rows (a 24/7 camera's events newest first), `current` highlighted and kept in view.
+    fn clip_list(&mut self, ui: &mut Ui, m: &mut Model, current: Option<String>, newest_first: bool) {
+        let mut events = self.ctl.events.clone();
+        if newest_first {
+            events.reverse();
+        }
         if events.is_empty() {
             let r = ui.max_rect();
             if self.ctl.loading {
@@ -996,7 +1035,7 @@ impl PlayerScreen {
         let last: Option<String> = ui.data(|d| d.get_temp(id)).flatten();
         let mut scroll = egui::ScrollArea::vertical().id_salt("clip-list").auto_shrink(false);
         if last != current {
-            let i = current.as_ref().and_then(|c| events.iter().position(|e| &e.id == c)).unwrap_or(events.len().saturating_sub(1));
+            let i = current.as_ref().and_then(|c| events.iter().position(|e| &e.id == c)).unwrap_or(if newest_first { 0 } else { events.len().saturating_sub(1) });
             scroll = scroll.vertical_scroll_offset((i.saturating_sub(1)) as f32 * 90.0);
             ui.data_mut(|d| d.insert_temp(id, current.clone()));
         }
