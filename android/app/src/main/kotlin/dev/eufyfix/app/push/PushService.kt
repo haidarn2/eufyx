@@ -96,9 +96,9 @@ class PushService : Service() {
         val sn = e.deviceSn ?: d?.sn
         if (!settings.notifyKind(e.kind)) return
         if (sn != null && sn in settings.notifyMutedCameras) return
-        val name = d?.name ?: e.title ?: "Camera"
+        val name = d?.name ?: e.deviceName ?: "Camera"
         // A recognised face: its name from the push, else from the HomeBase's roster the app saved.
-        val who = (e.personName ?: People.name(this, e.personId))?.trim()?.takeIf { it.isNotEmpty() }
+        val who = (e.personName ?: People.name(this, e.personId))?.trim()?.takeIf { it.isNotEmpty() && (e.personId != null || e.code == 3111) }
         val what = when (e.kind) {
             "person" -> when {
                 who != null && People.isStranger(who) -> "Stranger detected"
@@ -128,7 +128,7 @@ class PushService : Service() {
             .setAutoCancel(true)
             .setCategory(if (e.kind == "ring") Notification.CATEGORY_CALL else Notification.CATEGORY_EVENT)
             .setGroup("events")
-            .setContentIntent(openApp(this, sn, atSec, id))
+            .setContentIntent(openApp(this, sn, atSec, id, record = e.recordId))
         if (sn != null) b.addAction(
             Notification.Action.Builder(null, "Live", openApp(this, sn, null, id + 1, live = true)).build(),
         )
@@ -183,12 +183,13 @@ class PushService : Service() {
             KeystoreSessionStore(c.applicationContext, "push.bin").clear()
         }
 
-        private fun openApp(c: Context, sn: String?, atSec: Long?, code: Int, live: Boolean = false): PendingIntent {
+        private fun openApp(c: Context, sn: String?, atSec: Long?, code: Int, live: Boolean = false, record: String? = null): PendingIntent {
             val i = Intent(c, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
                 if (sn != null) putExtra(MainActivity.EXTRA_SN, sn)
                 if (atSec != null) putExtra(MainActivity.EXTRA_AT, atSec)
                 if (live) putExtra(MainActivity.EXTRA_LIVE, true)
+                if (record != null) putExtra(MainActivity.EXTRA_RECORD, record)
             }
             return PendingIntent.getActivity(c, code, i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         }

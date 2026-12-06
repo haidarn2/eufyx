@@ -23,7 +23,7 @@ import dev.eufyfix.core.api.RecordedEvent
 private sealed interface Screen {
     data object Home : Screen
     /** `back`: where closing the player returns (home, or the HomeBase page it was opened from). `at`: start playback there (unix s). */
-    data class Player(val sn: String, val tab: String, val event: RecordedEvent?, val at: Long? = null, val back: Screen = Home) : Screen
+    data class Player(val sn: String, val tab: String, val event: RecordedEvent?, val at: Long? = null, val back: Screen = Home, val record: String? = null) : Screen
     data class HomeBase(val sn: String) : Screen
 }
 
@@ -31,12 +31,13 @@ class MainActivity : ComponentActivity() {
     private val model: AppModel by viewModels()
 
     /** A notification was tapped: the camera, and the moment (unix seconds) or live. */
-    private val opened = mutableStateOf<Triple<String, Long?, Boolean>?>(null)
+    private class Opened(val sn: String, val at: Long?, val live: Boolean, val record: String?)
+    private val opened = mutableStateOf<Opened?>(null)
 
     private fun takeIntent(i: android.content.Intent?) {
         val sn = i?.getStringExtra(EXTRA_SN) ?: return
         val at = i.getLongExtra(EXTRA_AT, 0L).takeIf { it > 0 }
-        opened.value = Triple(sn, at, i.getBooleanExtra(EXTRA_LIVE, false))
+        opened.value = Opened(sn, at, i.getBooleanExtra(EXTRA_LIVE, false), i.getStringExtra(EXTRA_RECORD))
         i.removeExtra(EXTRA_SN)
     }
 
@@ -64,6 +65,7 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_SN = "sn"
         const val EXTRA_AT = "at"
         const val EXTRA_LIVE = "live"
+        const val EXTRA_RECORD = "record"
     }
 
     // Android 17+ only lets an app reach LAN devices (the HomeBase) once the user allows local network access.
@@ -110,9 +112,9 @@ class MainActivity : ComponentActivity() {
                     SignInScreen(model, a)
                     return@EufyTheme
                 }
-                opened.value?.let { (sn, at, live) ->
+                opened.value?.let { o ->
                     opened.value = null
-                    screen = if (live) Screen.Player(sn, "live", null) else Screen.Player(sn, "playback", null, at)
+                    screen = if (o.live) Screen.Player(o.sn, "live", null) else Screen.Player(o.sn, "playback", null, o.at, record = o.record)
                 }
                 when (val s = screen) {
                     // Saved state (scroll positions, filters) outlives trips to the player and settings.
@@ -123,7 +125,7 @@ class MainActivity : ComponentActivity() {
                         )
                     }
                     is Screen.Player -> PlayerScreen(
-                        model, s.sn, s.tab, s.event, at = s.at, onClose = { screen = s.back },
+                        model, s.sn, s.tab, s.event, at = s.at, record = s.record, onClose = { screen = s.back },
                         onEvents = { sn, day ->
                             model.eventsCamera = sn
                             model.loadEvents(day)

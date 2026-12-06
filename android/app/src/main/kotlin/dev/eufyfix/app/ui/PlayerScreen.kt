@@ -78,7 +78,7 @@ private val NV_OPTIONS = listOf(1 to "Infrared", 2 to "Spotlight", 0 to "Off") /
 
 @Composable
 fun PlayerScreen(
-    model: AppModel, sn: String, startTab: String, event: RecordedEvent?, at: Long? = null, onClose: () -> Unit,
+    model: AppModel, sn: String, startTab: String, event: RecordedEvent?, at: Long? = null, record: String? = null, onClose: () -> Unit,
     onEvents: (sn: String, day: java.time.LocalDate) -> Unit = { _, _ -> },
 ) {
     val scope = rememberCoroutineScope()
@@ -86,7 +86,7 @@ fun PlayerScreen(
     val st by ctl.player.state.collectAsStateWithLifecycle()
     val activity = LocalContext.current as? Activity
 
-    LaunchedEffect(sn) { ctl.open(startTab, event, at) }
+    LaunchedEffect(sn) { ctl.open(startTab, event, at, record) }
     DisposableEffect(sn) { onDispose { ctl.close() } }
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
     DisposableEffect(lifecycle, ctl) {

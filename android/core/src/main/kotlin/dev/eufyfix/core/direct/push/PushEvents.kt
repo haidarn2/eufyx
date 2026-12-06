@@ -30,6 +30,10 @@ data class PushEvent(
     /** A recognised face: the station's person id, and the name if the push carries one. */
     val personId: String? = null,
     val personName: String? = null,
+    /** The station's id for the recording this event made (the HomeBase lists it under the same id). */
+    val recordId: String? = null,
+    /** The camera's name as eufy sent it. */
+    val deviceName: String? = null,
 )
 
 object PushEvents {
@@ -69,7 +73,10 @@ object PushEvents {
             title = deepest("title"),
             body = deepest("content") ?: deepest("body"),
             personId = deepest("person_id")?.takeIf { it != "0" && it != "-1" },
-            personName = deepest("person_name") ?: deepest("face_name"),
+            // eufy sends the recognised person's name as nick_name (with person_id); "Someone has been spotted" otherwise.
+            personName = deepest("nick_name") ?: deepest("person_name") ?: deepest("face_name"),
+            recordId = p["record_id"]?.let { (it as? JsonPrimitive)?.content }?.takeIf { it.isNotBlank() && it != "0" },
+            deviceName = p["name"].str?.takeIf { it.isNotBlank() },
         )
     }
 

@@ -86,7 +86,8 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     fun isToday() = day == LocalDate.now()
     fun covered(sec: Int) = ranges.any { sec >= it.first && sec < it.second }
 
-    fun open(startTab: String, event: RecordedEvent?, at: Long? = null) {
+    fun open(startTab: String, event: RecordedEvent?, at: Long? = null, record: String? = null) {
+        wantRecord = record
         watchLive()
         scope.launch {
             while (true) {
@@ -285,6 +286,9 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     }
 
     /** Playback at a moment (unix seconds): the event that starts there if there is one, else the 24/7 footage. */
+    /** From a notification: the recording it's about, by the station's id (matched before the time). */
+    private var wantRecord: String? = null
+
     fun showPlaybackAt(atSec: Long) {
         player.stopStream()
         resumeAt = null
@@ -338,8 +342,9 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
             a == "latest" -> events.lastOrNull()?.let { playEvent(it) } ?: ranges.lastOrNull()?.let { seekTo(it.second - 60) }
             a is Long -> {
                 // From a notification: the event that started around then (eufy's push comes a few seconds in).
-                val e = events.filter { kotlin.math.abs(it.startSec - (a - dayStartSec())) <= 90 }
-                    .minByOrNull { kotlin.math.abs(it.startSec - (a - dayStartSec())) }
+                val e = wantRecord?.let { r -> events.firstOrNull { it.id == r } }
+                    ?: events.filter { kotlin.math.abs(it.startSec - (a - dayStartSec())) <= 90 }
+                        .minByOrNull { kotlin.math.abs(it.startSec - (a - dayStartSec())) }
                 val sec = ((a - dayStartSec()) - 10).toInt().coerceAtLeast(0)
                 when {
                     e != null -> playEvent(e)
@@ -376,7 +381,8 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
                 val fresh = runCatching { model.backend.events(sn, day.toString(), fresh = true) }.getOrNull() ?: return@repeat
                 events = fresh
                 val rel = atSec - dayStartSec()
-                val e = fresh.filter { kotlin.math.abs(it.startSec - rel) <= 90 }.minByOrNull { kotlin.math.abs(it.startSec - rel) }
+                val e = wantRecord?.let { r -> fresh.firstOrNull { it.id == r } }
+                    ?: fresh.filter { kotlin.math.abs(it.startSec - rel) <= 90 }.minByOrNull { kotlin.math.abs(it.startSec - rel) }
                 if (e != null) { message = null; playEvent(e); return@launch }
             }
             message = "That recording isn't on the HomeBase (yet)."
