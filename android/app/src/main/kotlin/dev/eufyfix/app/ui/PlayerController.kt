@@ -956,6 +956,8 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
             android.util.Log.d("eufy-app", "24/7 stream ${if (st.phase == StreamPlayer.Phase.ERROR) "failed (${st.error})" else "ended"} at ${clock12(sec, seconds = true)}: opening it again")
             showHint("Reconnecting to the recording…")
             stopPlayback()
+            // A fresh connection: once the HomeBase's 24/7 playback is stuck, it stays stuck on that one.
+            runCatching { model.backend.linkStalled(sn) }
             seekTo(sec)
         }
     }
@@ -977,6 +979,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
                 android.util.Log.d("eufy-app", "24/7 stream went quiet at ${clock12(pos, seconds = true)} (${quiet} ms): opening it again")
                 showHint("Reconnecting to the recording…")
                 stopPlayback()
+                runCatching { model.backend.linkStalled(sn) }
                 seekTo(pos + 1)
                 continue
             }

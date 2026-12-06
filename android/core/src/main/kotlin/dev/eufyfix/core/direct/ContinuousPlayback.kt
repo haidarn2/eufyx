@@ -50,6 +50,10 @@ internal object ContinuousPlayback {
     /** Nothing at all (not one datagram) this long after asking: ask once more (the HomeBase can miss it, e.g. while
      * it's still serving a session that went away with the old network). */
     private const val REASK_MS = 4_500L
+    /** At most one play this often (see startFeed). */
+    private const val MIN_FEED_GAP_MS = 1_500L
+    /** Between a stop and the next play. */
+    private const val STOP_GAP_MS = 300L
     /** A seek's answer starts at the keyframe at or just after the time asked for: within this. */
     private const val NEAR_MS = 120_000L
     /** Footage further on than [NEAR_MS] is accepted only once this long has passed since asking. */
@@ -229,19 +233,34 @@ internal object ContinuousPlayback {
             tick.scheduleWithFixedDelay({ onTick() }, 8, 8, TimeUnit.MILLISECONDS)
         }
 
-        private fun halt() {
-            if (feed == 0) return
+        /** Stop the HomeBase's feed (if one runs); true when a stop went out. */
+        private fun halt(): Boolean {
+            if (feed == 0) return false
             feed = 0
+            lastStopAt = System.currentTimeMillis()
             try {
                 control(session, channel, CMD_PLAY, linkedMapOf("cmd" to 1, "play_type" to 0, "device_sn" to sn, "play_speed" to 1, "session_id" to 125, "sensor_id" to 0))
             } catch (_: Exception) {}
+            return true
+        }
+
+        /** When the last stop went out, and a play waiting for the gap after it (sent by the tick). */
+        private var lastStopAt = 0L
+        private var playDueAt = 0L
+
+        private fun sendPlay() {
+            playDueAt = 0L
+            lastFeedAt = System.currentTimeMillis()
+            playArgs?.let { control(session, channel, CMD_PLAY, it) }
         }
 
         private fun startFeed(fromTs: Long, seek: Boolean = false) {
             // Scrubbing: a refeed right after another one waits a moment (the latest place wins), so the HomeBase
             // isn't restarted dozens of times a second and gets to answer the place the timeline came to rest on.
             val now = System.currentTimeMillis()
-            if (seek && gate != null && !gotAny && now - lastFeedAt < REFEED_GAP_MS) {
+            // (And never more than one play every MIN_FEED_GAP_MS, answered or not: three in as many seconds
+            // wedged the HomeBase's 24/7 playback for good on that connection.)
+            if (seek && gate != null && ((!gotAny && now - lastFeedAt < REFEED_GAP_MS) || now - lastFeedAt < MIN_FEED_GAP_MS)) {
                 deferredFeed = fromTs
                 gate = Gate(fromTs, now, true)
                 awaitingSince = now
@@ -250,7 +269,7 @@ internal object ContinuousPlayback {
             deferredFeed = null
             lastFeedAt = now
             reasked = false
-            halt()
+            val stopped = halt()
             heldResume = null
             feed = feedFor()
             statFeeds++
@@ -266,7 +285,8 @@ internal object ContinuousPlayback {
                 "device_sn" to sn, "file_path" to "", "play_speed" to feed, "session_id" to 125, "index" to 0, "sensor_id" to 0, "key" to null,
             )
             playArgs = args
-            control(session, channel, CMD_PLAY, args)
+            // Right after a stop the HomeBase needs a moment before the next play (back to back, it can miss it).
+            if (stopped || now - lastStopAt < STOP_GAP_MS) playDueAt = maxOf(now, lastStopAt) + STOP_GAP_MS else sendPlay()
         }
 
         private fun lastQueuedVideoTs(): Long = queue.lastOrNull { it.video }?.ts ?: lastReleased ?: Long.MIN_VALUE
@@ -413,11 +433,17 @@ internal object ContinuousPlayback {
                         if (stepOne && it.video) { stepOne = false; anchored = false }
                     }
                     throttle()
-                    deferredFeed?.let { f -> if (gotAny || now - lastFeedAt >= REFEED_GAP_MS) { deferredFeed = null; startFeed(f, seek = true) } }
-                    if (feed != 0 && gate != null && deferredFeed == null && !gotAny && !reasked && now - lastFeedAt > REASK_MS) {
+                    if (playDueAt != 0L && now >= playDueAt) sendPlay()
+                    deferredFeed?.let { f -> if ((gotAny || now - lastFeedAt >= REFEED_GAP_MS) && now - lastFeedAt >= MIN_FEED_GAP_MS) { deferredFeed = null; startFeed(f, seek = true) } }
+                    if (feed != 0 && gate != null && deferredFeed == null && playDueAt == 0L && !gotAny && !reasked && now - lastFeedAt > REASK_MS) {
                         reasked = true
-                        log("$tag nothing from the HomeBase ${now - lastFeedAt} ms after asking: asking again")
-                        playArgs?.let { control(session, channel, CMD_PLAY, it) }
+                        log("$tag nothing from the HomeBase ${now - lastFeedAt} ms after asking: stopping and asking again")
+                        // A clean stop first, then the play again after the gap (a second play on top of one it's
+                        // stuck on doesn't help).
+                        val f = feed
+                        halt()
+                        feed = f
+                        playDueAt = now + STOP_GAP_MS
                     }
                     if (feed != 0 && gate != null && now - awaitingSince > NO_FOOTAGE_MS) {
                         end = IllegalStateException("the HomeBase sent no footage for that time"); ended = true
