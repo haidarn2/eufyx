@@ -38,6 +38,11 @@ internal object ContinuousPlayback {
     private const val CMD_SYNC = 6000
     private const val CMD_PLAY = 6001
     private const val NO_FOOTAGE_MS = 12_000L
+    /** Refeeds closer together than this (scrubbing) are coalesced: the HomeBase restarts its feed on each one. */
+    private const val REFEED_GAP_MS = 700L
+    /** Nothing at all (not one datagram) this long after asking: ask once more (the HomeBase can miss it, e.g. while
+     * it's still serving a session that went away with the old network). */
+    private const val REASK_MS = 4_500L
     private const val IDLE_END_MS = 15_000L
     private const val HISTORY_MS = 45_000L
     private const val HISTORY_BYTES = 32L * 1024 * 1024
@@ -168,6 +173,10 @@ internal object ContinuousPlayback {
         private var traceAny = false; private var traceVideo = false; private var traceRejected = 0
         private var lastFrameAt = 0L
         private var awaitingSince = t0
+        private var lastFeedAt = 0L
+        private var deferredFeed: Long? = null
+        private var reasked = false
+        private var playArgs: Map<String, Any?>? = null
         private var statVideo = 0; private var statAudio = 0; private var statDropped = 0; private var statFeeds = 0
         private var firstMs: Long? = null
         private var assembler = AccessUnitAssembler(AccessUnitAssembler.HB3_CHUNK) { statDropped++ }
@@ -202,6 +211,18 @@ internal object ContinuousPlayback {
         }
 
         private fun startFeed(fromTs: Long, seek: Boolean = false) {
+            // Scrubbing: a refeed right after another one waits a moment (the latest place wins), so the HomeBase
+            // isn't restarted dozens of times a second and gets to answer the place the timeline came to rest on.
+            val now = System.currentTimeMillis()
+            if (seek && gate != null && now - lastFeedAt < REFEED_GAP_MS) {
+                deferredFeed = fromTs
+                gate = Gate(fromTs, now, true)
+                awaitingSince = now
+                return
+            }
+            deferredFeed = null
+            lastFeedAt = now
+            reasked = false
             halt()
             heldResume = null
             feed = feedFor()
@@ -211,10 +232,12 @@ internal object ContinuousPlayback {
             awaitingSince = System.currentTimeMillis(); lastFrameAt = awaitingSince
             assembler.discard()
             assembler = AccessUnitAssembler(AccessUnitAssembler.HB3_CHUNK) { statDropped++ }
-            control(session, channel, CMD_PLAY, linkedMapOf(
+            val args = linkedMapOf<String, Any?>(
                 "play_type" to 0, "cmd" to 0, "begin_time" to Math.floorDiv(fromTs, 1000L) - (if (seek) 0 else PRE_ROLL_S),
                 "device_sn" to sn, "file_path" to "", "play_speed" to feed, "session_id" to 125, "index" to 0, "sensor_id" to 0, "key" to null,
-            ))
+            )
+            playArgs = args
+            control(session, channel, CMD_PLAY, args)
         }
 
         private fun lastQueuedVideoTs(): Long = queue.lastOrNull { it.video }?.ts ?: lastReleased ?: Long.MIN_VALUE
@@ -284,7 +307,7 @@ internal object ContinuousPlayback {
                             if (!u.keyframe || ts < g.from) { accept = false; if (trace && traceRejected++ < 3) log("$tag trace: rejected +${System.currentTimeMillis() - g.at} ms key=${u.keyframe} ts ${ts - g.from} ms vs request, ${u.data.size} B") }
                             else if (g.seek && ts > g.from + 15_000 && System.currentTimeMillis() - g.at < 600) accept = false
                             else {
-                                if (g.seek) log("$tag seek landed: ${System.currentTimeMillis() - g.at} ms, first keyframe ${ts - g.from} ms after the request")
+                                if (g.seek) log("$tag seek landed: ${System.currentTimeMillis() - g.at} ms, first keyframe ${(ts - g.from) / 1000} s after the time asked for")
                                 gate = null
                                 if (firstMs == null) firstMs = System.currentTimeMillis() - t0
                                 if (feedFor() != feed) tick.execute { synchronized(lock) { refeed() } }
@@ -347,6 +370,12 @@ internal object ContinuousPlayback {
                         if (stepOne && it.video) { stepOne = false; anchored = false }
                     }
                     throttle()
+                    deferredFeed?.let { f -> if (now - lastFeedAt >= REFEED_GAP_MS) startFeed(f, seek = true) }
+                    if (feed != 0 && gate != null && deferredFeed == null && !traceAny && !reasked && now - lastFeedAt > REASK_MS) {
+                        reasked = true
+                        log("$tag nothing from the HomeBase ${now - lastFeedAt} ms after asking: asking again")
+                        playArgs?.let { control(session, channel, CMD_PLAY, it) }
+                    }
                     if (feed != 0 && gate != null && now - awaitingSince > NO_FOOTAGE_MS) {
                         end = IllegalStateException("the HomeBase sent no footage for that time"); ended = true
                     } else if (feed != 0 && gate == null && !paused && queue.isEmpty() && now - lastFrameAt > IDLE_END_MS) {

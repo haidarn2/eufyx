@@ -141,10 +141,17 @@ fun Timeline(
 
     // Scrolled into the next or previous day and it became the day shown: the same moment, in its seconds.
     var shownDay by remember { mutableLongStateOf(dayKey) }
-    if (dayKey != shownDay) {
-        center += (shownDay - dayKey) * DAY.toFloat()
-        target = target?.let { it + ((shownDay - dayKey) * DAY).toInt() }
+    LaunchedEffect(dayKey) {
+        if (dayKey == shownDay) return@LaunchedEffect
+        val d = ((shownDay - dayKey) * DAY).toInt()
         shownDay = dayKey
+        // A fling or glide still running is heading for a place in the old day's seconds: stop it, and land on where
+        // it was going (in the new day's), else it would drag the view back a day (and the next seek a day further).
+        val gliding = motion?.isActive == true
+        motion?.cancel()
+        center += d
+        target = target?.let { it + d }
+        if (gliding) target?.let { center = it.toFloat() }
     }
 
     // Now to the fraction of a second, every frame, when zoomed in far enough for a whole-second step to show (the

@@ -332,7 +332,7 @@ internal class P2PSession(
         for (srv in c.servers) sendTo(srv, msg)
         // No direct path a while after the servers accepted the request: also try a relay (the punch keeps going;
         // whichever connects first wins).
-        if (relay == null && acceptedAtNs != 0L && now - acceptedAtNs > RELAY_AFTER_NS) {
+        if (relay == null && acceptedAtNs != 0L && now - acceptedAtNs > (if (NetworkBinder.cellular()) RELAY_AFTER_CELL_NS else RELAY_AFTER_NS)) {
             relay = Relay()
             log("[p2p $label] no direct path yet: trying a eufy relay")
         }
@@ -937,6 +937,8 @@ internal class P2PSession(
          * that works connects within a second or two; on an IPv6-only carrier with 464XLAT it never does).
          */
         const val RELAY_AFTER_NS = 2_500_000_000L
+        /** On mobile data (carrier NAT, often IPv6-only: punching seldom works), the relay starts alongside sooner. */
+        const val RELAY_AFTER_CELL_NS = 800_000_000L
         /** A relay handshake step that gets no answer this long is stuck: start over with another relay. */
         const val RELAY_STEP_TIMEOUT_NS = 4_000_000_000L
         const val LOCAL_NETWORK_BLOCKED = "this phone blocked the app from the local network (allow Nearby devices / local network access for eufyx)"

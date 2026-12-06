@@ -99,7 +99,9 @@ class StreamPlayer {
             // The seek has landed once a picture near its target is on screen (not one from before it).
             val target = _state.value.seekingTo
             // (Not while a handover is under way: the outgoing stream's pictures aren't the ones being waited for.)
-            if (target != null && !_state.value.handingOver && kotlin.math.abs(timestampMs - target) < 20_000) {
+            // (And only from a keyframe that came in after the seek was asked: a late frame of the stream it replaced
+            // can be near the target too, and would end the wait before the new stream had sent anything.)
+            if (target != null && !_state.value.handingOver && kotlin.math.abs(timestampMs - target) < 20_000 && lastKeyInNs >= seekAskedNs) {
                 android.util.Log.d("eufy-app", "seek shown ${(now - seekAskedNs) / 1_000_000} ms after it was asked (keyframe in ${(lastKeyInNs - seekAskedNs) / 1_000_000} ms)")
                 _state.update { it.copy(seekingTo = null, positionMs = timestampMs) }
                 lastUi = now
