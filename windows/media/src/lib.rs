@@ -10,6 +10,8 @@
 //! - [`StreamPlayer`]: one on-screen stream: a [`eufy_core::api::MediaSink`] that paces video and sound
 //!   ([`Pacer`]) and drives the above; a port of the Android app's StreamPlayer.
 //!
+//! - [`mp4`] / [`Recorder`]: a stream (or the frames on screen) stored as an MP4 file, as it came (no re-encoding).
+//!
 //! All times named `*_ns` are on [`now_ns`] (QueryPerformanceCounter).
 
 pub mod annexb;
@@ -21,8 +23,10 @@ mod gpu;
 mod hevc;
 mod hevc_dxva;
 mod mft;
+pub mod mp4;
 mod pacer;
 mod player;
+mod recorder;
 mod renderer;
 mod util;
 
@@ -32,5 +36,6 @@ pub use frame::{ColorSpace, Matrix, VideoFrame};
 pub use gpu::{Gpu, GpuLock};
 pub use pacer::Pacer;
 pub use player::{Phase, PlayerState, StreamPlayer};
+pub use recorder::{RecStatus, Recorder};
 pub use renderer::{Rect, VideoRenderer};
 pub use util::{now_ns, qpc_to_ns};

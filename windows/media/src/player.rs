@@ -136,6 +136,8 @@ struct Inner {
     latest: Mutex<Option<VideoFrame>>,
     frame_serial: AtomicU64,
     on_frame: Mutex<Option<FrameCallback>>,
+    /// Gets the active stream's frames too (see [`StreamPlayer::set_tap`]).
+    tap: Mutex<Option<Arc<dyn MediaSink>>>,
 }
 
 /// One on-screen stream. Cheap to share (`Clone` shares the same player).
@@ -201,6 +203,7 @@ impl StreamPlayer {
                 latest: Mutex::new(None),
                 frame_serial: AtomicU64::new(0),
                 on_frame: Mutex::new(None),
+                tap: Mutex::new(None),
             }
         });
         let owner = Arc::new(Owner(Arc::downgrade(&inner)));
@@ -249,6 +252,11 @@ impl StreamPlayer {
     pub fn set_frame_callback(&self, f: Option<Box<dyn Fn() + Send + Sync>>) {
         *self.inner.on_frame.lock().unwrap() = f.map(|f| Arc::from(f) as FrameCallback);
     }
+
+    /// Also hand the frames of the stream on screen (as they arrive, before pacing) to `tap`, e.g. a
+    /// [`crate::Recorder`]; None stops that. Only the active stream's frames go there (not a handover's
+    /// replacement until it takes over).
+    pub fn set_tap(&self, tap: Option<Arc<dyn MediaSink>>) { *self.inner.tap.lock().unwrap() = tap; }
 
     /// Measure decode timing per frame (diagnostics; see [`VideoDecoder::set_measure`]).
     pub fn set_measure(&self, on: bool) { self.inner.video.set_measure(on) }
@@ -654,6 +662,8 @@ impl MediaSink for Feed {
             return;
         }
         p.rx_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+        let tap = p.tap.lock().unwrap().clone();
+        if let Some(t) = tap { t.on_video(codec, keyframe, timestamp_ms, width, height, data.clone()); }
         p.video(codec, keyframe, timestamp_ms, width, height, data);
     }
 
@@ -663,6 +673,8 @@ impl MediaSink for Feed {
             return;
         }
         p.rx_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+        let tap = p.tap.lock().unwrap().clone();
+        if let Some(t) = tap { t.on_audio(timestamp_ms, data.clone(), codec); }
         // How late sound has been arriving sets how much of it to keep queued.
         {
             let mut sp = p.sound_pacer.lock().unwrap();
