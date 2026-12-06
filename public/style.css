@@ -73,6 +73,7 @@ label { display: block; margin-bottom: 12px; color: var(--muted); }
 }
 .brand-mark svg { width: 18px; height: 18px; }
 .brand-name { font-weight: 650; font-size: 15px; letter-spacing: -0.01em; }
+.brand-x { color: var(--accent); }
 .status { display: flex; align-items: center; gap: 14px; }
 .who { color: var(--muted); font-size: 13px; }
 .conn { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; color: var(--muted); padding: 4px 10px 4px 9px; border: 1px solid var(--line); border-radius: 999px; }

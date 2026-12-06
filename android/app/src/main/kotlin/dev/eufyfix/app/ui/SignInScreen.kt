@@ -463,7 +463,7 @@ private fun Brand(center: Boolean, subtitle: String?) {
             contentAlignment = Alignment.Center,
         ) { Icon(Ic.home, null, tint = Color.White, modifier = Modifier.size(34.dp)) }
         Spacer(Modifier.height(14.dp))
-        Text("eufy-fix", color = C.text, fontSize = 26.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.3).sp, modifier = Modifier.semantics { heading() })
+        Text(Wordmark, color = C.text, fontSize = 26.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.3).sp, modifier = Modifier.semantics { heading() })
         if (subtitle != null) {
             Text(
                 subtitle, color = C.muted, fontSize = 14.5.sp, lineHeight = 20.sp,

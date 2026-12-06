@@ -1,6 +1,6 @@
-# eufy-fix
+# eufyx
 
-A self-hosted web app for eufy cameras, built on [`@mega-yfue/eufy-sdk`](https://github.com/mega-yfue/eufy-sdk).
+**eufyx** (a play on "eufy-fix") is a self-hosted web app for eufy cameras, built on [`@mega-yfue/eufy-sdk`](https://github.com/mega-yfue/eufy-sdk).
 
 ## Run it
 

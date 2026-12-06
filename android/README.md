@@ -1,9 +1,13 @@
-# eufy-fix for Android
+# eufyx for Android
 
 A native Android app for the same cameras as the web app: home screen with each camera's latest event
 picture and today's activity, Live (with lens crop, pinch zoom, PTZ, night vision), and Playback (24/7
 timeline with scrubbing and speeds, event clips). Kotlin + Jetpack Compose; video is decoded by the phone's
 hardware decoder straight onto a `SurfaceView`.
+
+The app is called **eufyx** on the phone, but its application id, Kotlin packages and module names are
+still `dev.eufyfix.*`: changing the application id would install it as a separate app (losing the sign-in,
+notification registration and settings), so it is left as is for now.
 
 ## Modules
 
@@ -11,7 +15,7 @@ hardware decoder straight onto a `SurfaceView`.
 | --- | --- |
 | `api` | The backend contract (`dev.eufyfix.core.api`): devices, live/playback streams as a `MediaSink`, events, pictures, PTZ, settings, sign-in. Pure Kotlin. |
 | `core` | The **native backend**: eufy cloud + P2P straight to the HomeBase, ported from `@mega-yfue/eufy-sdk` (Apache-2.0, see `core/NOTICE`). Pure Kotlin/JVM, so it runs and is tested on a desktop against the real HomeBase (`./gradlew :core:run --args="…"`). See `core/PROTOCOL.md`. |
-| `app` | The Android app. Talks only to `api`; picks a backend: native, or the eufy-fix Node server (`ServerBackend`). |
+| `app` | The Android app. Talks only to `api`; picks a backend: native, or the eufyx Node server (`ServerBackend`). |
 
 ## Build and run
 
@@ -37,7 +41,7 @@ Emulator: `emulator -avd eufyfix` (Pixel 7, Android 16, hardware-accelerated via
   For testing, a session can be copied in from the PC:
   `adb push .eufy-session.json /data/local/tmp/s.json && adb shell run-as dev.eufyfix.app sh -c 'mkdir -p files && cp /data/local/tmp/s.json files/session.import.json' && adb shell rm /data/local/tmp/s.json`
   (it is encrypted and the plain copy deleted on first launch).
-- **eufy-fix server**: uses the Node server's REST API and frames-mode WebSockets. The server listens on
+- **eufyx server**: uses the Node server's REST API and frames-mode WebSockets. The server listens on
   127.0.0.1, so this works from the emulator (`http://10.0.2.2:8080`); a phone would need the server
   reachable on the LAN (it has no auth, so don't expose it beyond your network).
 

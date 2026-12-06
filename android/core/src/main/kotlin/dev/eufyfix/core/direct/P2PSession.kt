@@ -937,7 +937,7 @@ internal class P2PSession(
         const val RELAY_AFTER_NS = 2_500_000_000L
         /** A relay handshake step that gets no answer this long is stuck: start over with another relay. */
         const val RELAY_STEP_TIMEOUT_NS = 4_000_000_000L
-        const val LOCAL_NETWORK_BLOCKED = "this phone blocked the app from the local network (allow Nearby devices / local network access for eufy-fix)"
+        const val LOCAL_NETWORK_BLOCKED = "this phone blocked the app from the local network (allow Nearby devices / local network access for eufyx)"
         /** Log every datagram received before the handshake completes (diagnosing firewalls/NAT). */
         private val DEBUG_P2P = try { System.getenv("EUFY_DEBUG_P2P") != null } catch (_: Exception) { false }
         val GCM_AAD = "eufy security".toByteArray()
