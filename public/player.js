@@ -1625,8 +1625,8 @@ function findSpec(node, depth = 0) {
   return null;
 }
 
-/** A row for an event (player list and Events page). */
-export function eventRow(e, cameraName, onClick, { thumb = null, sn = null } = {}) {
+/** A row for an event: compact in the player's list; `rich` (the Events page) adds badges, the time span and more. */
+export function eventRow(e, cameraName, onClick, { thumb = null, sn = null, rich = false } = {}) {
   const types = typesOf(e);
   const dur = Math.max(0, e.endSec - e.startSec);
   // The event's own picture from the HomeBase (loaded as the row comes into view), over the type tile; the tile
@@ -1638,6 +1638,31 @@ export function eventRow(e, cameraName, onClick, { thumb = null, sn = null } = {
     pic.addEventListener("error", () => pic.remove(), { once: true });
   }
   const tile = h("span.ev-thumb", { class: `t-${types[0]}` }, thumb ?? frag(icon(types[0])), pic, dur ? h("span.ev-dur", duration(dur)) : null);
+  if (rich) {
+    const ago = agoText(e.start);
+    const cont = cam ? recordsContinuously(cam) : false;
+    return h(
+      "button.ev-row.rich",
+      { type: "button", role: "listitem", dataset: { id: e.id, sn: e.sn ?? "" }, onclick: onClick },
+      tile,
+      h("span.ev-text",
+        h("span.ev-badges", types.map((t) => h("span.ev-badge", { class: `t-${t}` }, h("span.ev-ic", { html: icon(t) }), EVENT_LABEL[t] ?? t))),
+        cameraName ? h("span.ev-cam", h("span.ev-meta-ic", { html: icon("cams") }), cameraName) : null,
+        h("span.ev-meta",
+          h("span.ev-meta-ic", { html: icon("history") }),
+          h("span", `${clock12(e.startSec, { seconds: true })} – ${clock12(e.endSec % 86400, { seconds: true })}`),
+          dur ? h("span.ev-sep", "·") : null,
+          dur ? h("span", durationWords(dur)) : null,
+          ago ? h("span.ev-sep", "·") : null,
+          ago ? h("span.ev-ago", ago) : null,
+        ),
+      ),
+      h("span.ev-side",
+        h("span.ev-kind", { title: cont ? "Plays in the camera's 24/7 recording" : "A recorded clip" }, cont ? "24/7 recording" : "Clip"),
+        h("span.ev-watch", h("span", { html: icon("play") }), "Watch"),
+      ),
+    );
+  }
   return h(
     "button.ev-row",
     { type: "button", role: "listitem", dataset: { id: e.id, sn: e.sn ?? "" }, onclick: onClick },
@@ -1648,6 +1673,27 @@ export function eventRow(e, cameraName, onClick, { thumb = null, sn = null } = {
       h("span.ev-time", h("span.ev-playing", { html: icon("play") }), clock12(e.startSec)),
     ),
   );
+}
+
+/** "36 s", "2 min 5 s", "1 h 3 min". */
+function durationWords(s) {
+  s = Math.round(s);
+  if (s < 60) return `${s} s`;
+  if (s < 3600) return `${Math.floor(s / 60)} min${s % 60 ? ` ${s % 60} s` : ""}`;
+  return `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min`;
+}
+
+/** "just now", "12 min ago", "3 h ago", "2 days ago" from a station-local "yyyy-MM-dd HH:mm:ss". */
+function agoText(stamp) {
+  const t = stamp ? new Date(String(stamp).replace(" ", "T")).getTime() : NaN;
+  if (!Number.isFinite(t)) return null;
+  const s = (Date.now() - t) / 1000;
+  if (s < 0) return null;
+  if (s < 90) return "just now";
+  if (s < 3600) return `${Math.round(s / 60)} min ago`;
+  if (s < 86400) return `${Math.round(s / 3600)} h ago`;
+  const d = Math.round(s / 86400);
+  return d === 1 ? "yesterday" : `${d} days ago`;
 }
 
 // =========================================================================================================

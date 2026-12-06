@@ -407,6 +407,35 @@ button.route-badge:hover { filter: brightness(1.2); }
 .ev-row.on .ev-time { color: var(--text); }
 @media (max-width: 520px) { .ev-thumb { width: 112px; } }
 
+/* Events page rows: a bigger picture, type badges, the camera, the time span, and a side column on wide screens. */
+.ev-row.rich { gap: 18px; padding: 8px 10px 8px 8px; }
+.ev-row.rich .ev-thumb { width: 196px; border-radius: 10px; }
+.ev-row.rich .ev-text { gap: 5px; }
+.ev-badges { display: flex; flex-wrap: wrap; gap: 6px; }
+.ev-badge {
+  display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 9px 0 7px; border-radius: 999px; font-size: 12.5px; font-weight: 650;
+  color: var(--t, var(--ev-motion)); background: color-mix(in srgb, var(--t, var(--ev-motion)) 14%, transparent); border: 1px solid color-mix(in srgb, var(--t, var(--ev-motion)) 28%, transparent);
+}
+.ev-badge .ev-ic svg.ic { width: 13px; height: 13px; }
+.ev-row.rich .ev-cam { display: inline-flex; align-items: center; gap: 6px; font-size: 14px; font-weight: 600; color: var(--text); }
+.ev-meta { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 12.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.ev-meta-ic { display: inline-flex; color: var(--muted); }
+.ev-meta-ic svg.ic { width: 14px; height: 14px; }
+.ev-sep { opacity: 0.6; }
+.ev-side { display: flex; flex-direction: column; align-items: flex-end; gap: 10px; flex: none; margin-left: auto; }
+.ev-kind { font-size: 11.5px; font-weight: 600; color: var(--muted); padding: 3px 8px; border-radius: 6px; background: var(--panel-2); white-space: nowrap; }
+.ev-watch {
+  display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 12px; border-radius: 999px; font-size: 13px; font-weight: 600;
+  color: var(--text); background: rgb(255 255 255 / 0.06); border: 1px solid var(--line); opacity: 0.75; transition: background 0.15s, opacity 0.15s, color 0.15s;
+}
+.ev-watch svg.ic { width: 12px; height: 12px; }
+.ev-row.rich:hover .ev-watch { opacity: 1; background: #fff; color: #111; border-color: #fff; }
+@media (max-width: 760px) {
+  .ev-side { display: none; }
+  .ev-row.rich .ev-thumb { width: 150px; }
+}
+@media (max-width: 520px) { .ev-row.rich .ev-thumb { width: 120px; } .ev-row.rich { gap: 12px; } }
+
 /* ---- detail pages (camera, HomeBase) -------------------------------------------------------------------- */
 
 .page-inner.detail { max-width: 1200px; }

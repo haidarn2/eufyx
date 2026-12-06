@@ -121,7 +121,7 @@ export function eventsPage() {
             lastHour = hr;
             sec.append(h("div.feed-hour", hourLabel(hr)));
           }
-          sec.append(eventRow(e, names.get(e.sn) ?? e.sn, () => go(`/player/${enc(e.sn)}?event=${enc(e.id)}&day=${d.day}`), {}));
+          sec.append(eventRow(e, names.get(e.sn) ?? e.sn, () => go(`/player/${enc(e.sn)}?event=${enc(e.id)}&day=${d.day}`), { rich: true }));
         }
         if (shown.length) emptyRun = 0;
         else if (i >= st.resumeAt) {
