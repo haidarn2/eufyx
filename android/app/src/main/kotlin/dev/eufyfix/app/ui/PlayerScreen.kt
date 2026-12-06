@@ -802,8 +802,10 @@ private fun ThinTimeline(ctl: PlayerController, st: StreamPlayer.State, nowMs: L
         dayKey = ctl.day.toEpochDay(),
         prevLabel = shortDay(ctl.day.minusDays(1)),
         nextLabel = shortDay(ctl.day.plusDays(1)),
-        // Only clips (no 24/7): live, and the events to tap; nothing to scrub through.
-        scrubbable = ctl.timelineView,
+        // Only clips (no 24/7): while live there's nothing to scrub through (tap an event to play it); while a clip
+        // plays, scrubbing snaps to the clip it comes to rest on (or the next one).
+        scrubbable = ctl.timelineView || !live,
+        snapToEvents = !ctl.timelineView,
     )
 }
 

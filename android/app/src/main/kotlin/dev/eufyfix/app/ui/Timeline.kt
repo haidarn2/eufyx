@@ -108,9 +108,15 @@ fun Timeline(
      * just shows where the events are: a tap on one plays it, a pinch zooms, and dragging doesn't move it.
      */
     scrubbable: Boolean = true,
+    /**
+     * Clips only (no 24/7 between them): coming to rest snaps to the event there, or the next one after it, and the
+     * timeline glides onto its start.
+     */
+    snapToEvents: Boolean = false,
 ) {
     val text = rememberTextMeasurer()
     val scrubNow by rememberUpdatedState(scrubbable)
+    val snapNow by rememberUpdatedState(snapToEvents)
     val eventsNow by rememberUpdatedState(events)
     val scope = rememberCoroutineScope()
     val touchSlop = LocalViewConfiguration.current.touchSlop
@@ -165,8 +171,11 @@ fun Timeline(
 
     var sentSec by remember { mutableStateOf<Int?>(null) } // the last seek sent during this gesture
 
-    /** Ask for `sec` (once per distinct second), and hold the timeline there until the picture arrives. */
-    fun send(sec: Float) {
+    /**
+     * Ask for `sec` (once per distinct second), and hold the timeline there until the picture arrives. Returns the
+     * second asked for (an event's start, when snapping to events), or null when it went live instead.
+     */
+    fun send(sec: Float): Int? {
         val n = now
         val goLive = toLive
         if (n != null && goLive != null) {
@@ -174,24 +183,38 @@ fun Timeline(
             val edge = n - snapPx / widthPx * spanNow
             if (sec >= min(edge, (pending ?: n).toFloat())) {
                 target = null
-                if (sentSec == SENT_LIVE) return
+                if (sentSec == SENT_LIVE) return null
                 sentSec = SENT_LIVE
                 goLive(sec < edge)
-                return
+                return null
             }
         }
         // Seconds of the day shown; below 0 is the day before, past a day the day after (the controller switches day).
-        val s = kotlin.math.floor(sec).toInt().coerceIn(-DAY, 2 * DAY - 1)
+        var s = kotlin.math.floor(sec).toInt().coerceIn(-DAY, 2 * DAY - 1)
+        if (snapNow) {
+            // Clips: the event under it (within a finger's width), else the next one after it.
+            val tol = snapPx / widthPx * spanNow
+            val e = eventsNow.firstOrNull { s >= it.startSec - tol && s <= it.endSec + tol } ?: eventsNow.firstOrNull { it.startSec > s }
+            if (e != null) s = e.startSec
+        }
         target = s
         targetAt = System.currentTimeMillis()
-        if (sentSec?.let { abs(it - s) <= 1 } == true) return
+        if (sentSec?.let { abs(it - s) <= 1 } == true) return s
         sentSec = s
         seek(s)
+        return s
+    }
+
+    /** Glide onto where a snap landed, then let the timeline follow the picture again. */
+    fun glideTo(to: Float, gesture: Int) {
+        motion = scope.launch {
+            animate(center, to, animationSpec = tween(280)) { v, _ -> center = v }
+        }.also { j -> j.invokeOnCompletion { if (gesture == gestures) touching = false } }
     }
 
     fun settle() {
-        send(center)
-        touching = false
+        val s = send(center)
+        if (snapNow && s != null && abs(s - center) > 0.5f) glideTo(s.toFloat(), gestures) else touching = false
     }
 
     // Follow the picture, unless the user is moving the timeline or a seek hasn't landed yet.
@@ -306,7 +329,13 @@ fun Timeline(
                     pinched -> touching = false // zoom only; keep playing where we are
                     moving -> {
                         val v = -vt.calculateVelocity().x / widthPx * spanNow // seconds of timeline per second
-                        if (abs(v) > spanNow * 0.15f) {
+                        if (abs(v) > spanNow * 0.15f && snapNow) {
+                            // Clips: a fling goes to the clip where it would have stopped (or the next one).
+                            val decay = FloatExponentialDecaySpec(frictionMultiplier = 2.2f)
+                            val to = clamp(decay.getTargetValue(center, v))
+                            val s = send(to)
+                            glideTo(s?.toFloat() ?: to, gesture)
+                        } else if (abs(v) > spanNow * 0.15f) {
                             // A fling: seek to where it will stop right away, while it glides there.
                             val decay = FloatExponentialDecaySpec(frictionMultiplier = 2.2f)
                             send(clamp(decay.getTargetValue(center, v)))
@@ -322,9 +351,10 @@ fun Timeline(
                     else -> {
                         // Tap: play that moment and glide it to the playhead.
                         val to = clamp(center + (down.position.x - widthPx / 2) / widthPx * spanNow)
-                        send(to) // the seek goes out now; the glide is just for the eye
+                        val s = send(to) // the seek goes out now; the glide is just for the eye
+                        val end = if (snapNow && s != null) s.toFloat() else to
                         motion = scope.launch {
-                            animate(center, to, animationSpec = tween(220)) { v, _ -> center = v }
+                            animate(center, end, animationSpec = tween(220)) { v, _ -> center = v }
                         }.also { j -> j.invokeOnCompletion { if (gesture == gestures) touching = false } }
                     }
                 }
