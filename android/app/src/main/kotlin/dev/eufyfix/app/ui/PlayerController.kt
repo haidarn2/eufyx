@@ -479,8 +479,32 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         model.settings.crosshair = s.name
     }
 
+    /**
+     * Moves are held back while the camera is busy: storing a preset (the S4 stores it a few seconds late, and a move
+     * before then saves the NEW position) or calibrating.
+     */
+    private var ptzLockUntil = 0L
+    private var ptzLockReason = ""
+
+    fun lockPtz(ms: Long, reason: String) {
+        ptzLockUntil = System.currentTimeMillis() + ms
+        ptzLockReason = reason
+    }
+
+    fun unlockPtz() { ptzLockUntil = 0L }
+
+    /** True (and says so) while moves are held back. */
+    fun ptzLocked(): Boolean {
+        val left = ptzLockUntil - System.currentTimeMillis()
+        if (left <= 0) return false
+        message = "Hold still: the camera is $ptzLockReason (${(left + 999) / 1000} s)…"
+        scope.launch { kotlinx.coroutines.delay(3_000); if (message?.startsWith("Hold still") == true) message = null }
+        return true
+    }
+
     /** Turn the PTZ lens to (x, y), 0..1 of the wide lens. */
     fun aimAt(x: Float, y: Float) {
+        if (ptzLocked()) return
         aimSent++
         ptz(PtzOp.Aim(x.toDouble().coerceIn(0.0, 1.0), y.toDouble().coerceIn(0.0, 1.0)))
     }
@@ -488,6 +512,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     /** Save the current position into preset slot `i` (the user's long-press); `done(true)` once the camera confirms. */
     fun savePreset(i: Int, done: (Boolean) -> Unit) = scope.launch {
         val ok = try { model.backend.ptz(sn, PtzOp.SavePreset(i)); true } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { message = "Couldn't save preset ${i + 1}: ${e.message}"; false }
+        if (ok) lockPtz(10_000, "still storing the preset")
         done(ok)
     }
 
@@ -510,9 +535,10 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     }
 
     /** A preset (null: home): the camera moves there and takes the zoom it was saved with, and the zoom rail shows it. */
-    fun goToPreset(preset: Int?) {
+    fun goToPreset(preset: Int?): Job? {
+        if (ptzLocked()) return null
         zoomSend?.cancel()
-        scope.launch {
+        return scope.launch {
             try {
                 val z = model.backend.goToPreset(sn, preset).coerceIn(1, 8)
                 ptzZoom = z
@@ -522,6 +548,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     }
 
     fun ptz(op: PtzOp) = scope.launch {
+        if (op is PtzOp.Move && ptzLocked()) return@launch
         try { model.backend.ptz(sn, op) } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { message = "PTZ: ${e.message}" }
     }
 

@@ -291,6 +291,10 @@ fun PlayerScreen(
                                     Modifier.align(Alignment.TopEnd).padding(top = 4.dp).size(32.dp).clip(CircleShape).clickable { ptzOpen = false },
                                     contentAlignment = Alignment.Center,
                                 ) { Icon(Ic.close, "Hide pan and tilt", tint = Color(0xB3FFFFFF), modifier = Modifier.size(14.dp)) }
+                                // The less common controls (PtzMore.kt), one tap further.
+                                var more by rememberSaveable { mutableStateOf(false) }
+                                PtzMoreButton(Modifier.align(Alignment.BottomEnd).padding(bottom = 4.dp)) { more = true }
+                                if (more) PtzMoreSheet(ctl) { more = false }
                             } else Box(
                                 Modifier.size(52.dp).clip(CircleShape).background(Color(0x40000000)).border(1.dp, Color(0x33FFFFFF), CircleShape)
                                     .clickable { ptzOpen = true },
