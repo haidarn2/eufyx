@@ -92,6 +92,15 @@ not run (writes/moves are not executed by rule).
   point X‖Y hex, streamtype:2}`; if a plaintext keyframe answers, the next start offers a 1024-bit RSA modulus
   ("Android") instead (`attachedStartKey`/`settleAttachedKey` 18822). Re-sent every 3 s until video, then after 6 s
   of silence (`LiveStream.start`/`armStallWatch` ~20440). Stop: 1350 / 1004.
+- **S4 lens** (research/probes-2.md §1): the S4 remembers the last lens a start asked for, so every S4 start says
+  (`EufyBackend.live(…, lens)`, `LiveStream.lensFields`): wide `camera_type:0, stitch_mode:1, chn_list:[{sensor:0,
+  cameraType:0}]`; PTZ `camera_type:1, stitch_mode:1, chn_list:[{sensor:1,cameraType:1}]`; PiP wide main
+  `stitch_mode:7, station_video_type:2, chn_list:[], pip_cord:{x1:650,y1:650,x2:1000,y2:1000}`; PiP PTZ main
+  `stitch_mode:7, station_video_type:0, chn_list:[]`; both = the plain start, then `1350/6202 {camera_id:0,
+  channel_id, msgType:16}` (mValue3 0) on the same session after its first unit, the output held until a stacked
+  keyframe (2 s at most). Each keyframe's SPS gives the picture size. **HW** 2026-12-06 (night): both 2688×3040 →
+  1280×1440 after 443 ms, 1131 kbit/s; wide 1280×720 710–731 kbit/s; PTZ 1280×720 319 kbit/s (once opening with
+  ~2 s of 2688×3040); PiP wide main 785 kbit/s; PiP PTZ main 561 kbit/s (opening with one 2688×1520 keyframe).
 - **Video** (`VideoFrameDecoder` 20216): 22-byte header (len, flags bit0 key, seq, width/height, 6-byte epoch-ms
   stamp at 14 on HB3); keyframes carry the 129-byte ECIES envelope with the media key, bodies are AES-256-GCM (tag @151,
   nonce @167, data @179). On the S4, P-frames arrive in clear (signCode 0) and are taken as plain Annex-B. Split units
@@ -124,15 +133,19 @@ not run (writes/moves are not executed by rule).
 - Ranges: 1700 / 6000 `{begin_time, end_time, device_sn, sensor_id:0}` → notify `{cmd:6000, payload:{videos}}`.
   **HW, x-check** (Dec 3: three ranges, identical).
 - Stream: 1700 / 6001 `{play_type:0, cmd:0, begin_time, device_sn, file_path:"", play_speed, session_id:125, index:0,
-  sensor_id:0, key:null}`, stop `cmd:1`; media on channel 101 (clear, 409,600-byte pieces). Feed rate: speed 16 → 8
-  (keyframes), 1× with audio → 1, else 2.
+  sensor_id:0, key:null}`; `cmd:1` pauses (also the stop), `cmd:2` with the open fields repeated resumes from the
+  same place (P-frames first); a new `cmd:0` replaces the feed; `cmd:5` is ignored. Media on channel 101 (clear,
+  409,600-byte pieces). Feed rate: speed 16 → 8 (keyframes), 1× with audio → 1, else 2.
 - Pacing (all of continuous.mjs): release on the recording clock × speed every 8 ms, re-anchor on gaps (> 3 s, or
-  30 s on the keyframe feed) and when starved; throttle at `low+30 s×max(1,speed/2)` ahead by cutting at the last
-  keyframe and stopping the feed, restart 2 s early at `max(15 s, 4 s×speed)`; refeed from the next keyframe on a
+  30 s on the keyframe feed) and when starved; at `low+30 s×max(1,speed/2)` ahead (or 3 s ahead while paused) the
+  feed is paused (`cmd:1`, nothing cut) and resumed (`cmd:2`) at `max(15 s, 4 s×speed)`, restarted (`cmd:0`) if a
+  resume brings nothing in 3 s; refeed from the next keyframe on a
   speed/audio change; gate stale frames after a restart; 45 s / 80 MB history for instant backward seeks; `seek(t,
   hold)` flushes the sink and shows one frame when holding; no audio off 1×; one playback per station (a new one
   ends the old with an error). The sink gets recorded epoch-ms stamps, in real time × speed.
 - **HW**: paced 0.99× / 3.99× / 15.7× (speeds 1/4/16), in-buffer seek, far seek + hold (one frame), resume;
+  pause/resume (2026-12-06): first frame 27–33 ms after `cmd:2`, after 3 s and 20 s pauses; far seek (`cmd:1`, 300 ms,
+  `cmd:0`) landed in 0.4–2.8 s;
   2688×3040 H.265 footage (Dec 3 night) delivered with keyframes up to 412 KiB, 15.0 fps, every frame decodes;
   960×1080 H.264 + AAC on Dec 4. First frame 0.8–1.7 s (incl. connecting).
 

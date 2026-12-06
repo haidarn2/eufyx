@@ -27,14 +27,18 @@ import java.util.concurrent.TimeUnit
  *  - play: 1700 / 6001 `{play_type:0, cmd:0, begin_time, device_sn, file_path:"", play_speed, session_id:125, index:0,
  *    sensor_id:0, key:null}`; it starts at the first keyframe at/after begin_time. Media arrives on channel 101: 1300
  *    video (22-byte header, 6-byte epoch-ms stamp @14, clear Annex-B; units above 400 KiB in 409,600-byte pieces),
- *    1301 audio (16-byte header + ADTS). Stop: 6001 `cmd:1` (`cmd:3` pauses but nothing resumes it).
+ *    1301 audio (16-byte header + ADTS).
+ *  - verbs (research/probes-2.md §3): `cmd:1` (short form) pauses the feed within ~25 ms; `cmd:2` with the open fields
+ *    repeated (begin_time unchanged) resumes it from the exact place 24–42 ms later, P-frames first (the decoder
+ *    carries on); a new `cmd:0` replaces the feed (a far seek: `cmd:1` then `cmd:0`, ~1.3 s to the first frame).
+ *    `cmd:5` (seek) is accepted and ignored on 24/7: never used.
  *  - `play_speed` is the feed rate: 1 ≈ 2× real time with audio; 2–4 every frame, no audio, ~300×; 8+ keyframes only.
  *
  * Frames are queued and released to the sink on the recording's clock × speed (8 ms tick), so the sink sees playback
- * in real time like live. When the queue runs far ahead the feed is cut at its last keyframe and stopped, and
- * restarted 2 s early when it runs low (skipping to that keyframe); speed/audio changes refeed from the next
- * keyframe ahead; 45 s / 80 MB of released footage is kept for instant backward seeks. Timestamps given to the sink
- * are the recorded epoch ms.
+ * in real time like live. When the queue runs far ahead (or the user has paused with a few seconds queued) the feed
+ * is paused, and resumed when it runs low; speed/audio changes refeed (`cmd:0`) from the next keyframe ahead; 45 s /
+ * 80 MB of released footage is kept for instant backward seeks. Timestamps given to the sink are the recorded epoch
+ * ms.
  */
 internal object ContinuousPlayback {
     const val PLAYBACK_CHANNEL = 101
@@ -60,8 +64,12 @@ private const val QUEUE_MAX_BYTES = 48L * 1024 * 1024
     const val STUCK = "the HomeBase stopped answering"
     /** At most one play this often (see startFeed). */
     private const val MIN_FEED_GAP_MS = 1_500L
-    /** Between a stop and the next play. */
+    /** Between a stop/pause and the next play or resume. */
     private const val STOP_GAP_MS = 300L
+    /** Paused by the user: let this much queue up ahead, then pause the HomeBase's feed too. */
+    private const val USER_PAUSE_AHEAD_MS = 3_000L
+    /** A resumed feed that sends nothing this long is restarted instead (`cmd:0` after the last frame queued). */
+    private const val RESUME_WATCH_MS = 3_000L
     /** A seek's answer starts at the keyframe at or just after the time asked for: within this. */
     private const val NEAR_MS = 120_000L
     private const val IDLE_END_MS = 15_000L
@@ -196,8 +204,15 @@ private const val QUEUE_MAX_BYTES = 48L * 1024 * 1024
         private var dropAudio = false
         private var configured = false
         private var lastCodec = VideoCodec.H264
+        /** The open feed's play_speed (0: none). */
         private var feed = 0
-        private var heldResume: Long? = null
+        /** The open feed is paused (`cmd:1`) and resumes where it stopped (`cmd:2`). */
+        private var feedPaused = false
+        /** When a resume went out, until its first video arrives (0: none outstanding). */
+        private var resumeSentAt = 0L
+        private var statPauses = 0; private var statResumes = 0
+        /** No feed; the next one starts (`cmd:0`) at this keyframe once the queue runs low (after a cached seek). */
+        private var restartAt: Long? = null
         private var gate: Gate? = null
         // Seek tracing (EUFY_TRACE=1): what arrives between a play command and the keyframe the gate accepts.
         private val trace = System.getenv("EUFY_TRACE") != null
@@ -239,15 +254,41 @@ private const val QUEUE_MAX_BYTES = 48L * 1024 * 1024
             tick.scheduleWithFixedDelay({ onTick() }, 8, 8, TimeUnit.MILLISECONDS)
         }
 
-        /** Stop the HomeBase's feed (if one runs); true when a stop went out. */
-        private fun halt(): Boolean {
-            if (feed == 0) return false
-            feed = 0
+        private fun sendPause() {
             lastStopAt = System.currentTimeMillis()
             try {
                 control(session, channel, CMD_PLAY, linkedMapOf("cmd" to 1, "play_type" to 0, "device_sn" to sn, "play_speed" to 1, "session_id" to 125, "sensor_id" to 0))
             } catch (_: Exception) {}
+        }
+
+        /** End the HomeBase's feed (if one runs; a paused one is already quiet); true when a stop went out. */
+        private fun halt(): Boolean {
+            if (feed == 0) return false
+            feed = 0
+            resumeSentAt = 0L
+            if (feedPaused) { feedPaused = false; return false } // a later cmd:0 replaces it
+            sendPause()
             return true
+        }
+
+        /** Under lock: pause the running feed where it is; nothing queued is dropped (late frames are kept too). */
+        private fun pauseFeed() {
+            if (feed == 0 || feedPaused) return
+            sendPause()
+            feedPaused = true
+            resumeSentAt = 0L
+            statPauses++
+        }
+
+        /** Under lock: resume a paused feed from where it stopped (the open fields repeated with cmd:2). */
+        private fun resumeFeed() {
+            val args = playArgs
+            if (!feedPaused || args == null) return
+            feedPaused = false
+            resumeSentAt = System.currentTimeMillis()
+            statResumes++
+            try { control(session, channel, CMD_PLAY, LinkedHashMap(args).apply { put("cmd", 2) }) }
+            catch (e: Exception) { log("$tag resume not sent: ${e.message}") }
         }
 
         /** When the last stop went out, and a play waiting for the gap after it (sent by the tick). */
@@ -276,7 +317,7 @@ private const val QUEUE_MAX_BYTES = 48L * 1024 * 1024
             lastFeedAt = now
             reasked = false
             val stopped = halt()
-            heldResume = null
+            restartAt = null
             feed = feedFor()
             statFeeds++
             gate = Gate(fromTs, System.currentTimeMillis(), seek)
@@ -307,8 +348,9 @@ private const val QUEUE_MAX_BYTES = 48L * 1024 * 1024
             return ts
         }
 
+        /** A speed/audio change: a new feed (`cmd:0`, resume can't change the rate) from the next keyframe ahead. */
         private fun refeed() {
-            if (gate != null || (feedFor() == feed && heldResume == null)) return
+            if (gate != null || (feedFor() == feed && restartAt == null)) return
             val lead = lastReleased?.let { it + if (feedFor() == 1) 1500 else 300 } ?: 0
             val k = queue.indexOfFirst { it.key && it.ts >= lead }
             val resume: Long
@@ -316,7 +358,7 @@ private const val QUEUE_MAX_BYTES = 48L * 1024 * 1024
                 resume = queue[k].ts
                 while (queue.size > k) queue.removeAt(queue.size - 1)
                 lastQueuedTs = lastQueuedVideoTs()
-            } else if (heldResume != null) resume = heldResume!!
+            } else if (restartAt != null) resume = restartAt!!
             else if (lastQueuedTs > Long.MIN_VALUE) resume = lastQueuedTs + 1
             else return
             startFeed(resume)
@@ -326,13 +368,20 @@ private const val QUEUE_MAX_BYTES = 48L * 1024 * 1024
         private fun queueBytes(): Long { var n = 0L; for (it in queue) n += it.data.size; return n }
 
         private fun throttle() {
-            // Far ahead in time, or (fast speeds of 4K footage: minutes ahead) in memory: stop at a keyframe.
-            if (heldResume == null && feed != 0 && gate == null && (ahead() > highMs() || (ahead() > lowMs() && queueBytes() > QUEUE_MAX_BYTES))) {
-                val k = cutAtLastKey() ?: return
-                halt()
-                heldResume = k
-            } else if (heldResume != null && ahead() < lowMs()) {
-                startFeed(heldResume!!)
+            val r = restartAt
+            if (r != null) {
+                if (ahead() < lowMs()) startFeed(r)
+                return
+            }
+            if (feed == 0 || gate != null || deferredFeed != null || playDueAt != 0L) return
+            val now = System.currentTimeMillis()
+            if (!feedPaused) {
+                // Far ahead in time, or (fast speeds of 4K footage: minutes ahead) in memory, or paused with a few
+                // seconds queued: pause the HomeBase's feed where it is (nothing is cut; late frames are kept).
+                val a = ahead()
+                if (a > highMs() || (a > lowMs() && queueBytes() > QUEUE_MAX_BYTES) || (paused && a >= USER_PAUSE_AHEAD_MS)) pauseFeed()
+            } else if (!paused && ahead() < lowMs() && now - lastStopAt >= STOP_GAP_MS) {
+                resumeFeed()
             }
         }
 
@@ -356,7 +405,11 @@ private const val QUEUE_MAX_BYTES = 48L * 1024 * 1024
             }
             if (f.commandId != Cmd.VIDEO_FRAME && f.commandId != Cmd.AUDIO_FRAME) return
             synchronized(lock) {
-                if (heldResume != null || feed == 0 || deferredFeed != null) return
+                if (restartAt != null || feed == 0 || deferredFeed != null) return
+                if (resumeSentAt != 0L && f.commandId == Cmd.VIDEO_FRAME) {
+                    log("$tag resumed: first frame ${System.currentTimeMillis() - resumeSentAt} ms after cmd:2")
+                    resumeSentAt = 0L
+                }
                 val raw = f.raw
                 if (f.commandId == Cmd.VIDEO_FRAME) {
                     if (raw.size < 22) return
@@ -443,6 +496,13 @@ private const val QUEUE_MAX_BYTES = 48L * 1024 * 1024
                         if (stepOne && it.video) { stepOne = false; anchored = false }
                     }
                     throttle()
+                    if (resumeSentAt != 0L && feed != 0 && !feedPaused && gate == null && now - resumeSentAt > RESUME_WATCH_MS) {
+                        // The HomeBase didn't pick the paused feed up again (dropped it meanwhile?): a new one, from
+                        // the first keyframe after what's queued.
+                        log("$tag nothing ${now - resumeSentAt} ms after resuming: restarting the feed after the footage queued")
+                        resumeSentAt = 0L
+                        if (lastQueuedTs > Long.MIN_VALUE) startFeed(lastQueuedTs + 1)
+                    }
                     if (playDueAt != 0L && now >= playDueAt) sendPlay()
                     deferredFeed?.let { f -> if ((gotAny || now - lastFeedAt >= REFEED_GAP_MS) && now - lastFeedAt >= MIN_FEED_GAP_MS) { deferredFeed = null; startFeed(f, seek = true) } }
                     if (feed != 0 && gate != null && deferredFeed == null && playDueAt == 0L && !gotAny && !reasked && now - lastFeedAt > REASK_MS) {
@@ -514,7 +574,7 @@ private const val QUEUE_MAX_BYTES = 48L * 1024 * 1024
                     // that feed as soon as what's queued runs below the low-water mark, which is right away.
                     val resume = cutAtLastKey()
                     lastVideoTs = queue.lastOrNull { it.video }?.ts
-                    if (resume != null) heldResume = resume
+                    if (resume != null) restartAt = resume
                     throttle()
                 } else if (k >= 0 && all[k].ts >= t - 6_000 && lastQueuedTs >= t && gate == null) {
                     log("$tag seek ${java.time.Instant.ofEpochMilli(t)}: from buffer (keyframe ${t - all[k].ts} ms before)")
@@ -585,7 +645,7 @@ private const val QUEUE_MAX_BYTES = 48L * 1024 * 1024
                 // Let go of the footage now (the handle may outlive us).
                 queue = ArrayList(); history = ArrayList(); historyBytes = 0; segments.clear()
             }
-            log("$tag stopped after ${(System.currentTimeMillis() - t0) / 1000} s: first frame $firstMs ms, $statVideo video, $statAudio audio, $statDropped dropped, $statFeeds feeds${error?.let { ", ${it.message}" } ?: ""}")
+            log("$tag stopped after ${(System.currentTimeMillis() - t0) / 1000} s: first frame $firstMs ms, $statVideo video, $statAudio audio, $statDropped dropped, $statFeeds feeds, $statPauses pauses / $statResumes resumes${error?.let { ", ${it.message}" } ?: ""}")
             if (notify) try { sink.onEnd(error) } catch (_: Exception) {}
         }
     }
