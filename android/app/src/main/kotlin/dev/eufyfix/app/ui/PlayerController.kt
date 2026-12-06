@@ -93,6 +93,8 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         private set
     var events by mutableStateOf<List<RecordedEvent>>(emptyList())
         private set
+    /** Change or drop (null) events in the day's list (a favourite set or an event deleted from the menu). */
+    fun updateEvents(f: (RecordedEvent) -> RecordedEvent?) { events = events.mapNotNull(f) }
     /** The days either side of [day] (so the timeline scrolls on past midnight); null until loaded. */
     var prevDay by mutableStateOf<DaySpan?>(null)
         private set

@@ -56,6 +56,7 @@ class EventEditsTest {
         val faces = parseJsonOrNull(
             "[{\"person_id\":2,\"face_picture_content\":\"/zx/hdd_data1/face/a.jpg\",\"create_time\":\"2026-12-05 09:00:00\"}," +
                 "{\"person_id\":2,\"face_picture_content\":\"/zx/hdd_data1/face/b.jpg\",\"create_time\":\"2026-12-05 11:00:00\"}," +
+                "{\"person_id\":4,\"face_picture_content\":\"/zx/aidata/facepic/3/20260919183328_0_904_1789858500_790775_cor-1-2-3-4.jpg\",\"create_time\":\"2026-09-19 18:33:30\"}," +
                 "{\"person_id\":1,\"face_picture_content\":\"../etc/x.jpg\",\"create_time\":\"2026-12-05 11:00:00\"}]",
         ).arr!!
         val people = Faces.people(persons, faces)
@@ -64,6 +65,8 @@ class EventEditsTest {
         assertTrue(people[2].stranger)
         assertEquals("2026-12-05 11:00:00", people[2].lastSeen)
         assertEquals(2, people[2].faces)
+        assertEquals(listOf("2026-12-05 11:00:00", "2026-12-05 09:00:00"), people[2].seenAt)
+        assertEquals(listOf("2026-09-19 18:33:28"), people[0].seenAt) // from the file name
         val pics = Faces.pictures(faces)
         assertEquals("/zx/hdd_data1/face/b.jpg", pics["2"])
         assertNull(pics["1"]) // not a plain absolute path

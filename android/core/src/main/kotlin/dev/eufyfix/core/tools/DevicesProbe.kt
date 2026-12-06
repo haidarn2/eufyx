@@ -70,6 +70,32 @@ object DevicesProbe {
                         val paths = faces.mapNotNull { (it as? kotlinx.serialization.json.JsonObject)?.get("face_picture_content")?.let { p -> (p as? kotlinx.serialization.json.JsonPrimitive)?.content } }
                         println("${groups.size} tables, ${faces.size} face rows, ${paths.size} paths, ${paths.count { dev.eufyfix.core.direct.Faces.pictureFileOk(it) }} accepted by the filter")
                         paths.map { mask(it) }.groupingBy { it }.eachCount().entries.sortedByDescending { it.value }.take(6).forEach { println("  ${it.value}x ${it.key}") }
+                        // How the file name relates to the row (dates and small fields only).
+                        for (f in faces.take(400).mapNotNull { it as? kotlinx.serialization.json.JsonObject }.filterIndexed { i, _ -> i % 37 == 0 }) {
+                            val path = (f["face_picture_content"] as? kotlinx.serialization.json.JsonPrimitive)?.content ?: continue
+                            val parts = path.substringAfterLast('/').substringBefore("_cor").split('_')
+                            val dir = path.substringBeforeLast('/').substringAfterLast('/')
+                            val ct = (f["create_time"] as? kotlinx.serialization.json.JsonPrimitive)?.content
+                            println("  dir=$dir fields=${parts.map { if (it.length >= 10) it.take(8) + "…(" + it.length + ")" else it }} create=$ct tag=${f["face_tag"]} lib=${f["feature_lib_type"]}")
+                        }
+                    }
+                    "crops" -> {
+                        // Who the day's crops name (person_id > 0), with and without the AI tables asked for.
+                        val sn = args[1]
+                        val day = args[2].replace("-", "")
+                        for (ai in listOf(0, 1)) {
+                            val groups = b.db.read(sn, "history_record_info", dev.eufyfix.core.direct.StationDb.ALBUM_QUERY) {
+                                linkedMapOf("count" to 250, "start_date" to day, "end_date" to day, "start_id" to 0, "end_id" to 1, "flag" to 0,
+                                    "need_ai" to ai, "res_unzip" to 0, "update_time" to "0", "start_time" to "0", "alarm_id" to "")
+                            }
+                            fun table(n: String) = groups.mapNotNull { it as? kotlinx.serialization.json.JsonObject }
+                                .firstOrNull { (it["table_name"] as? kotlinx.serialization.json.JsonPrimitive)?.content == n }
+                                ?.let { it["payload"] as? kotlinx.serialization.json.JsonArray }.orEmpty()
+                            val crops = table("record_crop_picture_info").mapNotNull { it as? kotlinx.serialization.json.JsonObject }
+                            fun num(o: kotlinx.serialization.json.JsonObject, k: String) = (o[k] as? kotlinx.serialization.json.JsonPrimitive)?.content?.toDoubleOrNull()?.toLong()
+                            val pids = crops.mapNotNull { num(it, "person_id") }
+                            println("need_ai $ai: ${table("history_record_info").size} rows, ${crops.size} crops, person_id>0 in ${pids.count { it > 0 }} (distinct ${pids.filter { it > 0 }.toSet().size}), values ${pids.groupingBy { if (it > 0) "pos" else it.toString() }.eachCount()}, recog_flag ${crops.mapNotNull { num(it, "person_recog_flag") }.groupingBy { it }.eachCount()}, detection ${crops.mapNotNull { num(it, "detection_type") }.groupingBy { it }.eachCount()}")
+                        }
                     }
                     "evflags" -> {
                         val sn = args[1]

@@ -96,6 +96,8 @@ data class Person(
     val lastSeen: String?,
     /** How many face pictures the HomeBase keeps for them. */
     val faces: Int,
+    /** When each of those pictures was taken, newest first ("yyyy-MM-dd HH:mm:ss" station time). */
+    val seenAt: List<String> = emptyList(),
 )
 
 /** What a delete did: the ids the station no longer lists, and those still there afterwards. */

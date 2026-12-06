@@ -75,6 +75,21 @@ internal class Faces(private val b: DirectBackend) {
         private fun stamp(r: JsonElement, vararg keys: String): String? =
             keys.mapNotNull { k -> r[k].str?.trim()?.takeIf { it.length >= 19 && !it.startsWith("0000") }?.take(19) }.maxOrNull()
 
+        private val NAME_STAMP = Regex("""/(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})_[^/]*$""")
+
+        /**
+         * When a face picture was taken: the time its file name starts with (`…/facepic/<n>/yyyyMMddHHmmss_…jpg`), else
+         * the row's `create_time`.
+         */
+        fun takenAt(f: JsonElement): String? {
+            val m = f["face_picture_content"].str?.let { NAME_STAMP.find(it) }
+            if (m != null) {
+                val g = m.groupValues
+                if (g[1].toInt() in 2000..2100 && g[2].toInt() in 1..12 && g[3].toInt() in 1..31) return "${g[1]}-${g[2]}-${g[3]} ${g[4]}:${g[5]}:${g[6]}"
+            }
+            return stamp(f, "create_time")
+        }
+
         /** Named people first (by name), then strangers, newest first. */
         fun people(persons: List<JsonElement>, faces: List<JsonElement>): List<Person> {
             val byPerson = faces.groupBy { id(it["person_id"]) }
@@ -83,8 +98,9 @@ internal class Faces(private val b: DirectBackend) {
                 val pid = id(r["person_id"]) ?: continue
                 val name = r["name"].str?.trim()?.takeIf { it.isNotEmpty() }
                 val mine = byPerson[pid].orEmpty()
-                val seen = (mine.mapNotNull { stamp(it, "create_time", "update_time") } + listOfNotNull(stamp(r, "update_time"))).maxOrNull()
-                out += Person(pid, name, isStranger(name), seen, mine.size)
+                val taken = mine.mapNotNull { takenAt(it) }.distinct().sortedDescending()
+                val seen = (taken + mine.mapNotNull { stamp(it, "create_time", "update_time") } + listOfNotNull(stamp(r, "update_time"))).maxOrNull()
+                out += Person(pid, name, isStranger(name), seen, mine.size, taken)
             }
             return out.distinctBy { it.id }.sortedWith(
                 compareBy<Person> { it.stranger }

@@ -97,6 +97,7 @@ fun PlayerScreen(
     LaunchedEffect(sn) { ctl.open(startTab, event, at, record) }
     DisposableEffect(sn) { onDispose { ctl.close() } }
     DisposableEffect(media) { onDispose { media.close() } }
+    PlayerEventDialog(model, ctl) // the menu's "Delete this event" confirm (EventActions.kt)
     // A live recording ends when the view leaves live.
     LaunchedEffect(ctl.tab) { if (ctl.tab != "live") media.stopRecording() }
     // Picture-in-picture on leaving the app while there's a picture (Pip.kt).
@@ -882,6 +883,7 @@ private fun MoreMenu(
                     Segmented(NV_OPTIONS.map { it.first.toString() to it.second }, nv.toString(), small = true) { ctl.setNightVision(it.toInt()); onAny() }
                 }
                 if (media != null) MediaMenuItems(media, ctl, st, pip) { open = false; onOpen(false) }
+                if (media != null) PlayerEventMenuItems(ctl.model, ctl, media.currentEvent(st)) { open = false; onOpen(false) }
                 Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable { ctl.toggleMute(); onAny() }.padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                     Icon(if (ctl.muted) Ic.mute else Ic.sound, null, tint = C.text, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(10.dp))

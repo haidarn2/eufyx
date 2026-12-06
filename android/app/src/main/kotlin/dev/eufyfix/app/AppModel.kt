@@ -182,6 +182,14 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** The Events page's person filter, picked on the People page (null = everyone). */
+    var eventsPerson by androidx.compose.runtime.mutableStateOf<dev.eufyfix.core.api.Person?>(null)
+
+    /** Change or drop (null) loaded events in the feed in place (a favourite set, events deleted). */
+    fun patchEvents(f: (RecordedEvent) -> RecordedEvent?) {
+        _events.update { s -> s.copy(days = s.days.map { d -> d.copy(events = d.events?.mapNotNull(f)) }) }
+    }
+
     /** The Events page's camera filter (null = all cameras). */
     var eventsCamera by androidx.compose.runtime.mutableStateOf<String?>(null)
 

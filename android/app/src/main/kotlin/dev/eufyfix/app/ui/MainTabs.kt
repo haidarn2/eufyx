@@ -81,7 +81,7 @@ fun MainTabs(
         Box(m) {
             holder.SaveableStateProvider(tab) {
                 when (tab) {
-                    "events" -> EventsScreen(model, onPlay = { e -> onOpen(e.sn, "playback", e) })
+                    "events" -> EventsScreen(model, onPlay = { e -> onOpen(e.sn, "playback", e) }, onPeople = { onOpen("", "people", null) })
                     "settings" -> SettingsPage(model)
                     else -> HomeScreen(model, onOpen = onOpen)
                 }

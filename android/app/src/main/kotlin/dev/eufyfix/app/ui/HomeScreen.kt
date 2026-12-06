@@ -313,7 +313,8 @@ fun HomeScreen(model: AppModel, onOpen: (sn: String, tab: String, event: Recorde
                 items(others, key = { "o" + it.sn }) { d ->
                     val k = "o" + d.sn
                     Box(Modifier.then(if (dragging == k || settling == k) Modifier else Modifier.animateItem()).held(k)) {
-                        DeviceTile(d, onClick = if (d.kind == DeviceKind.HOMEBASE) ({ onOpen(d.sn, "homebase", null) }) else null)
+                        if (d.kind == DeviceKind.LOCK) LockCard(d) { onOpen(d.sn, "lock", null) }
+                        else DeviceTile(d, onClick = if (d.kind == DeviceKind.HOMEBASE) ({ onOpen(d.sn, "homebase", null) }) else null)
                     }
                 }
             }
