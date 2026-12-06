@@ -120,7 +120,12 @@ impl ApplicationHandler<UserEvent> for App {
         }
         let saved = settings::Settings::load().window();
         let (w, h, max) = saved.unwrap_or((1280.0, 820.0, false));
+        // The app icon embedded by build.rs (resource 1): title bar (small) and taskbar / Alt+Tab (large).
+        use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
+        let icon = |px: u32| winit::window::Icon::from_resource(1, Some(winit::dpi::PhysicalSize::new(px, px))).ok();
         let attrs = Window::default_attributes()
+            .with_window_icon(icon(32))
+            .with_taskbar_icon(icon(256))
             .with_title("eufyX")
             .with_theme(Some(winit::window::Theme::Dark))
             .with_inner_size(winit::dpi::LogicalSize::new(w.max(480.0), h.max(360.0)))

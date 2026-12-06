@@ -262,14 +262,16 @@ impl Controller {
 
     /// Where the recording being shown is (seconds of the day): the picture's time, or mid-switch, where it's going.
     pub fn head_sec(&self, st: &PlayerState) -> Option<i32> {
-        if st.handing_over && self.pending == Some("cont") {
-            if let Some(s) = st.seeking_to {
-                return Some(((s / 1000) - self.day_start_sec()) as i32);
-            }
-        }
         if st.handing_over && self.pending == Some("clip") {
             if let Some(c) = &self.clip {
                 return Some(c.start_sec);
+            }
+        }
+        // A 24/7 seek under way: where it's going, until its picture is up. Not the position: right after a switch
+        // from live that's still the live picture's time (now), and the timeline would flick to live and back.
+        if (self.mode == Some("cont") || (st.handing_over && self.pending == Some("cont"))) && self.pending != Some("clip") {
+            if let Some(s) = st.seeking_to {
+                return Some(((s / 1000) - self.day_start_sec()) as i32);
             }
         }
         // No picture yet (an event or a time just opened, the day still loading): where it's headed, not "now".

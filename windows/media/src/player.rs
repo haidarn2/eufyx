@@ -475,6 +475,8 @@ impl Inner {
         }
         self.started_ns.store(now_ns(), Ordering::Relaxed);
         self.last_video_ns.store(0, Ordering::Relaxed);
+        // Keyframes seen so far were the old stream's: a late old frame mustn't count as the seek landing.
+        self.last_key_in_ns.store(0, Ordering::Relaxed);
         if let Some(s) = *f.speed.lock().unwrap() {
             self.set_speed_value(s as f64);
         }
