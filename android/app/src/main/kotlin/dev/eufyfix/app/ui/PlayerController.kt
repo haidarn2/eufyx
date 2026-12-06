@@ -111,9 +111,6 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         private set
     /** Timeline zoom: seconds shown across its width (the playhead sits in the middle). */
     var span by mutableStateOf(3 * 3600f)
-    /** A zoom button's glide (a pinch cancels it), and the level it's heading for. */
-    var zoomJob: kotlinx.coroutines.Job? = null
-    var zoomTarget: Float? = null
     /** Clips: play the next one when one ends. */
     /** When a clip ends: "next" | "loop" | "stop" (see Settings.clipEnd). */
     var clipEnd by mutableStateOf(model.settings.clipEnd)

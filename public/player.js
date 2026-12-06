@@ -11,7 +11,7 @@ import {
 } from "./util.js";
 import { store, camState, hasPtz, recordsContinuously, learnContinuous, routeOf, stationOf } from "./state.js";
 import { FramePlayer, LivePlayer, lowLatencySupported } from "./media.js";
-import { Timeline, pendingMessage, ZOOM_PICKS, spanLabel, zoomStep, canZoom } from "./timeline.js";
+import { Timeline, pendingMessage } from "./timeline.js";
 
 /** A gap after the last saved 24/7 footage longer than this is a gap in the recording, not footage still being saved. */
 const PENDING_MAX_S = 15 * 60;
@@ -146,12 +146,8 @@ export class Player {
       span: opts.event || opts.at ? 1800 : prefs.get("tl-span", 3 * 3600),
       onSeek: (s) => this.seekNear(s),
       onLive: (band) => this.goLive(band),
-      onSpan: (s) => {
-        prefs.set("tl-span", Math.round(s));
-        this.showZoom();
-      },
+      onSpan: (s) => prefs.set("tl-span", Math.round(s)),
     });
-    this.showZoom();
 
     this.zoom = new Zoom(this);
     this.ptz = new PtzPanel(this);
@@ -370,10 +366,7 @@ export class Player {
     this.message = null;
     this.day = event?.day ?? todayIso();
     this.autoplay = event?.id ?? true;
-    if (event) {
-      this.tl.setSpan(1800);
-      this.showZoom();
-    }
+    if (event) this.tl.setSpan(1800);
     this.loadDay();
   }
 
@@ -387,7 +380,6 @@ export class Player {
     this.day = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
     this.autoplay = { at: atSec };
     this.tl.setSpan(1800);
-    this.showZoom();
     this.loadDay();
   }
 
@@ -1086,22 +1078,13 @@ export class Player {
     el.transport = h("div.transport", el.prev, el.play, el.next);
     el.speed = h("button.speed-chip", { type: "button", title: "Playback speed ([ and ])", onclick: () => this.changeSpeed(SPEEDS[(SPEEDS.indexOf(this.speed) + 1) % SPEEDS.length]) });
     el.livePill = h("button.live-pill", { type: "button", onclick: () => this.goLive() });
-    // Timeline zoom, always in view: - / the current span (tap for the levels) / +.
-    el.zoomOut = btn("tz-step", "minus", "Zoom the timeline out (-)", () => this.stepZoom(1));
-    el.zoomIn = btn("tz-step", "plus", "Zoom the timeline in (=)", () => this.stepZoom(-1));
-    el.zoomLabel = h("button.tz-label", { type: "button", title: "Timeline zoom: pick a level", "aria-haspopup": "true", onclick: (e) => {
-      e.stopPropagation();
-      this.toggleZoomPicker();
-    } });
-    el.zoomPick = h("div.tz-pick", { hidden: true, role: "menu" });
-    el.tlZoom = h("div.tz", el.zoomOut, el.zoomLabel, el.zoomIn, el.zoomPick);
     el.tl = h("canvas.tl", { "aria-label": "Timeline: drag to move through time, click to jump, ctrl + wheel to zoom" });
     el.strip = h(
       "div.strip",
       h("div.strip-row",
         h("div.strip-left", el.clock, h("div.daynav", el.prevDay, h("span.daywrap", el.dayBtn, el.dateInput), el.nextDay), el.loading),
         el.transport,
-        h("div.strip-right", el.tlZoom, el.speed, el.livePill),
+        h("div.strip-right", el.speed, el.livePill),
       ),
       el.tl,
     );
@@ -1161,53 +1144,6 @@ export class Player {
     this.sideOpen = open;
     prefs.set("side-open", open);
     this.el.root.classList.toggle("side-closed", !open);
-  }
-
-  // ---- timeline zoom -----------------------------------------------------------------------------------
-
-  /** One level out (dir > 0) or in; presses during a glide step on from where it's heading. */
-  stepZoom(dir) {
-    this.closeZoomPicker();
-    const from = this.tl.spanAnim && this.zoomTarget ? this.zoomTarget : this.tl.span;
-    this.zoomTarget = zoomStep(from, dir);
-    this.tl.zoomTo(this.zoomTarget);
-  }
-
-  showZoom() {
-    const el = this.el;
-    if (!el?.zoomLabel || !this.tl) return;
-    const s = this.tl.span;
-    const label = spanLabel(s);
-    if (el.zoomLabel.textContent !== label) {
-      el.zoomLabel.textContent = label;
-      el.zoomLabel.setAttribute("aria-label", `Timeline shows ${label}: pick a zoom level`);
-    }
-    el.zoomOut.disabled = !canZoom(s, 1);
-    el.zoomIn.disabled = !canZoom(s, -1);
-    if (!el.zoomPick.hidden) for (const b of el.zoomPick.children) b.classList.toggle("on", Math.abs(Math.log(Number(b.dataset.span) / s)) < 0.04);
-  }
-
-  toggleZoomPicker() {
-    const pick = this.el.zoomPick;
-    if (!pick.hidden) return this.closeZoomPicker();
-    pick.replaceChildren(...ZOOM_PICKS.map((v) => h("button.tz-opt", { type: "button", role: "menuitemradio", dataset: { span: String(v) }, onclick: (e) => {
-      e.stopPropagation();
-      this.closeZoomPicker();
-      this.zoomTarget = v;
-      this.tl.zoomTo(v);
-    } }, spanLabel(v))));
-    pick.hidden = false;
-    this.showZoom();
-    this.zoomAway = (e) => {
-      if (!this.el.tlZoom.contains(e.target)) this.closeZoomPicker();
-    };
-    document.addEventListener("pointerdown", this.zoomAway, true);
-  }
-
-  closeZoomPicker() {
-    if (this.el.zoomPick.hidden) return;
-    this.el.zoomPick.hidden = true;
-    document.removeEventListener("pointerdown", this.zoomAway, true);
   }
 
   toggleFullscreen() {
@@ -1302,8 +1238,6 @@ export class Player {
       } else if (k === "0") this.zoom.reset(true);
       else if ((k === "+" || k === "=") && this.ptz.isOpen) this.ptz.setZoom(this.ptz.zoomValue + 1);
       else if (k === "-" && this.ptz.isOpen) this.ptz.setZoom(this.ptz.zoomValue - 1);
-      else if (k === "+" || k === "=") this.stepZoom(-1);
-      else if (k === "-") this.stepZoom(1);
       else if (k.toLowerCase() === "h" && this.ptz.isOpen) this.ptz.home();
       else return;
       e.preventDefault();

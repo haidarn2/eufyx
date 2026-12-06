@@ -1,7 +1,7 @@
 // eufyX web — the player's timeline (a port of the Android app's Timeline.kt).
 //
 // One day of a camera's recordings on a canvas. The playhead stays fixed in the middle and the day moves under it:
-// drag (with fling) to move through time, wheel or pinch to zoom (1 min .. 3 days) around the playhead, click a moment to
+// drag (with fling) to move through time, wheel or pinch to zoom (1 min .. 24 h) around the playhead, click a moment to
 // jump to it. Nothing is asked for while the timeline is moving: one seek goes out when it comes to rest (or when a
 // drag holds still for a moment), so the HomeBase isn't asked to restart its feed on every movement. While playing,
 // the timeline follows the picture.
@@ -20,22 +20,6 @@ export const LIVE_RED = "#FF3B30";
 const MIN_SPAN = 60;
 /** Zoomed right out: three days (the day before, this one, and the next on a past day: what's loaded). */
 const MAX_SPAN = 3 * 86400;
-/** The zoom levels the - / + buttons step through (seconds across the timeline), and the ones the picker lists. */
-export const ZOOM_LEVELS = [60, 300, 900, 1800, 3600, 3 * 3600, 6 * 3600, 12 * 3600, 86400, 3 * 86400];
-export const ZOOM_PICKS = [900, 3600, 3 * 3600, 6 * 3600, 12 * 3600, 86400, 3 * 86400];
-/** "15m", "3h", "1d"; in between levels (after a pinch) "2.5h". */
-export function spanLabel(span) {
-  const fmt = (v, u) => `${v >= 10 || Math.abs(v - Math.round(v)) < 0.05 ? Math.round(v) : v.toFixed(1)}${u}`;
-  if (span < 3600 * 0.98) return fmt(span / 60, "m");
-  if (span < 86400 * 0.98) return fmt(span / 3600, "h");
-  return fmt(span / 86400, "d");
-}
-/** The next level in (dir < 0) or out (dir > 0) from `span`. */
-export function zoomStep(span, dir) {
-  if (dir > 0) return ZOOM_LEVELS.find((l) => l > span * 1.04) ?? MAX_SPAN;
-  return [...ZOOM_LEVELS].reverse().find((l) => l < span / 1.04) ?? MIN_SPAN;
-}
-export const canZoom = (span, dir) => (dir > 0 ? span < MAX_SPAN * 0.99 : span > MIN_SPAN * 1.01);
 const STILL_MS = 280;
 const SENT_LIVE = -1e9;
 const H = 64; // CSS px
@@ -104,7 +88,6 @@ export class Timeline {
     this.ro.disconnect();
     clearTimeout(this.stillTimer);
     clearTimeout(this.wheelTimer);
-    cancelAnimationFrame(this.spanAnim);
   }
 
   /** The owner's state, each frame (cheap: only references are compared). */
@@ -141,26 +124,7 @@ export class Timeline {
   }
 
   setSpan(span) {
-    cancelAnimationFrame(this.spanAnim);
-    this.spanAnim = 0;
     this.span = Math.min(MAX_SPAN, Math.max(MIN_SPAN, span));
-  }
-
-  /** Zoom to `span` with a short glide (on a log scale, so every level takes the same time); tells onSpan. */
-  zoomTo(span) {
-    const to = Math.min(MAX_SPAN, Math.max(MIN_SPAN, span));
-    const from = this.span;
-    cancelAnimationFrame(this.spanAnim);
-    const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
-    const t0 = performance.now();
-    const step = (t) => {
-      const k = reduce ? 1 : Math.min(1, (t - t0) / 260);
-      const e = 1 - Math.pow(1 - k, 3);
-      this.span = Math.exp(Math.log(from) + (Math.log(to) - Math.log(from)) * e);
-      this.h.onSpan?.(this.span);
-      this.spanAnim = k < 1 ? requestAnimationFrame(step) : 0;
-    };
-    this.spanAnim = requestAnimationFrame(step);
   }
 
   maxSec(s = this.s) {
