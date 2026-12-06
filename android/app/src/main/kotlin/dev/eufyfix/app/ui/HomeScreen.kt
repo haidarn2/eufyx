@@ -1,5 +1,8 @@
 package dev.eufyfix.app.ui
 
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -391,7 +394,7 @@ private fun CameraCard(
                 Box(Modifier.size(7.dp).clip(CircleShape).background(when (state) { CameraState.ON -> C.ok; CameraState.OFF -> Color(0xFF59606E); CameraState.OFFLINE -> C.bad }))
                 Spacer(Modifier.width(8.dp))
                 Text(d.name, fontWeight = FontWeight.SemiBold, fontSize = 14.5.sp, color = C.text, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                if (state == CameraState.OFFLINE) Icon(Ic.wifiOff, "Offline", tint = C.bad, modifier = Modifier.size(16.dp))
+                if (state == CameraState.OFFLINE) WifiBars(null)
                 else if (!off) d.wifiRssi?.takeIf { it > -100 }?.let { WifiBars(it) }
                 Spacer(Modifier.width(10.dp))
                 if (d.model in WIRED_MODELS) Icon(Ic.plug, "Wired power", tint = C.muted, modifier = Modifier.size(16.dp))
@@ -455,9 +458,10 @@ private fun Pill(a: CameraAction, label: Boolean, modifier: Modifier, onClick: (
 }
 
 @Composable
-private fun WifiBars(rssi: Int) {
-    val bars = when { rssi >= -50 -> 4; rssi >= -60 -> 3; rssi >= -70 -> 2; else -> 1 }
-    Canvas(Modifier.size(15.dp)) {
+/** The signal meter: four bars, as many lit as the signal is strong; `null`: offline (no bars lit, and a cross). */
+private fun WifiBars(rssi: Int?) {
+    val bars = when { rssi == null -> 0; rssi >= -50 -> 4; rssi >= -60 -> 3; rssi >= -70 -> 2; else -> 1 }
+    Canvas(Modifier.size(15.dp).then(if (rssi == null) Modifier.semantics { contentDescription = "Offline" } else Modifier)) {
         val w = size.width / 4
         for (i in 0 until 4) {
             val h = size.height * (0.3f + 0.7f * (i + 1) / 4f)
@@ -467,6 +471,14 @@ private fun WifiBars(rssi: Int) {
                 size = Size(w * 0.7f, h),
                 cornerRadius = CornerRadius(2f, 2f),
             )
+        }
+        if (rssi == null) {
+            // A small cross over the top-left, where the bars are short: offline.
+            val c = Offset(size.width * 0.3f, size.height * 0.3f)
+            val r = size.width * 0.2f
+            val sw = size.width * 0.11f
+            drawLine(C.muted, Offset(c.x - r, c.y - r), Offset(c.x + r, c.y + r), sw, androidx.compose.ui.graphics.StrokeCap.Round)
+            drawLine(C.muted, Offset(c.x - r, c.y + r), Offset(c.x + r, c.y - r), sw, androidx.compose.ui.graphics.StrokeCap.Round)
         }
     }
 }
