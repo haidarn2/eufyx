@@ -78,6 +78,12 @@ Emulator: `emulator -avd eufyfix` (Pixel 7, Android 16, hardware-accelerated via
   - 19 unit tests.
 - **Implemented, not yet run on the hardware:** PTZ moves, night vision writes and the password sign-in
   (only the resumed session was tested). `snapshot()` returns null in Direct mode.
+- **Built, not yet tried on the phone:** the PTZ "more" sheet (turn speed, auto-tracking, bullet→PTZ linkage,
+  calibrate, auto-cruise, cruise route, 360° look, return to the default angle, saved views with pictures:
+  go / make home / delete), saving a snapshot (Pictures/eufyX), recording live and saving/sharing an event
+  clip as MP4 (Movies/eufyX, MediaMuxer, no re-encoding), the live grid (up to 4 cameras) and
+  picture-in-picture. The default-angle and cruise-route commands come from eufy's plugins and are unverified
+  on the S4.
 - **App in Direct mode on the emulator:** the cloud part works. P2P is blocked because the HomeBase answers
   from a different port than the one we sent to, and Windows Firewall has no inbound rule for the emulator
   (qemu). A phone on the same Wi-Fi isn't affected. Otherwise allow the emulator's
