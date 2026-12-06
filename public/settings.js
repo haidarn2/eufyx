@@ -168,7 +168,7 @@ export function settingsPage() {
       prefs.set("crosshair", k);
       render();
     } }, h("span", { html: crosshairSvg(k) }), h("span.swatch-label", label))));
-    const mode = lowLatencySupported && prefs.get("mode", "low-latency") !== "compatible" ? "low-latency" : "compatible";
+    const mode = lowLatencySupported && prefs.get("liveMode", "low-latency") !== "compatible" ? "low-latency" : "compatible";
     const playerCard = [
       toggleRow("sound", "Start with sound", "Play camera audio as soon as a stream starts.", !prefs.get("muted", false), (on) => {
         prefs.set("muted", !on);
@@ -177,9 +177,9 @@ export function settingsPage() {
       h("div.setting-block", h("div.setting-title", h("span.toggle-ic.on", { html: icon("target") }), h("span.toggle-text", h("span.toggle-title", "Aim crosshair"), h("span.toggle-sub", "On the S4's wide lens: drag it onto something and let go to turn the PTZ lens there."))), swatches),
     ];
     if (lowLatencySupported) {
-      playerCard.push(h("div.setting-block", h("div.setting-title", h("span.toggle-ic.on", { html: icon("live") }), h("span.toggle-text", h("span.toggle-title", "Live mode"), h("span.toggle-sub", "Low latency decodes each frame as it arrives (about 0.1–0.3 s behind). Compatible uses the browser's video player (a few seconds behind)."))),
+      playerCard.push(h("div.setting-block", h("div.setting-title", h("span.toggle-ic.on", { html: icon("live") }), h("span.toggle-text", h("span.toggle-title", "Live mode"), h("span.toggle-sub", "Low latency decodes each frame as it arrives (about 0.1–0.3 s behind). Compatible uses the browser's video player (a few seconds behind, no sound)."))),
         h("div.seg", [["low-latency", "Low latency"], ["compatible", "Compatible"]].map(([v, label]) => h("button", { type: "button", class: v === mode ? "on" : "", onclick: () => {
-          prefs.set("mode", v);
+          prefs.set("liveMode", v);
           render();
         } }, label)))));
     }

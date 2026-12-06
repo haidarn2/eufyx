@@ -129,7 +129,8 @@ export class Player {
     this.muted = !!prefs.get("muted", false);
     this.lens = prefs.get(`view.${sn}`, "both");
     if (!VIEW_BOX[this.lens]) this.lens = "both";
-    this.liveMode = lowLatencySupported && prefs.get("mode", "low-latency") !== "compatible" ? "low-latency" : "compatible";
+    // ("liveMode", not the old "mode" key: a value left over from the old page kept everyone in the soundless mode.)
+    this.liveMode = lowLatencySupported && prefs.get("liveMode", "low-latency") !== "compatible" ? "low-latency" : "compatible";
     this.clipEnd = ["next", "loop", "stop"].includes(prefs.get("clip-end", "next")) ? prefs.get("clip-end", "next") : "next";
     this.crosshair = crosshairStyle();
 
@@ -783,9 +784,26 @@ export class Player {
     return this.events.some((x) => x.startSec < pos - 3);
   }
 
+  /** Resume the sound the browser held back until a click (called from a user gesture). */
+  unlockAudio() {
+    const ctx = this.frames?.audioCtx;
+    if (ctx && ctx.state === "suspended") ctx.resume().catch(() => {});
+  }
+
+  /** True while the stream has sound the browser won't play until the page is clicked. */
+  soundBlocked() {
+    return !this.muted && this.frames?.audioCtx?.state === "suspended" && !this.frames?.paused;
+  }
+
   toggleMute() {
+    // Compatible mode's stream is video only (the browser's player can't take the cameras' audio as sent).
+    if (this.tab === "live" && this.liveMode === "compatible" && this.muted) {
+      this.showHint("No sound in Compatible mode: switch to Low latency (⋮ → Live mode)");
+      return;
+    }
     this.muted = !this.muted;
     prefs.set("muted", this.muted);
+    this.unlockAudio();
     if (this.tab === "live") {
       if (this.liveMode === "low-latency") this.frames.setMuted(this.muted);
       else this.el.liveVideo.muted = this.muted;
@@ -811,7 +829,7 @@ export class Player {
 
   chooseLiveMode(m) {
     this.liveMode = m === "compatible" || !lowLatencySupported ? "compatible" : "low-latency";
-    prefs.set("mode", this.liveMode);
+    prefs.set("liveMode", this.liveMode);
     if (this.tab === "live") this.showLive();
   }
 
@@ -1204,6 +1222,15 @@ export class Player {
     };
     document.addEventListener("keydown", onKey);
     this.disposers.push(() => document.removeEventListener("keydown", onKey));
+    // Browsers keep sound off until the page is clicked or a key pressed: turn it on at the first one (and say so
+    // while it's being held back).
+    const unlock = () => this.unlockAudio();
+    document.addEventListener("pointerdown", unlock, true);
+    document.addEventListener("keydown", unlock, true);
+    this.disposers.push(() => {
+      document.removeEventListener("pointerdown", unlock, true);
+      document.removeEventListener("keydown", unlock, true);
+    });
     const fs = () => {
       const on = document.fullscreenElement === this.el.root;
       this.el.full.innerHTML = icon(on ? "collapse" : "expand");
@@ -1251,12 +1278,19 @@ export class Player {
       }
     }
     // sound
-    const soundKey = this.muted ? "mute" : "sound";
-    if (el.sound._k !== soundKey) {
-      el.sound._k = soundKey;
+    const silent = this.tab === "live" && this.liveMode === "compatible"; // that stream has no sound
+    const soundKey = this.muted || silent ? "mute" : "sound";
+    const soundTitle = silent ? "No sound in Compatible mode (⋮ → Live mode)" : this.muted ? "Unmute (M)" : "Mute (M)";
+    if (el.sound._k !== soundKey + soundTitle) {
+      el.sound._k = soundKey + soundTitle;
       el.sound.innerHTML = icon(soundKey);
-      el.sound.title = this.muted ? "Unmute (M)" : "Mute (M)";
-      el.sound.classList.toggle("off", this.muted);
+      el.sound.title = soundTitle;
+      el.sound.classList.toggle("off", this.muted || silent);
+    }
+    // Sound waiting on a click (the browser's rule): say so, once per stream.
+    if (this.soundBlocked() && this.frames?.audioInfo && !this._soundHinted) {
+      this._soundHinted = true;
+      this.showHint("Click anywhere to turn on the sound");
     }
 
     // clock and day
