@@ -76,7 +76,9 @@ internal object DeviceMapper {
         val caps = if (kind == DeviceKind.CAMERA && Control.powerWire(model, station != sn, raw["device_type"].int) != null) specCaps + "power" else specCaps
         val name = raw["device_name"].str?.takeIf { it.isNotEmpty() } ?: raw["device_alias_name"].str?.takeIf { it.isNotEmpty() } ?: sn
         // The house's clock (a POSIX rule, e.g. "EST5EDT,M3.2.0,M11.1.0|…"): see HomeTime.
-        val props = Properties.resolve(model, params) + ("timeZone" to raw["time_zone"].str?.takeIf { it.isNotBlank() })
+        val base = Properties.resolve(model, params) + ("timeZone" to raw["time_zone"].str?.takeIf { it.isNotBlank() })
+        // A lock's bolt as the raw param ("4" locked, "3" unlocked; [Device.locked] reads it).
+        val props = if (kind == DeviceKind.LOCK) base + ("lockState" to params[6000]) else base
         val dev = Device(
             sn = sn, name = name, model = model, kind = kind, stationSn = station,
             channel = channel, capabilities = caps, props = props,

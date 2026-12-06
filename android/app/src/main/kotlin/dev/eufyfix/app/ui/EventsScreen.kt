@@ -73,6 +73,11 @@ import dev.eufyfix.app.AppModel
 import dev.eufyfix.app.EVENTS_MAX_DAYS
 import dev.eufyfix.app.EventsState
 import dev.eufyfix.core.api.RecordedEvent
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneOffset
@@ -85,10 +90,13 @@ import kotlinx.coroutines.launch
  * picked day (today by default) and older days load one at a time as the list nears its end. The date selector shows
  * the day at the top of the list while scrolling; picking a day jumps to it. Filter by camera and by what was
  * detected, tap an event to play it. Each event shows the snapshot the HomeBase keeps with it.
+ *
+ * Also: a star per event (favourite), a Favourites filter, a person filter (picked on the People page), and
+ * press-and-hold (or the select button) to pick events for deleting, after a confirm.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun EventsScreen(model: AppModel, onPlay: (RecordedEvent) -> Unit) {
+fun EventsScreen(model: AppModel, onPlay: (RecordedEvent) -> Unit, onPeople: () -> Unit = {}) {
     val st by model.events.collectAsStateWithLifecycle()
     val home by model.home.collectAsStateWithLifecycle()
     // Fresh each time the page is shown (the HomeBase answers from its cache for 30 s), and kept fresh while shown.
@@ -99,11 +107,23 @@ fun EventsScreen(model: AppModel, onPlay: (RecordedEvent) -> Unit) {
     }
     var camera by model::eventsCamera
     var type by rememberSaveable { mutableStateOf<String?>(null) }
+    var favOnly by rememberSaveable { mutableStateOf(false) }
+    val person = model.eventsPerson
+    // Selecting events to delete: press and hold one (or the select button) to start.
+    val selected = remember { mutableStateMapOf<String, RecordedEvent>() }
+    var selecting by remember { mutableStateOf(false) }
+    var confirmDelete by remember { mutableStateOf(false) }
+    var deleting by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    androidx.activity.compose.BackHandler(enabled = selecting) { selecting = false; selected.clear() }
     var picking by remember { mutableStateOf(false) }
     // After EMPTY_PAUSE days in a row with nothing to show, the feed stops looking further back until asked; days
     // before this index don't count towards that.
     var resumeAt by rememberSaveable { mutableIntStateOf(0) }
-    val feed = remember(st, camera, type, resumeAt) { buildFeed(st, camera, type, resumeAt) }
+    val extra: ((RecordedEvent) -> Boolean)? = remember(favOnly, person) {
+        if (!favOnly && person == null) null else { e -> (!favOnly || e.favorite) && (person == null || personIn(person, e)) }
+    }
+    val feed = remember(st, camera, type, resumeAt, extra) { buildFeed(st, camera, type, resumeAt, extra) }
     val rows = feed.rows
     val order = model.settings.cameraOrder
     val cams = remember(home.cameras, order) {
@@ -129,8 +149,8 @@ fun EventsScreen(model: AppModel, onPlay: (RecordedEvent) -> Unit) {
     // A new feed (another start day) starts at the top; a filter change starts the count of empty days again.
     // (Not when the page comes back from the player: the saved key still matches.)
     var seen by rememberSaveable { mutableStateOf("") }
-    LaunchedEffect(st.generation, camera, type) {
-        val k = "${st.generation}|$camera|$type"
+    LaunchedEffect(st.generation, camera, type, favOnly, person?.id) {
+        val k = "${st.generation}|$camera|$type|$favOnly|${person?.id}"
         val prev = seen
         seen = k
         if (prev.isEmpty() || prev == k) return@LaunchedEffect
@@ -198,19 +218,35 @@ fun EventsScreen(model: AppModel, onPlay: (RecordedEvent) -> Unit) {
             model.loadEvents()
             scope.launch { gridState.scrollToItem(0) }
         }
-        if (short) {
+        if (selecting) {
+            // Selection: how many, delete, done.
+            Row(Modifier.fillMaxWidth().height(56.dp).padding(start = 8.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = { selecting = false; selected.clear() }) { Icon(Ic.back, "Done", tint = C.text, modifier = Modifier.size(22.dp)) }
+                Text(if (selected.isEmpty()) "Select events" else "${selected.size} selected", fontWeight = FontWeight.SemiBold, fontSize = 18.sp, color = C.text, modifier = Modifier.weight(1f))
+                if (deleting) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = C.text)
+                else TextButton(onClick = { if (selected.isNotEmpty()) confirmDelete = true }, enabled = selected.isNotEmpty()) {
+                    Icon(IcX.trash, null, tint = if (selected.isNotEmpty()) C.bad else C.muted, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Delete", color = if (selected.isNotEmpty()) C.bad else C.muted)
+                }
+            }
+        } else if (short) {
             Row(Modifier.fillMaxWidth().height(56.dp).padding(start = 20.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("Events", fontWeight = FontWeight.SemiBold, fontSize = 20.sp, color = C.text)
                 Spacer(Modifier.width(12.dp))
                 dayPicker()
                 Spacer(Modifier.weight(1f))
                 if (dayCount != null) Text(plural(dayCount, "event"), color = C.muted, fontSize = 12.sp, maxLines = 1)
+                IconButton(onClick = onPeople) { Icon(IcLock.people, "People", tint = C.text, modifier = Modifier.size(20.dp)) }
+                IconButton(onClick = { selecting = true }) { Icon(IcLock.select, "Select", tint = C.text, modifier = Modifier.size(20.dp)) }
                 IconButton(onClick = refresh) { Icon(Ic.refresh, "Refresh", tint = C.text, modifier = Modifier.size(20.dp)) }
             }
         } else {
             // Title and refresh.
             Row(Modifier.fillMaxWidth().height(56.dp).padding(start = 20.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("Events", fontWeight = FontWeight.SemiBold, fontSize = 20.sp, color = C.text, modifier = Modifier.weight(1f))
+                IconButton(onClick = onPeople) { Icon(IcLock.people, "People", tint = C.text, modifier = Modifier.size(20.dp)) }
+                IconButton(onClick = { selecting = true }) { Icon(IcLock.select, "Select", tint = C.text, modifier = Modifier.size(20.dp)) }
                 IconButton(onClick = refresh) { Icon(Ic.refresh, "Refresh", tint = C.text, modifier = Modifier.size(20.dp)) }
             }
             // Day: ‹ label ›, the label opens a calendar.
@@ -235,6 +271,18 @@ fun EventsScreen(model: AppModel, onPlay: (RecordedEvent) -> Unit) {
                     }
                 }
             }
+            if (person != null) item(key = "person") {
+                var open by remember { mutableStateOf(false) }
+                Box {
+                    FilterChip(if (person.stranger) "Stranger" else person.name ?: "Person", selected = true, vector = Ic.person, dropdown = true) { open = true }
+                    DropdownMenu(open, onDismissRequest = { open = false }, containerColor = C.panel) {
+                        DropdownMenuItem(text = { Text("Everyone (clear)", color = C.text) }, onClick = { filter { model.eventsPerson = null }; open = false })
+                        // The days they were seen on (their face pictures), newest first.
+                        for (d in sightingDays(person).take(20)) DropdownMenuItem(text = { Text("Seen ${dayLabel(d)}", color = C.text) }, onClick = { goTo(d); open = false })
+                    }
+                }
+            }
+            item(key = "fav") { FilterChip("Favourites", selected = favOnly, vector = IcLock.star, vectorTint = EventActions.star) { filter { favOnly = !favOnly } } }
             item(key = "all") { FilterChip("All", selected = type == null) { filter { type = null } } }
             for (t in listOf("person", "vehicle", "pet", "motion")) item(key = t) {
                 FilterChip(EVENT_LABEL[t] ?: t, selected = type == t, icon = t) { filter { type = if (type == t) null else t } }
@@ -267,7 +315,21 @@ fun EventsScreen(model: AppModel, onPlay: (RecordedEvent) -> Unit) {
                         is DayRow -> DayHeader(r.day, r.count, r.first)
                         // Grouped by hour: "5 PM".
                         is HourRow -> Text(hourLabel(r.hour), color = C.muted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(start = 8.dp, top = 12.dp, bottom = 4.dp))
-                        is EventItem -> EventRow(model, r.e, names[r.e.sn] ?: r.e.sn) { onPlay(r.e) }
+                        is EventItem -> {
+                            val k = r.e.sn + "/" + r.e.id
+                            EventRow(
+                                model, r.e, names[r.e.sn] ?: r.e.sn,
+                                checked = if (selecting) k in selected else null,
+                                onLongClick = { selecting = true; selected[k] = r.e },
+                                onStar = if (selecting) null else ({
+                                    scope.launch {
+                                        EventActions.toggleFavorite(model, r.e)?.let { err -> android.widget.Toast.makeText(context, "Couldn't change it: $err", android.widget.Toast.LENGTH_SHORT).show() }
+                                    }
+                                }),
+                            ) {
+                                if (selecting) { if (k in selected) selected.remove(k) else selected[k] = r.e } else onPlay(r.e)
+                            }
+                        }
                         is LoadingRow -> Box(Modifier.fillMaxWidth().padding(vertical = 18.dp), contentAlignment = Alignment.Center) {
                             CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = C.muted)
                         }
@@ -291,6 +353,23 @@ fun EventsScreen(model: AppModel, onPlay: (RecordedEvent) -> Unit) {
         }
     }
     }
+
+    if (confirmDelete) DeleteEventsDialog(
+        selected.size,
+        onConfirm = {
+            confirmDelete = false
+            deleting = true
+            val list = selected.values.toList()
+            scope.launch {
+                val (gone, msg) = EventActions.delete(model, list)
+                for (g in gone) selected.remove(g)
+                deleting = false
+                if (selected.isEmpty()) selecting = false
+                android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_LONG).show()
+            }
+        },
+        onDismiss = { confirmDelete = false },
+    )
 
     if (picking) {
         val zone = ZoneOffset.UTC
@@ -336,15 +415,17 @@ private class EndRow(day: LocalDate, val next: LocalDate) : FeedRow("end", day, 
 private class Feed(val start: LocalDate, val rows: List<FeedRow>, val counts: Map<LocalDate, Int>, val paused: Boolean)
 
 /** The feed's days as list rows, filtered: per day a header, then its events under hour headers. */
-private fun buildFeed(st: EventsState, camera: String?, type: String?, resumeAt: Int): Feed {
+private fun buildFeed(st: EventsState, camera: String?, type: String?, resumeAt: Int, extra: ((RecordedEvent) -> Boolean)? = null): Feed {
     val rows = ArrayList<FeedRow>()
     val counts = HashMap<LocalDate, Int>()
-    val filtered = camera != null || type != null
+    val filtered = camera != null || type != null || extra != null
     var emptyRun = 0
     var emptyNewest: LocalDate? = null
     for ((i, d) in st.days.withIndex()) {
         val shown = d.events?.let { all ->
-            if (!filtered) all else all.filter { e -> (camera == null || e.sn == camera) && (type == null || type in e.types.ifEmpty { listOf("motion") }) }
+            if (!filtered) all else all.filter { e ->
+                (camera == null || e.sn == camera) && (type == null || type in e.types.ifEmpty { listOf("motion") }) && (extra == null || extra(e))
+            }
         }
         rows += DayRow(d.day, shown?.size, i == 0)
         when {
@@ -407,7 +488,10 @@ private fun shortDate(d: LocalDate): String =
     d.format(java.time.format.DateTimeFormatter.ofPattern(if (d.year == dev.eufyfix.core.api.HomeTime.today().year) "MMM d" else "MMM d, yyyy", java.util.Locale.getDefault()))
 
 @Composable
-private fun FilterChip(label: String, selected: Boolean, icon: String? = null, dropdown: Boolean = false, onClick: () -> Unit) {
+private fun FilterChip(
+    label: String, selected: Boolean, icon: String? = null, dropdown: Boolean = false,
+    vector: ImageVector? = null, vectorTint: Color = C.text, onClick: () -> Unit,
+) {
     val shape = RoundedCornerShape(18.dp)
     Row(
         Modifier.height(34.dp).clip(shape)
@@ -420,6 +504,10 @@ private fun FilterChip(label: String, selected: Boolean, icon: String? = null, d
             Icon(Ic.event(icon), null, tint = if (icon == "motion") Color(0xFFA9B1C0) else C.eventColor(icon), modifier = Modifier.size(15.dp))
             Spacer(Modifier.width(6.dp))
         }
+        if (vector != null) {
+            Icon(vector, null, tint = vectorTint, modifier = Modifier.size(15.dp))
+            Spacer(Modifier.width(6.dp))
+        }
         Text(label, color = if (selected) C.text else Color(0xFFC3C8D2), fontSize = 13.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1)
         if (dropdown) {
             Spacer(Modifier.width(4.dp))
@@ -428,8 +516,16 @@ private fun FilterChip(label: String, selected: Boolean, icon: String? = null, d
     }
 }
 
+/**
+ * One event: picture, what was detected, camera, time. `checked` non-null: the list is selecting (a tick shows it);
+ * `onLongClick` starts selecting; `onStar` makes the favourite star a button (else it shows only when set).
+ */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-internal fun EventRow(model: AppModel, e: RecordedEvent, camera: String?, selected: Boolean = false, onClick: () -> Unit) {
+internal fun EventRow(
+    model: AppModel, e: RecordedEvent, camera: String?, selected: Boolean = false,
+    checked: Boolean? = null, onLongClick: (() -> Unit)? = null, onStar: (() -> Unit)? = null, onClick: () -> Unit,
+) {
     // The picture: from memory at once if it's there (no flash when scrolling back), else loaded while visible.
     var pic by remember(e.sn, e.id) { mutableStateOf<ImageBitmap?>(model.cachedEventPicture(e)) }
     var tried by remember(e.sn, e.id) { mutableStateOf(pic != null) }
@@ -444,9 +540,18 @@ internal fun EventRow(model: AppModel, e: RecordedEvent, camera: String?, select
     Row(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
             .then(if (selected) Modifier.background(C.accent.copy(alpha = 0.16f)).border(1.dp, C.accent.copy(alpha = 0.55f), RoundedCornerShape(12.dp)) else Modifier)
-            .clickable(onClick = onClick).padding(6.dp),
+            .then(if (checked == true) Modifier.background(C.bad.copy(alpha = 0.12f)) else Modifier)
+            .then(if (onLongClick != null) Modifier.combinedClickable(onLongClick = onLongClick, onClick = onClick) else Modifier.clickable(onClick = onClick))
+            .padding(6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        if (checked != null) {
+            Box(
+                Modifier.padding(end = 8.dp).size(22.dp).clip(RoundedCornerShape(6.dp))
+                    .background(if (checked) C.bad else Color.Transparent).border(1.5.dp, if (checked) C.bad else C.muted, RoundedCornerShape(6.dp)),
+                contentAlignment = Alignment.Center,
+            ) { if (checked) Icon(Ic.check, "Selected", tint = Color.White, modifier = Modifier.size(15.dp)) }
+        }
         Box(
             Modifier.width(136.dp).aspectRatio(16f / 9f).clip(RoundedCornerShape(9.dp)).background(C.panel2),
             contentAlignment = Alignment.Center,
@@ -481,6 +586,12 @@ internal fun EventRow(model: AppModel, e: RecordedEvent, camera: String?, select
                 Text(clock12(e.startSec), fontSize = 12.sp, color = if (selected) C.text else C.muted)
             }
         }
+        if (onStar != null) IconButton(onClick = onStar) {
+            Icon(
+                if (e.favorite) IcLock.starFilled else IcLock.star, if (e.favorite) "Remove from favourites" else "Add to favourites",
+                tint = if (e.favorite) EventActions.star else C.muted, modifier = Modifier.size(20.dp),
+            )
+        } else if (e.favorite) Icon(IcLock.starFilled, "Favourite", tint = EventActions.star, modifier = Modifier.padding(horizontal = 8.dp).size(16.dp))
     }
 }
 

@@ -158,6 +158,7 @@ internal object Research {
             "v-cipher" -> vCipher(store)
             "pick" -> pick(store, args[1], args[2])
             "p2" -> Probes2.run(args.drop(1), store)
+            "devices" -> DevicesProbe.run(args.drop(1), store)
             else -> println("research: rawlookup|handshake|sessions|live-cold|live-warm|live-var|live-multi|live-shared|images|evlist|clip|evstream|c247|pick")
         }
     }

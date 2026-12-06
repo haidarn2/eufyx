@@ -23,6 +23,8 @@ pub enum HomeAction {
     HomeBase(String),
     /// Live from several cameras at once.
     Grid,
+    /// A smart lock's page.
+    Lock(String),
 }
 
 #[derive(Clone, Copy)]
@@ -169,7 +171,7 @@ pub fn show(ui: &mut Ui, m: &mut Model) -> Option<HomeAction> {
                     drag.key = Some(k.clone());
                 }
                 if device_tile(ui, d, *r, drag.key.as_deref() == Some(k.as_str())) {
-                    action = Some(HomeAction::HomeBase(d.sn.clone()));
+                    action = Some(if d.kind == DeviceKind::Lock { HomeAction::Lock(d.sn.clone()) } else { HomeAction::HomeBase(d.sn.clone()) });
                 }
             }
             if let (Some(key), Some(p)) = (drag.key.clone(), pointer) {
@@ -425,17 +427,27 @@ fn power_switch(ui: &mut Ui, m: &mut Model, d: &Device, right_center: Pos2, on: 
 }
 
 fn device_tile(ui: &Ui, d: &Device, r: Rect, dragging: bool) -> bool {
-    let clickable = d.kind == DeviceKind::HomeBase;
+    let clickable = d.kind == DeviceKind::HomeBase || d.kind == DeviceKind::Lock;
     let resp = if clickable { click(ui, r, Id::unique(("tile", &d.sn))) } else { ui.interact(r, Id::unique(("tile", &d.sn)), Sense::hover()) };
     ui.painter().rect_filled(r, 12, if clickable && resp.hovered() { Color32::from_rgb(0x1A, 0x1E, 0x25) } else { PANEL });
     ui.painter().rect_stroke(r, 12, Stroke::new(if dragging { 2.0 } else { 1.0 }, if dragging { ACCENT } else { LINE }), StrokeKind::Inside);
     let ib = Rect::from_min_size(Pos2::new(r.left() + 14.0, r.center().y - 18.0), Vec2::splat(36.0));
     ui.painter().rect_filled(ib, 10, PANEL2);
-    icons::paint_at(ui.painter(), if d.kind == DeviceKind::Lock { Icon::Lock } else { Icon::Base }, ib.center(), 19.0, Color32::from_rgb(0xB9, 0xC0, 0xCD));
+    let (ic, tint) = match (d.kind, d.lock_state()) {
+        (DeviceKind::Lock, Some(false)) => (Icon::Unlock, WARN),
+        (DeviceKind::Lock, Some(true)) => (Icon::Lock, OK),
+        (DeviceKind::Lock, None) => (Icon::Lock, Color32::from_rgb(0xB9, 0xC0, 0xCD)),
+        _ => (Icon::Base, Color32::from_rgb(0xB9, 0xC0, 0xCD)),
+    };
+    icons::paint_at(ui.painter(), ic, ib.center(), 19.0, tint);
     let x = ib.right() + 12.0;
     let maxw = r.right() - x - 34.0;
     text_clipped(ui, Pos2::new(x, r.center().y - 9.0), Align2::LEFT_CENTER, &d.name, bold(13.5), TEXT, maxw);
-    let kind = match d.kind { DeviceKind::Lock => "Smart lock".to_string(), DeviceKind::HomeBase => "HomeBase".to_string(), k => format!("{k:?}").to_lowercase() };
+    let kind = match d.kind {
+        DeviceKind::Lock => match d.lock_state() { Some(true) => "Locked".to_string(), Some(false) => "Unlocked".to_string(), None => "Smart lock".to_string() },
+        DeviceKind::HomeBase => "HomeBase".to_string(),
+        k => format!("{k:?}").to_lowercase(),
+    };
     let mut parts = vec![kind];
     if !d.model.is_empty() {
         parts.push(d.model.clone());

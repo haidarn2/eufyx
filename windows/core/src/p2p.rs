@@ -152,6 +152,12 @@ pub(crate) struct P2PSession {
     db_lock: tokio::sync::Mutex<()>,
     db_timed_out_at: AtomicI64,
     send_failures: Mutex<HashSet<String>>,
+    /// The station answered CMD_GATEWAYINFO with a refusal (-103): no level-2 key, commands go in the clear (T8506 locks).
+    gateway_refused: AtomicBool,
+    /// A CMD_GATEWAYINFO of the RSA kind (version != 8): (cipher id, payload), opened on demand ([`P2PSession::derive_ecb_key`]).
+    gateway_rsa: Mutex<Option<(i32, Vec<u8>)>>,
+    /// The AES-128-ECB level-2 key an RSA gateway answer carries (keys 1350 set-payloads only).
+    level2_ecb: RwLock<Option<[u8; 16]>>,
 
     pub rx_datagrams: AtomicU64,
     pub rx_bytes: AtomicU64,
@@ -231,6 +237,9 @@ impl P2PSession {
             db_lock: tokio::sync::Mutex::new(()),
             db_timed_out_at: AtomicI64::new(0),
             send_failures: Mutex::new(HashSet::new()),
+            gateway_refused: AtomicBool::new(false),
+            gateway_rsa: Mutex::new(None),
+            level2_ecb: RwLock::new(None),
             rx_datagrams: AtomicU64::new(0),
             rx_bytes: AtomicU64::new(0),
             gaps_skipped: AtomicU64::new(0),
@@ -521,6 +530,83 @@ impl P2PSession {
         }
     }
 
+    // ---- sessions that may not offer the GCM key (locks) ---------------------------------------
+
+    /// The station refused level-2 (CMD_GATEWAYINFO answered -103).
+    pub fn gateway_refused(&self) -> bool { self.gateway_refused.load(Ordering::Relaxed) }
+    /// An RSA-kind CMD_GATEWAYINFO arrived (its key not opened yet).
+    pub fn has_rsa_gateway(&self) -> bool { self.gateway_rsa.lock().unwrap().is_some() }
+    pub fn has_ecb_key(&self) -> bool { self.level2_ecb.read().unwrap().is_some() }
+
+    /// Open the AES-128-ECB level-2 key of an RSA-kind gateway answer with the cloud's RSA private key for its cipher
+    /// (SDK `deriveLevel2KeyFromRsaGatewayInfo`). True when the key is held.
+    pub async fn derive_ecb_key(&self) -> bool {
+        if self.has_ecb_key() { return true; }
+        let Some((cipher_id, gw)) = self.gateway_rsa.lock().unwrap().clone() else { return false };
+        let Some(resolver) = self.resolver.clone() else { return false };
+        let Some(rsa) = resolver(cipher_id, false).await.and_then(|k| k.rsa) else {
+            (self.log)(&format!("[p2p {}] no RSA key for cipher {cipher_id}", self.label));
+            return false;
+        };
+        match crypto::rsa_gateway_key(&gw, &rsa) {
+            Some(k) => {
+                *self.level2_ecb.write().unwrap() = Some(k);
+                (self.log)(&format!("[p2p {}] level-2 set-payload key ready (RSA, cipher {cipher_id})", self.label));
+                true
+            }
+            None => {
+                (self.log)(&format!("[p2p {}] RSA gateway key could not be opened (cipher {cipher_id})", self.label));
+                false
+            }
+        }
+    }
+
+    /// A 1350 set-payload sealed the way this session can (SDK `sendControlLevel2` with `clearOnRefusal`): the GCM
+    /// key; else the RSA kind's AES-128-ECB key (sign code 2); else, on a station that refused level-2 and with
+    /// `clear_on_refusal`, in the clear (`[01 00]`, sign code 0, body `{cmd, payload}` alone). False when none applies.
+    pub fn send_set_payload_sealed(&self, command: i32, channel: u8, payload: Value, m_value3: i32, clear_on_refusal: bool) -> bool {
+        if self.has_level2_key() {
+            return self.send_control_level2(command, channel, payload, m_value3);
+        }
+        let ecb = *self.level2_ecb.read().unwrap();
+        if let Some(k) = ecb {
+            let v = j::json!({"account_id": self.admin_user_id, "cmd": command, "mChannel": channel, "mValue3": m_value3, "payload": payload});
+            let body = crypto::aes_ecb(true, &k, &crypto::zero_pad16(v.to_string().as_bytes()));
+            return self.send_data(cmd::SET_PAYLOAD, &wire::raw_command_payload(&body, channel, 2, 1, 0, 0), true);
+        }
+        if clear_on_refusal && self.gateway_refused() {
+            let body = clear_set_payload_body(command, payload);
+            return self.send_data(cmd::SET_PAYLOAD, &wire::raw_command_payload(body.as_bytes(), channel, 0, 1, 0, 0), true);
+        }
+        false
+    }
+
+    /// A station database write (CMD_DATABASE 1306 with an inner write command, sent like a read): waits for the JSON
+    /// answer that echoes its transaction (or names its inner command) and returns its `mIntRet` (0 = done).
+    pub async fn database_write(self: &Arc<Self>, inner_cmd: i32, table: Option<&str>, payload: Value, timeout: Duration) -> Result<i32, Error> {
+        let _g = self.db_lock.lock().await;
+        if !self.has_level2_key() {
+            self.await_level2(Duration::from_secs(8)).await;
+        }
+        let transaction = now_ms().to_string();
+        let tr = transaction.clone();
+        let (_l, rx) = self.listen_once(move |f| {
+            if f.command_id as i32 != cmd::DATABASE {
+                return None;
+            }
+            let jv = f.json.as_ref()?;
+            let ret = j::i(jv.get("mIntRet"))?;
+            let same = j::sr(jv.get("transaction")) == Some(tr.as_str()) || j::i(jv.get("cmd")) == Some(inner_cmd);
+            same.then_some(ret)
+        });
+        let env = j::json!({"account_id": self.admin_user_id, "cmd": cmd::DATABASE, "mChannel": 255, "mValue3": 0, "payload": database_write_inner(inner_cmd, table, payload, &transaction)});
+        self.send_database(&env.to_string(), 255);
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(code)) => Ok(code),
+            _ => Err(Error::Timeout(format!("no answer to database command {inner_cmd}"))),
+        }
+    }
+
     // ---- close ----------------------------------------------------------------------------------
 
     pub fn close(&self, reason: &str) {
@@ -536,6 +622,21 @@ impl P2PSession {
         self.frame_listeners.clear();
         self.gap_listeners.clear();
     }
+}
+
+/// The clear form's body: `{cmd, payload}` alone (no account id, channel or mValue3).
+pub(crate) fn clear_set_payload_body(command: i32, payload: Value) -> String { j::json!({"cmd": command, "payload": payload}).to_string() }
+
+/// The inner object of a database write: `{cmd, table?, payload, transaction}`.
+pub(crate) fn database_write_inner(inner_cmd: i32, table: Option<&str>, payload: Value, transaction: &str) -> Value {
+    let mut inner = serde_json::Map::new();
+    inner.insert("cmd".into(), inner_cmd.into());
+    if let Some(t) = table {
+        inner.insert("table".into(), t.into());
+    }
+    inner.insert("payload".into(), payload);
+    inner.insert("transaction".into(), transaction.into());
+    Value::Object(inner)
 }
 
 fn is_lan_addr(a: &SocketAddr) -> bool { match a { SocketAddr::V4(v) => is_lan(v.ip()), _ => false } }
@@ -1095,7 +1196,9 @@ fn handle_frame(s: &Arc<P2PSession>, h: &wire::FrameHeader, payload: Vec<u8>, dt
         if (h.sign_code == 2 || h.sign_code == 8) && gcm.is_some() {
             if let Some(d) = decrypt_level2(&payload, h.sign_code, gcm.as_ref().unwrap()) { data = Some(d); opened_level2 = true; }
         } else if h.sign_code > 0 && !payload.is_empty() && payload.len() % 16 == 0 {
-            data = Some(crypto::aes_ecb(false, &s.level1_key, &payload));
+            // Sign code 2 without a GCM key: the RSA kind's AES-128-ECB level-2 key, when one was opened.
+            let ecb = if h.sign_code == 2 { *s.level2_ecb.read().unwrap() } else { None };
+            data = Some(match ecb { Some(k) => crypto::aes_ecb(false, &k, &payload), None => crypto::aes_ecb(false, &s.level1_key, &payload) });
         }
     }
     if h.command_id == cmd::GATEWAYINFO && h.sign_code <= 1 {
@@ -1133,10 +1236,17 @@ fn on_gateway_info(s: &Arc<P2PSession>, data: &[u8], version: u8) {
     let Some(resolver) = s.resolver.clone() else { return };
     if data.len() >= 4 && i32le(data, 0) == -103 {
         (s.log)(&format!("[p2p {}] gateway info refused level-2", s.label));
+        s.gateway_refused.store(true, Ordering::Relaxed);
         s.level2_tx.send_replace(Some(false));
         return;
     }
-    if version != 8 { return; } // the RSA (v≠8) variant only keys set-payloads; HomeBase 3 answers v8 as well
+    if version != 8 {
+        // The RSA (v≠8) variant only keys set-payloads; HomeBase 3 answers v8 as well. Kept for whoever needs it (a
+        // lock's TRANSFER_PAYLOAD): opening it costs a cloud key lookup, so it isn't done here.
+        let cipher_id = if data.len() >= 2 { crate::bytes::u16le(data, 0) as i32 } else { 0 };
+        *s.gateway_rsa.lock().unwrap() = Some((cipher_id, data.to_vec()));
+        return;
+    }
     let cipher_id = if data.len() >= 2 { crate::bytes::u16le(data, 0) as i32 } else { 0 };
     s.gateway_cipher_id.store(cipher_id, Ordering::Relaxed);
     s.level2_negotiating.store(true, Ordering::Relaxed);

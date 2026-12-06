@@ -45,7 +45,7 @@ internal class StationDb(private val backend: DirectBackend) {
     private val inflight = ConcurrentHashMap<String, kotlinx.coroutines.Deferred<Any?>>()
 
     @Suppress("UNCHECKED_CAST")
-    private suspend fun <T> shared(key: String, block: suspend () -> T): T {
+    internal suspend fun <T> shared(key: String, block: suspend () -> T): T {
         var created: kotlinx.coroutines.Deferred<Any?>? = null
         val d = inflight.computeIfAbsent(key) {
             scope.async(start = kotlinx.coroutines.CoroutineStart.LAZY) { block() }.also { created = it }
@@ -99,7 +99,7 @@ internal class StationDb(private val backend: DirectBackend) {
      * station answers one database read at a time, whoever asks: of two sent together (this app and another client
      * of the same HomeBase) one gets no answer at all, which used to mean waiting out a 30 s timeout.
      */
-    private suspend fun read(sn: String, table: String, innerCmd: Int, query: (attempt: Int) -> Any?): List<JsonElement> {
+    internal suspend fun read(sn: String, table: String, innerCmd: Int, query: (attempt: Int) -> Any?): List<JsonElement> {
         var last: Exception? = null
         for (attempt in 0..1) {
             val session = backend.controlSession(sn)
@@ -146,9 +146,11 @@ internal class StationDb(private val backend: DirectBackend) {
         val ymd = normalizeDay(day)
         val (rows, crops) = stationDay(sn, ymd, fresh)
         val detected = HashMap<String, Int>()
+        val persons = HashMap<String, LinkedHashSet<String>>()
         for (c in crops) {
-            val id = c["record_id"]?.toPlain()?.toString() ?: continue
+            val id = c["record_id"]?.let { recordIdOf(it) } ?: continue
             detected.merge(id, c["detection_type"].int ?: 0) { a, b -> a or b }
+            personIdOf(c)?.let { persons.getOrPut(id) { LinkedHashSet() } += it }
         }
         return rows.asSequence()
             .filter { r ->
@@ -162,7 +164,10 @@ internal class StationDb(private val backend: DirectBackend) {
                 // Still recording (no end time yet): listed up to now, so it can be played while it's written,
                 // as the eufy app does from a notification.
                 val end = if (finished(r)) r["end_time"].str!! else HomeTime.now().format(STAMP)
-                RecordedEvent(id, sn, start, end, elapsedSec(ymd, start), elapsedEndSec(ymd, start, end), detectionTypes(detected[id] ?: 0))
+                RecordedEvent(
+                    id, sn, start, end, elapsedSec(ymd, start), elapsedEndSec(ymd, start, end), detectionTypes(detected[id] ?: 0),
+                    favorite = isFavorite(r), personIds = persons[id]?.toList() ?: emptyList(),
+                )
             }
             .distinctBy { it.id }
             .sortedBy { it.start }
@@ -251,7 +256,16 @@ internal class StationDb(private val backend: DirectBackend) {
         val PATH_RE = Regex("^/zx/[a-z0-9_]+/Camera\\d+/\\d{6}/\\d{14}/\\d{14}\\.zxvideo$")
         val THUMB_RE = Regex("^/zx/[a-z0-9_]+/Camera\\d+/\\d{6}/\\d{14}/[A-Za-z0-9_]+\\.jpg$")
 
-        fun recordId(r: JsonElement): String = r["record_id"]?.toPlain()?.let { if (it is Double) it.toLong().toString() else it.toString() } ?: ""
+        fun recordId(r: JsonElement): String = r["record_id"]?.let { recordIdOf(it) } ?: ""
+
+        /** A record id as text (a JSON number, possibly read as a double). */
+        fun recordIdOf(v: JsonElement): String? = v.toPlain()?.let { if (it is Double) it.toLong().toString() else it.toString() }
+
+        /** The row's favourite flag (`has_lock`: 1 = marked). */
+        fun isFavorite(r: JsonElement): Boolean = r["has_lock"].long == 1L
+
+        /** A crop's recognised person (`person_id` > 0), as text. */
+        fun personIdOf(c: JsonElement): String? = c["person_id"].long?.takeIf { it > 0 }?.toString()
 
         /** "yyyy-MM-dd" or "yyyyMMdd" → "yyyyMMdd". */
         fun normalizeDay(day: String): String {

@@ -34,6 +34,9 @@ data class Device(
     val timeZone: String? get() = props["timeZone"] as? String
     /** The camera can be switched on/off from the app (`setProperty(sn, "enabled", Boolean)`). */
     val canSwitchPower: Boolean get() = "power" in capabilities
+    /** A lock's bolt as the cloud last heard it (param 6000: "4" locked, "3" unlocked); null = unknown / not a lock. */
+    val locked: Boolean?
+        get() = when ((props["lockState"] as? String)?.trim()) { "4" -> true; "3" -> false; else -> null }
 }
 
 enum class VideoCodec(val mime: String) { H264("video/avc"), H265("video/hevc") }
@@ -77,7 +80,37 @@ data class RecordedEvent(
     val endSec: Int,
     /** "person" | "vehicle" | "pet" | "motion" */
     val types: List<String>,
+    /** Marked as a favourite (the row's `has_lock`). */
+    val favorite: Boolean = false,
+    /** The station's person ids recognised in it (see [EufyBackend.faces]). */
+    val personIds: List<String> = emptyList(),
 )
+
+/** A face the HomeBase knows: a named person, or a stranger it auto-named ("Stranger12"). */
+data class Person(
+    val id: String,
+    /** As the HomeBase names it (null when it has none). */
+    val name: String?,
+    val stranger: Boolean,
+    /** When a face of theirs was last added or updated, "yyyy-MM-dd HH:mm:ss" station time (null: unknown). */
+    val lastSeen: String?,
+    /** How many face pictures the HomeBase keeps for them. */
+    val faces: Int,
+    /** When each of those pictures was taken, newest first ("yyyy-MM-dd HH:mm:ss" station time). */
+    val seenAt: List<String> = emptyList(),
+)
+
+/** What a delete did: the ids the station no longer lists, and those still there afterwards. */
+data class DeleteResult(val deleted: List<String>, val remaining: List<String>, val code: Int?)
+
+/** A lock's auto-lock setting as the lock reports it. */
+data class AutoLock(val enabled: Boolean, val delaySeconds: Int)
+
+/**
+ * How a lock/unlock went: `confirmed` = the lock answered with status 0; `status` its answer (null = no answer, the
+ * command may still have worked: check the state); `message` a line for the user.
+ */
+data class LockResult(val confirmed: Boolean, val status: Int?, val message: String)
 
 /** The HomeBase link for the stats panel: across the open P2P sessions to the camera's station. */
 data class LinkStats(
@@ -241,6 +274,27 @@ interface EufyBackend : AutoCloseable {
 
     /** The people the camera's HomeBase recognises: person id -> name (empty when unknown). */
     suspend fun people(sn: String): Map<String, String> = emptyMap()
+
+    /** The faces the device's HomeBase knows (named people and strangers), read-only; `fresh` skips the cache. */
+    suspend fun faces(sn: String, fresh: Boolean = false): List<Person> = emptyList()
+
+    /** A person's newest face picture from the HomeBase (null when there's none). */
+    suspend fun facePicture(sn: String, personId: String): Picture? = null
+
+    /** Mark or unmark an event as a favourite. Only on the user's explicit tap. */
+    suspend fun setFavorite(sn: String, eventId: String, favorite: Boolean): Unit = throw UnsupportedOperationException("favourites aren't available")
+
+    /** Delete event recordings from the HomeBase (not 24/7 footage). Only after the user confirms. */
+    suspend fun deleteEvents(sn: String, eventIds: List<String>): DeleteResult = throw UnsupportedOperationException("deleting isn't available")
+
+    /** Lock (`lock` = true) or unlock a smart lock. Only on the user's confirmed request. */
+    suspend fun lockDoor(sn: String, lock: Boolean): LockResult = throw UnsupportedOperationException("locks aren't available")
+
+    /** A lock's auto-lock setting, asked from the lock itself (opens a short session to it); null when unsupported. */
+    suspend fun autoLock(sn: String): AutoLock? = null
+
+    /** Change a lock's auto-lock (read-modify-write on the lock); returns the setting read back. Only on the user's request. */
+    suspend fun setAutoLock(sn: String, enabled: Boolean, delaySeconds: Int): AutoLock = throw UnsupportedOperationException("auto-lock isn't available")
 
     /** The picture of the camera's latest event (what the eufy app's device list shows). */
     suspend fun latestPicture(sn: String): Picture?

@@ -97,6 +97,8 @@ class PushService : Service() {
 
     private suspend fun notify(e: PushEvent, d: PushDevice?) {
         val sn = e.deviceSn ?: d?.sn
+        // A lock locked / unlocked: the lock page and card show it at once (ui/LockScreen.kt).
+        dev.eufyfix.app.ui.LockOverrides.fromPush(sn, e.code)
         if (!settings.notifyKind(e.kind)) return
         if (sn != null && sn in settings.notifyMutedCameras) return
         val name = d?.name ?: e.deviceName ?: "Camera"

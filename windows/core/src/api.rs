@@ -51,6 +51,15 @@ impl Device {
     /// The HomeBase's time-zone rule (POSIX TZ), when the cloud record has one.
     pub fn time_zone(&self) -> Option<&str> { self.props.get("timeZone").and_then(PropValue::as_str) }
     pub fn can_switch_power(&self) -> bool { self.capabilities.contains("power") }
+    /// A lock's state from its param 6000 ("lockState"): Some(true) locked ("4"), Some(false) unlocked ("3"), None
+    /// unknown (anything else, or not a lock).
+    pub fn lock_state(&self) -> Option<bool> {
+        match self.props.get("lockState").and_then(PropValue::as_str).map(str::trim) {
+            Some("4") => Some(true),
+            Some("3") => Some(false),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -100,6 +109,10 @@ pub struct RecordedEvent {
     pub end_sec: i32,
     /// "person" | "vehicle" | "pet" | "motion" ...
     pub types: Vec<String>,
+    /// Marked as a favourite (the row's `has_lock`).
+    pub favorite: bool,
+    /// The station's person ids recognised in it (its crops' `person_id`, named people and strangers alike).
+    pub person_ids: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -270,3 +283,53 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// person id -> name.
 pub type People = HashMap<String, String>;
+
+/// A lock's auto-lock setting, as the lock reports it (its settings read, `GET_SETTINGS`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AutoLock {
+    pub enabled: bool,
+    pub delay_seconds: i32,
+    /// Auto-lock only within a daily schedule (shown, not changed here).
+    pub schedule: bool,
+}
+
+/// What a lock said to a lock / unlock / setting command.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LockOutcome {
+    /// The lock answered with status 0.
+    Done,
+    /// The lock answered with another status.
+    Refused(i32),
+    /// Sent (five times, as eufy's app does) but no answer came back: check the state.
+    NoAnswer,
+}
+
+/// One person in the HomeBase's face roster. Names are personal: show them, never log or store them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Person {
+    pub id: String,
+    /// The name given in the eufy app; None for an unnamed face (eufy's "StrangerN").
+    pub name: Option<String>,
+    /// When the station last updated this person or one of their faces ("yyyy-MM-dd HH:mm:ss", station local).
+    pub last_seen: Option<String>,
+    /// How many face pictures the station keeps for them.
+    pub faces: usize,
+    /// Whether a face picture can be fetched ([`crate::Backend::face_picture`]).
+    pub has_picture: bool,
+    /// When each kept face picture was taken ("yyyy-MM-dd HH:mm:ss", station local, newest first): the moments the
+    /// station saw them, to find their events by (an event's crops rarely name the person on this firmware).
+    pub seen_at: Vec<String>,
+}
+
+impl Person {
+    pub fn is_stranger(&self) -> bool { self.name.is_none() }
+}
+
+/// How an event delete went: which ids the day re-read no longer lists, and which it still does.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DeleteOutcome {
+    /// The HomeBase's result code for the command (None: it sent none).
+    pub code: Option<i32>,
+    pub removed: Vec<String>,
+    pub remaining: Vec<String>,
+}

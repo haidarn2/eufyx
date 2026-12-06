@@ -29,6 +29,10 @@ private sealed interface Screen {
     data class Camera(val sn: String) : Screen
     /** Live from several cameras at once (ui/GridScreen.kt). */
     data object Grid : Screen
+    /** A smart lock: state, lock / unlock, auto-lock (ui/LockScreen.kt). */
+    data class Lock(val sn: String) : Screen
+    /** The faces the HomeBase knows (ui/PeopleScreen.kt). */
+    data object People : Screen
 }
 
 class MainActivity : ComponentActivity() {
@@ -139,6 +143,8 @@ class MainActivity : ComponentActivity() {
                             onOpen = { sn, t, ev ->
                                 when (t) {
                                     "homebase" -> screen = Screen.HomeBase(sn)
+                                    "lock" -> screen = Screen.Lock(sn)
+                                    "people" -> screen = Screen.People
                                     "details" -> screen = Screen.Camera(sn)
                                     "grid" -> screen = Screen.Grid
                                     // A card's Events button: the Events page, today, this camera only.
@@ -175,6 +181,17 @@ class MainActivity : ComponentActivity() {
                             onOpenCamera = { cam, t -> screen = Screen.Player(cam, t, null, back = s) },
                         )
                     }
+                    is Screen.Lock -> dev.eufyfix.app.ui.LockScreen(model, s.sn, onClose = { screen = Screen.Home })
+                    Screen.People -> dev.eufyfix.app.ui.PeopleScreen(
+                        model, onClose = { screen = Screen.Home; tab = "events" },
+                        onPick = { p ->
+                            // The Events page, filtered to them, from the day they were last seen.
+                            model.eventsPerson = p
+                            model.loadEvents(dev.eufyfix.app.ui.sightingDays(p).firstOrNull() ?: dev.eufyfix.core.api.HomeTime.today())
+                            tab = "events"
+                            screen = Screen.Home
+                        },
+                    )
                     Screen.Grid -> dev.eufyfix.app.ui.GridScreen(
                         model,
                         onOpen = { cam -> screen = Screen.Player(cam, "live", null, back = Screen.Grid) },

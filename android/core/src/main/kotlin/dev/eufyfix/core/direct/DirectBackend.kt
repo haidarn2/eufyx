@@ -66,6 +66,8 @@ class DirectBackend(
     @Volatile private var infos: List<DeviceInfo> = emptyList()
     @Volatile private var fetchedAt = 0L
     internal val db by lazy { StationDb(this) }
+    private val faceRoster by lazy { Faces(this) }
+    private val locks by lazy { LockControl(this) }
 
     /** Whether a usable cached session is held (no network). */
     val loggedIn: Boolean get() = cloud.loggedIn
@@ -380,6 +382,20 @@ class DirectBackend(
     override suspend fun events(sn: String, day: String, fresh: Boolean): List<RecordedEvent> = io { db.events(sn, day, fresh) }
 
     override suspend fun people(sn: String): Map<String, String> = io { db.people(sn) }
+
+    override suspend fun faces(sn: String, fresh: Boolean): List<dev.eufyfix.core.api.Person> = io { faceRoster.list(sn, fresh) }
+
+    override suspend fun facePicture(sn: String, personId: String): Picture? = io { faceRoster.picture(sn, personId) }
+
+    override suspend fun setFavorite(sn: String, eventId: String, favorite: Boolean) = io { EventEdits.setFavorite(this, sn, eventId, favorite) }
+
+    override suspend fun deleteEvents(sn: String, eventIds: List<String>): dev.eufyfix.core.api.DeleteResult = io { EventEdits.delete(this, sn, eventIds) }
+
+    override suspend fun lockDoor(sn: String, lock: Boolean): dev.eufyfix.core.api.LockResult = io { locks.lockDoor(sn, lock) }
+
+    override suspend fun autoLock(sn: String): dev.eufyfix.core.api.AutoLock = io { locks.autoLock(sn) }
+
+    override suspend fun setAutoLock(sn: String, enabled: Boolean, delaySeconds: Int): dev.eufyfix.core.api.AutoLock = io { locks.setAutoLock(sn, enabled, delaySeconds) }
 
     override suspend fun latestPicture(sn: String): Picture? = io { db.latestPicture(sn) }
 

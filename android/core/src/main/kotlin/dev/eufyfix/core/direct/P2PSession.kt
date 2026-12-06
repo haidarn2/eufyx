@@ -111,6 +111,12 @@ internal class P2PSession(
 
     @Volatile private var level2Key: ByteArray? = null
     val hasLevel2Key get() = level2Key != null
+    /** The RSA form's AES-128-ECB key (gateway info version ≠ 8): seals 1350 envelopes only (SDK `level2EcbKey`). */
+    @Volatile private var level2EcbKey: ByteArray? = null
+    val hasLevel2EcbKey get() = level2EcbKey != null
+    /** The station answered CMD_GATEWAYINFO with a refusal (-103): it takes some commands in the clear (SDK `gatewayRefused`). */
+    @Volatile var gatewayRefused = false
+        private set
     @Volatile var gatewayCipherId: Int? = null
         private set
     @Volatile private var level2Negotiating = false
@@ -700,6 +706,11 @@ internal class P2PSession(
                 decryptLevel2(payload, h.signCode, k2)?.let { data = it; openedLevel2 = true }
             } else if (h.signCode > 0 && data.isNotEmpty() && data.size % 16 == 0) {
                 try { data = Crypto.aesEcb(false, level1Key, data) } catch (_: Exception) {}
+                // The RSA form's key seals what the station sends under it (the SDK tries level 1 only).
+                val ecb = level2EcbKey
+                if (ecb != null && h.signCode == 2 && (data.isEmpty() || data[0] != '{'.code.toByte())) {
+                    try { Crypto.aesEcb(false, ecb, payload).takeIf { it.isNotEmpty() && it[0] == '{'.code.toByte() }?.let { data = it } } catch (_: Exception) {}
+                }
             }
         }
         if (h.commandId == Cmd.GATEWAYINFO && h.signCode <= 1) {
@@ -749,10 +760,16 @@ internal class P2PSession(
         val resolver = resolveCipher ?: return
         if (data.size >= 4 && data.i32le(0) == -103) {
             log("[p2p $label] gateway info refused level-2")
+            gatewayRefused = true
             level2Signal.complete(false)
             return
         }
-        if (version != 8) return // the RSA (v≠8) variant only keys set-payloads; HomeBase 3 answers v8 as well
+        gatewayRefused = false
+        if (version != 8) {
+            // The RSA variant only keys 1350 set-payloads (HomeBase 3 answers v8; a standalone lock may not).
+            if (level2EcbKey == null) negotiateRsa(resolver, data.copyOf())
+            return
+        }
         val cipherId = if (data.size >= 2) data.u16le(0) else 0
         gatewayCipherId = cipherId
         level2Negotiating = true
@@ -794,6 +811,33 @@ internal class P2PSession(
                 level2Signal.complete(false)
             } finally {
                 level2Negotiating = false
+            }
+        }
+    }
+
+    private fun negotiateRsa(resolver: suspend (Int, Boolean) -> CipherKeys?, gw: ByteArray) {
+        if (level2Negotiating) return
+        level2Negotiating = true
+        val cipherId = if (gw.size >= 2) gw.u16le(0) else 0
+        gatewayCipherId = cipherId
+        scope.launch {
+            try {
+                var rsa = resolver(cipherId, false)?.rsa
+                var key = rsa?.let { runCatching { GatewayRsa.sessionKey(gw, GatewayRsa.privateKey(it)) }.getOrNull() }
+                if (key == null && rsa != null) {
+                    rsa = resolver(cipherId, true)?.rsa
+                    key = rsa?.let { runCatching { GatewayRsa.sessionKey(gw, GatewayRsa.privateKey(it)) }.getOrNull() }
+                }
+                if (key == null) log("[p2p $label] no RSA set-payload key (cipher $cipherId)")
+                else {
+                    level2EcbKey = key
+                    log("[p2p $label] level-2 set-payload key (RSA, cipher $cipherId) after ${System.currentTimeMillis() - createdAt} ms")
+                }
+            } catch (e: Exception) {
+                log("[p2p $label] RSA negotiation failed: $e")
+            } finally {
+                level2Negotiating = false
+                level2Signal.complete(false)
             }
         }
     }
@@ -853,6 +897,23 @@ internal class P2PSession(
     fun sendControlLevel2(cmd: Int, channel: Int, payload: Any?, mValue3: Int = cmd, streamId: Int = 0): Boolean {
         val value = jsonString(linkedMapOf("account_id" to adminUserId, "cmd" to cmd, "mChannel" to channel, "mValue3" to mValue3, "payload" to payload))
         return sendRawLevel2(value.toByteArray(), channel, Cmd.SET_PAYLOAD, 8, streamId)
+    }
+
+    /**
+     * A 1350 envelope sealed the way this station takes it (SDK `sendControlLevel2` with `clearOnRefusal`): level 2
+     * (AES-GCM) when negotiated; under the RSA form's AES-128-ECB key at sign code 2; or, on a station that refused
+     * level 2 and only when [clearOnRefusal], in the clear as the vendor app sends it (`{cmd, payload}` alone, header
+     * bytes `[01 00]`, sign code 0). False when it can't be sent.
+     */
+    fun sendSetPayloadSealed(cmd: Int, channel: Int, payload: Any?, mValue3: Int = cmd, clearOnRefusal: Boolean = false): Boolean {
+        if (level2Key != null) return sendControlLevel2(cmd, channel, payload, mValue3)
+        val value = jsonString(linkedMapOf("account_id" to adminUserId, "cmd" to cmd, "mChannel" to channel, "mValue3" to mValue3, "payload" to payload))
+        level2EcbKey?.let { k -> return sendData(Cmd.SET_PAYLOAD, P2PWire.rawCommandPayload(Crypto.aesEcb(true, k, Crypto.zeroPad16(value.toByteArray())), channel, 2)) }
+        if (clearOnRefusal && gatewayRefused) {
+            val clear = jsonString(linkedMapOf("cmd" to cmd, "payload" to payload))
+            return sendData(Cmd.SET_PAYLOAD, P2PWire.rawCommandPayload(clear.toByteArray(), channel, 0))
+        }
+        return false
     }
 
     /**
