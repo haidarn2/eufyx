@@ -290,6 +290,7 @@ fun HomeScreen(model: AppModel, onOpen: (sn: String, tab: String, event: Recorde
                         d,
                         state.pictures[d.sn],
                         noPicture = d.sn in state.noPicture,
+                        continuous = model.recordsContinuously(d.sn),
                         onOpen = { tab -> onOpen(d.sn, tab, null) },
                         onSnapshot = { model.snapshot(d.sn) },
                     )
@@ -339,7 +340,7 @@ private fun TopBar(onRefresh: () -> Unit) {
 private val grayscale = ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(0f) })
 
 @Composable
-private fun CameraCard(d: Device, pic: CardPicture?, noPicture: Boolean, onOpen: (String) -> Unit, onSnapshot: () -> Unit) {
+private fun CameraCard(d: Device, pic: CardPicture?, noPicture: Boolean, continuous: Boolean, onOpen: (String) -> Unit, onSnapshot: () -> Unit) {
     val state = d.state
     val off = state != CameraState.ON
     val shape = RoundedCornerShape(14.dp)
@@ -378,14 +379,11 @@ private fun CameraCard(d: Device, pic: CardPicture?, noPicture: Boolean, onOpen:
                     ) { Icon(Ic.camera, "Fresh snapshot", tint = Color.White, modifier = Modifier.size(17.dp)) }
                 }
             }
-            // Live / Playback pills along the bottom
-            Row(
+            // Live · Playback · Events along the bottom (whichever this camera has; see cardActions).
+            CardActions(
+                cardActions(on = !off, continuous = continuous), onOpen,
                 Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(Brush.verticalGradient(listOf(Color.Transparent, Color(0x8C000000)))).padding(10.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-            ) {
-                if (!off) Pill(Ic.live, "Live", primary = true) { onOpen("live") }
-                Pill(Ic.history, if (off) "Recordings" else "Playback", primary = false) { onOpen("playback") }
-            }
+            )
         }
         Column(Modifier.padding(start = 14.dp, end = 14.dp, top = 11.dp, bottom = 12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -411,15 +409,56 @@ private fun CameraCard(d: Device, pic: CardPicture?, noPicture: Boolean, onOpen:
     }
 }
 
+private val PILL_GAP = 8.dp
+private val PILL_PAD = 12.dp
+private val PILL_ICON = 15.dp
+private val PILL_SPACE = 5.dp
+private val PILL_MAX = 132.dp
+private val PILL_ICON_ONLY = 44.dp
+private val pillText = androidx.compose.ui.text.TextStyle(fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+
+/**
+ * A card's buttons: equal-width pills, centred, Live white and the rest see-through. When the card is too narrow
+ * for every label (a phone on its side shows three cards across), Live keeps its label and the others become
+ * icon-only pills of one size.
+ */
 @Composable
-private fun Pill(icon: ImageVector, text: String, primary: Boolean, onClick: () -> Unit) {
+private fun CardActions(actions: List<CameraAction>, onOpen: (String) -> Unit, modifier: Modifier) {
+    androidx.compose.foundation.layout.BoxWithConstraints(modifier) {
+        val measurer = androidx.compose.ui.text.rememberTextMeasurer()
+        val density = androidx.compose.ui.platform.LocalDensity.current
+        fun labelled(a: CameraAction) = with(density) { measurer.measure(a.label, pillText).size.width.toDp() } + PILL_PAD * 2 + PILL_ICON + PILL_SPACE
+        val n = actions.size
+        val need = actions.maxOf { labelled(it) }
+        val each = minOf(PILL_MAX, (maxWidth - PILL_GAP * (n - 1)) / n)
+        val all = n == 1 || each >= need
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(PILL_GAP, Alignment.CenterHorizontally)) {
+            for (a in actions) {
+                val label = all || a.primary
+                val w = when {
+                    all -> maxOf(each, need)
+                    label -> labelled(a)
+                    else -> PILL_ICON_ONLY
+                }
+                Pill(a, label, Modifier.width(w)) { onOpen(a.tab) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Pill(a: CameraAction, label: Boolean, modifier: Modifier, onClick: () -> Unit) {
+    val fg = if (a.primary) Color(0xFF111111) else Color.White
     Row(
-        Modifier.clip(RoundedCornerShape(50)).background(if (primary) Color.White else Color(0x40FFFFFF)).clickable(onClick = onClick).padding(horizontal = 14.dp, vertical = 7.dp),
+        modifier.height(32.dp).clip(RoundedCornerShape(50)).background(if (a.primary) Color.White else Color(0x40FFFFFF)).clickable(onClick = onClick).padding(horizontal = PILL_PAD),
+        horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(icon, null, tint = if (primary) Color(0xFF111111) else Color.White, modifier = Modifier.size(15.dp))
-        Spacer(Modifier.width(6.dp))
-        Text(text, color = if (primary) Color(0xFF111111) else Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        Icon(a.icon, if (label) null else a.label, tint = fg, modifier = Modifier.size(PILL_ICON))
+        if (label) {
+            Spacer(Modifier.width(PILL_SPACE))
+            Text(a.label, color = fg, style = pillText, maxLines = 1, softWrap = false)
+        }
     }
 }
 

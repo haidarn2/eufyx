@@ -119,7 +119,18 @@ class MainActivity : ComponentActivity() {
                     Screen.Home -> saved.SaveableStateProvider("main") {
                         dev.eufyfix.app.ui.MainTabs(
                             model, tab, onTab = { tab = it },
-                            onOpen = { sn, t, ev -> screen = if (t == "homebase") Screen.HomeBase(sn) else Screen.Player(sn, t, ev) },
+                            onOpen = { sn, t, ev ->
+                                when (t) {
+                                    "homebase" -> screen = Screen.HomeBase(sn)
+                                    // A card's Events button: the Events page, today, this camera only.
+                                    "events" -> {
+                                        model.eventsCamera = sn
+                                        if (model.events.value.day != java.time.LocalDate.now()) model.loadEvents(java.time.LocalDate.now())
+                                        tab = "events"
+                                    }
+                                    else -> screen = Screen.Player(sn, t, ev)
+                                }
+                            },
                         )
                     }
                     is Screen.Player -> PlayerScreen(
