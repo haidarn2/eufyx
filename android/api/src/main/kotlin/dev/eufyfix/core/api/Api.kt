@@ -176,7 +176,46 @@ sealed interface PtzOp {
     data class Aim(val x: Double, val y: Double) : PtzOp // 0..1 in the wide lens
     /** Save the current position into preset slot `preset` (0-based), overwriting it. Only ever on the user's explicit long-press. */
     data class SavePreset(val preset: Int) : PtzOp
+    /** Delete a saved preset (after the user confirms). */
+    data class DeletePreset(val preset: Int) : PtzOp
+    /** Make a saved preset the home position (the camera takes the one it is parked on: move there first). */
+    data class SetHomePreset(val preset: Int) : PtzOp
+    /** How fast a step turns: 1 slow, 3 mid, 5 fast (1–5). */
+    data class TurnSpeed(val speed: Int) : PtzOp
+    /** Auto-tracking: the PTZ lens follows a person it detects. */
+    data class Tracking(val on: Boolean) : PtzOp
+    /** Bullet→PTZ linkage (dual-lens cameras): the PTZ lens turns to what the wide lens detects. */
+    data class Linkage(val on: Boolean) : PtzOp
+    /** Auto-cruise through the saved presets. */
+    data class AutoCruise(val on: Boolean) : PtzOp
+    /** Play the cruise route (the saved presets) once. Moves the camera. */
+    data object CruiseOnce : PtzOp
+    /** One 360° look around. Moves the camera. */
+    data object LookAround : PtzOp
+    /** Return to the default angle (home) after a while without moves. */
+    data class DefaultAngle(val on: Boolean) : PtzOp
+    /** How long without moves before it returns: 10, 20, 40, 60, 120 or 300 s. */
+    data class DefaultAngleIdle(val seconds: Int) : PtzOp
 }
+
+/** A PTZ preset slot as the camera lists it (`id` 0-based; `zoom` the zoom it was saved with, 1–8). */
+data class PtzPreset(val id: Int, val enabled: Boolean, val isDefault: Boolean, val zoom: Int)
+
+/**
+ * PTZ settings as the camera last reported them (its params); null = not reported, so the app shows the value last
+ * set from here, else eufy's default.
+ */
+data class PtzSettings(
+    val speed: Int? = null,
+    val tracking: Boolean? = null,
+    val linkage: Boolean? = null,
+    val autoCruise: Boolean? = null,
+    val defaultAngle: Boolean? = null,
+    val idleSeconds: Int? = null,
+)
+
+/** How a pan/tilt calibration went: `done` = the camera reported it finished; `code` its result; `ms` how long. */
+data class Calibration(val done: Boolean, val code: Int?, val ms: Long)
 
 interface EufyBackend : AutoCloseable {
     suspend fun devices(refresh: Boolean = false): List<Device>
@@ -250,6 +289,18 @@ interface EufyBackend : AutoCloseable {
 
     /** Move to preset `preset` (null: home) at the zoom it was saved with; returns that zoom (1–8). */
     suspend fun goToPreset(sn: String, preset: Int?): Int { ptz(sn, preset?.let { PtzOp.Preview(it) } ?: PtzOp.Home); return 1 }
+
+    /** The camera's preset slots (read-only query); empty when the backend can't list them. */
+    suspend fun ptzPresets(sn: String): List<PtzPreset> = emptyList()
+
+    /** The picture the camera keeps for a saved preset (read-only); null when there's none. */
+    suspend fun presetPicture(sn: String, preset: Int): Picture? = null
+
+    /** PTZ settings as the camera reports them (read-only). */
+    suspend fun ptzSettings(sn: String): PtzSettings = PtzSettings()
+
+    /** Re-home the pan/tilt motors: the camera sweeps for up to a minute. Only on the user's confirmed request. */
+    suspend fun calibratePtz(sn: String): Calibration = throw UnsupportedOperationException("calibration isn't available")
 
     /**
      * Change a device setting and wait until the station confirms it. `nightVision` (Int), `enabled` (Boolean: switch

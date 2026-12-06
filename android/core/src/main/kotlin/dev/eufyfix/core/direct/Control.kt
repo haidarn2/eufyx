@@ -1,6 +1,10 @@
 package dev.eufyfix.core.direct
 
+import dev.eufyfix.core.api.Calibration
+import dev.eufyfix.core.api.Picture
 import dev.eufyfix.core.api.PtzOp
+import dev.eufyfix.core.api.PtzPreset
+import dev.eufyfix.core.api.PtzSettings
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonElement
@@ -22,6 +26,15 @@ class CommandRefusedException(message: String, val code: Int?) : Exception(messa
  *    enabled), then preview.
  *  - aim: 1350 / 6475 `{func:1, id:0, x, y, w:0, h:0, camera_id:0}` on the wide lens, after server.mjs's measured
  *    landing-error correction for the S4.
+ *  - extras (server.mjs / SDK `PTZ_CMD`, HW-verified there): delete 1700 / 6033 `{value}`; set home 1350 / 6242
+ *    `{index, settingstate:0}`; turn speed 1700 / 6015 `{value: 1|3|5}`; auto-tracking 1700 / 6016 `{value}`;
+ *    bullet→PTZ linkage 1350 / 6474 `{enable}`; calibrate 1350 / 6251 `{res:0}` answered by a 1351 notify (`error_info
+ *    -503` = done); preset picture 1700 / 6097 `{value}` answered by a notify `{data: base64 JPEG, index}`.
+ *  - from the research notes (eufy's plugins, not yet tried on the S4): auto-cruise 1700 / 6031 `{value}`; play the
+ *    cruise route once 1700 / 6038 `{curise_type:9}` (eufy's spelling); 360° look-around 6038 `{curise_type:10}`;
+ *    return to the default angle 1700 / 6093 `{value}` and its idle time 6094 `{value: seconds}`. eufy's T8172 plugin
+ *    registers no default-angle or play-route parser (the generic ones send SET_PAYLOAD 6211 / 6212 for a HomeBase
+ *    camera instead), so those may do nothing on the S4.
  * Settings: `nightVision` → 1350 / 1277 `{channel, night_sion}` (or 1013 as an int pair when the camera reports 2002).
  * On/off (`enabled`, see [powerWire]): 1350 / 6250 `{switch: 0 on | 1 off}` (S4), or the direct binary 1035 frame with
  * value 0 on | 1 off (battery cameras), as eufy's plugins send `camera_on_off` for a HomeBase camera.
@@ -36,6 +49,17 @@ internal object Control {
     private const val PTZ_GO_ANYWHERE = 6475
     private const val PTZ_PRESET_PIC = 6097
     private const val PTZ_PRESET_SAVE = 6032 // = "goto" on other cameras; on the S4 it stores the slot
+    private const val PTZ_PRESET_DELETE = 6033
+    private const val PTZ_SET_DEFAULT = 6242
+    private const val PTZ_SPEED = 6015
+    private const val PTZ_TRACKING = 6016
+    private const val PTZ_LINKAGE = 6474
+    private const val PTZ_CALIBRATE = 6251
+    private const val PTZ_AUTO_CRUISE = 6031
+    private const val PTZ_CRUISE = 6038
+    private const val PTZ_DEFAULT_ANGLE = 6093
+    private const val PTZ_DEFAULT_ANGLE_IDLE = 6094
+    val IDLE_TIMES = listOf(10, 20, 40, 60, 120, 300)
     private const val NIGHT_VISION_TYPE = 1277
     private const val IC_NIGHT_VISION_TYPE = 1013
     private const val CAMERA_SWITCH = 1035 // CMD_DEVS_SWITCH: a disable bit (0 = on) on these cameras
@@ -179,6 +203,94 @@ internal object Control {
     suspend fun presets(b: DirectBackend, sn: String): List<JsonElement> =
         controlQuery(b, sn, PTZ_PRESET_QUERY, mapOf("value" to 0))["points"].arr ?: emptyList()
 
+    private fun flag(p: JsonElement, k: String) = (p[k].int ?: (if (p[k].bool == true) 1 else 0)) != 0
+    private fun idOf(p: JsonElement) = (p["index"] ?: p["id"] ?: p["value"]).int
+
+    /** The 6034 points as typed slots, by id (SDK `parsePresetPoints`). */
+    fun parsePresets(points: List<JsonElement>): List<PtzPreset> = points.mapNotNull { p ->
+        val id = idOf(p) ?: return@mapNotNull null
+        PtzPreset(id, flag(p, "enable"), flag(p, "isdefault"), (p["zoom"].int ?: 1).coerceIn(1, 8))
+    }.sortedBy { it.id }
+
+    suspend fun presetList(b: DirectBackend, sn: String): List<PtzPreset> {
+        if (!b.info(sn).device.hasPtz) return emptyList()
+        return parsePresets(presets(b, sn))
+    }
+
+    /** A saved preset's picture (eufy's `get_preset_position_pic`: 1700 / 6097 answered by a notify). Read-only. */
+    suspend fun presetPicture(b: DirectBackend, sn: String, preset: Int): Picture? {
+        require(preset in 0..15) { "preset must be 0–15" }
+        val ch = b.cameraChannel(sn)
+        val s = b.controlSession(sn)
+        val done = CompletableDeferred<JsonElement>()
+        val l: (P2PFrame) -> Unit = { f ->
+            val j = f.json
+            val p = j["payload"]
+            if (j["cmd"].int == PTZ_PRESET_PIC && p is JsonObject) {
+                val idx = p["index"].int ?: p["index"].str?.toIntOrNull()
+                if (idx == null || idx == preset) done.complete(p)
+            }
+        }
+        s.frameListeners += l
+        try {
+            s.sendControl(PTZ_PRESET_PIC, mapOf("value" to preset), ch)
+            val p = withTimeoutOrNull(8_000) { done.await() } ?: throw IllegalStateException("no picture for preset ${preset + 1}")
+            return pictureOf(p)
+        } finally {
+            s.frameListeners -= l
+        }
+    }
+
+    /** The notify's `{data: base64 JPEG}` as a picture (SDK `parsePresetImage`), or null when it carries none. */
+    fun pictureOf(payload: JsonElement): Picture? {
+        val data = payload["data"].str?.takeIf { it.isNotEmpty() } ?: return null
+        val jpeg = runCatching { java.util.Base64.getMimeDecoder().decode(data) }.getOrNull() ?: return null
+        return if (jpeg.isEmpty()) null else Picture(jpeg, null)
+    }
+
+    /** A param's value as a number ("1", "3", 1, "true"), or null. */
+    private fun paramInt(v: String?): Int? {
+        val t = v?.trim()?.trim('"') ?: return null
+        return t.toIntOrNull() ?: t.toDoubleOrNull()?.toInt() ?: when (t.lowercase()) { "true" -> 1; "false" -> 0; else -> null }
+    }
+
+    /** The PTZ settings the camera reports among its params (null where it reports none). */
+    fun ptzSettings(params: Map<Int, String>): PtzSettings = PtzSettings(
+        speed = paramInt(params[PTZ_SPEED])?.takeIf { it in 1..5 },
+        tracking = paramInt(params[PTZ_TRACKING])?.let { it != 0 },
+        linkage = paramInt(params[PTZ_LINKAGE])?.let { it != 0 },
+        autoCruise = paramInt(params[PTZ_AUTO_CRUISE])?.let { it != 0 },
+        defaultAngle = paramInt(params[PTZ_DEFAULT_ANGLE])?.let { it != 0 },
+        idleSeconds = paramInt(params[PTZ_DEFAULT_ANGLE_IDLE])?.takeIf { it > 0 },
+    )
+
+    /**
+     * Pan/tilt calibration (`ptz_calibrate`, plugin parser v2 for the T8172; server.mjs `ptzCalibrate`): SET_PAYLOAD
+     * sub-command 6251 `{res:0}`; the camera sweeps its motors and reports on a 1351 notify for 6251, where
+     * `error_info == -503` is "done". Up to a minute. Only on the user's confirmed request.
+     */
+    suspend fun calibrate(b: DirectBackend, sn: String): Calibration {
+        if (!b.info(sn).device.hasPtz) throw UnsupportedOperationException("$sn has no pan/tilt")
+        val ch = b.cameraChannel(sn)
+        val s = b.controlSession(sn)
+        if (!s.hasLevel2Key && !s.awaitLevel2(8_000)) throw IllegalStateException("the HomeBase session isn't ready (no level-2 key)")
+        val done = CompletableDeferred<JsonElement>()
+        val l: (P2PFrame) -> Unit = { f ->
+            val j = f.json
+            if (f.channel == ch && f.commandId == Cmd.NOTIFY_PAYLOAD && j["cmd"].int == PTZ_CALIBRATE && j["payload"] is JsonObject) done.complete(j["payload"]!!)
+        }
+        val t0 = System.currentTimeMillis()
+        s.frameListeners += l
+        try {
+            if (!s.sendControlLevel2(PTZ_CALIBRATE, ch, linkedMapOf("res" to 0), mValue3 = 0)) throw IllegalStateException("calibration not sent (session not ready)")
+            val p = withTimeoutOrNull(70_000) { done.await() } ?: throw IllegalStateException("the camera didn't report the calibration's end")
+            val code = p["error_info"].int
+            return Calibration(code == -503, code, System.currentTimeMillis() - t0)
+        } finally {
+            s.frameListeners -= l
+        }
+    }
+
     /**
      * Move to preset [preset] (null: the home one) and set the zoom it was saved with; returns that zoom (1–8). The
      * preview (6035) only turns the lens, the zoom stays where it was, so a preset saved at 1× still showed 3× after
@@ -189,8 +301,6 @@ internal object Control {
         if (!dev.hasPtz) throw UnsupportedOperationException("$sn has no pan/tilt")
         require(preset == null || preset in 0..15) { "preset must be 0–15" }
         val points = presets(b, sn)
-        fun flag(p: JsonElement, k: String) = (p[k].int ?: (if (p[k].bool == true) 1 else 0)) != 0
-        fun idOf(p: JsonElement) = (p["index"] ?: p["id"] ?: p["value"]).int
         val enabled = points.filter { flag(it, "enable") }
         val point = if (preset == null) enabled.firstOrNull { flag(it, "isdefault") } ?: enabled.firstOrNull() else points.firstOrNull { idOf(it) == preset }
         val id = preset ?: point?.let(::idOf) ?: throw IllegalStateException("no home preset saved")
@@ -224,6 +334,28 @@ internal object Control {
                 require(op.x in 0.0..1.0 && op.y in 0.0..1.0) { "x and y must be 0..1" }
                 val (x, y) = correctAim(op.x, op.y)
                 setPayload(b, sn, PTZ_GO_ANYWHERE, linkedMapOf("func" to 1, "id" to 0, "x" to round3(x), "y" to round3(y), "w" to 0, "h" to 0, "camera_id" to 0))
+            }
+            is PtzOp.DeletePreset -> {
+                require(op.preset in 0..15) { "preset must be 0–15" }
+                control1700(b, sn, PTZ_PRESET_DELETE, mapOf("value" to op.preset))
+            }
+            is PtzOp.SetHomePreset -> {
+                require(op.preset in 0..15) { "preset must be 0–15" }
+                setPayload(b, sn, PTZ_SET_DEFAULT, linkedMapOf("index" to op.preset, "settingstate" to 0))
+            }
+            is PtzOp.TurnSpeed -> {
+                require(op.speed in 1..5) { "speed must be 1–5" }
+                control1700(b, sn, PTZ_SPEED, mapOf("value" to op.speed))
+            }
+            is PtzOp.Tracking -> control1700(b, sn, PTZ_TRACKING, mapOf("value" to if (op.on) 1 else 0))
+            is PtzOp.Linkage -> setPayload(b, sn, PTZ_LINKAGE, mapOf("enable" to if (op.on) 1 else 0))
+            is PtzOp.AutoCruise -> control1700(b, sn, PTZ_AUTO_CRUISE, mapOf("value" to if (op.on) 1 else 0))
+            PtzOp.CruiseOnce -> control1700(b, sn, PTZ_CRUISE, mapOf("curise_type" to 9))
+            PtzOp.LookAround -> control1700(b, sn, PTZ_CRUISE, mapOf("curise_type" to 10))
+            is PtzOp.DefaultAngle -> control1700(b, sn, PTZ_DEFAULT_ANGLE, mapOf("value" to if (op.on) 1 else 0))
+            is PtzOp.DefaultAngleIdle -> {
+                require(op.seconds in IDLE_TIMES) { "idle time must be one of $IDLE_TIMES s" }
+                control1700(b, sn, PTZ_DEFAULT_ANGLE_IDLE, mapOf("value" to op.seconds))
             }
         }
     }

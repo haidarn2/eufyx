@@ -391,6 +391,14 @@ class DirectBackend(
 
     override suspend fun goToPreset(sn: String, preset: Int?): Int = io { Control.goToPreset(this, sn, preset) }
 
+    override suspend fun ptzPresets(sn: String): List<dev.eufyfix.core.api.PtzPreset> = io { Control.presetList(this, sn) }
+
+    override suspend fun presetPicture(sn: String, preset: Int): Picture? = io { Control.presetPicture(this, sn, preset) }
+
+    override suspend fun ptzSettings(sn: String): dev.eufyfix.core.api.PtzSettings = io { Control.ptzSettings(info(sn).params) }
+
+    override suspend fun calibratePtz(sn: String): dev.eufyfix.core.api.Calibration = io { Control.calibrate(this, sn) }
+
     /**
      * Store a setting the station just accepted in eufy's cloud copy too, as the eufy app does (see
      * [EufyCloud.uploadDevsParams]); otherwise a camera restart brings the old value back. In the background: a
