@@ -47,9 +47,12 @@ internal object ContinuousPlayback {
      * the latest place winning; asked again before it answered, it gets stuck for seconds.
      */
     private const val REFEED_GAP_MS = 2_000L
-    /** Nothing at all (not one datagram) this long after asking: ask once more (the HomeBase can miss it, e.g. while
-     * it's still serving a session that went away with the old network). */
-    private const val REASK_MS = 3_500L
+    /**
+     * No answer this long after asking: give up on this connection (the player reopens on a fresh one). Not sooner:
+     * the HomeBase takes 0.6–4.6 s to start older footage (measured 2026-12-06: 9:14 PM took 4.6 s, 5:07 PM 3.4 s),
+     * and at 3.5 s every attempt was abandoned just before its answer, over and over: the "stuck after seeking".
+     */
+    private const val REASK_MS = 8_000L
     /** The error a stuck feed ends with (the player reopens it on a fresh connection). */
     const val STUCK = "the HomeBase stopped answering"
     /** At most one play this often (see startFeed). */
@@ -436,9 +439,8 @@ internal object ContinuousPlayback {
                     if (playDueAt != 0L && now >= playDueAt) sendPlay()
                     deferredFeed?.let { f -> if ((gotAny || now - lastFeedAt >= REFEED_GAP_MS) && now - lastFeedAt >= MIN_FEED_GAP_MS) { deferredFeed = null; startFeed(f, seek = true) } }
                     if (feed != 0 && gate != null && deferredFeed == null && playDueAt == 0L && !gotAny && !reasked && now - lastFeedAt > REASK_MS) {
-                        // Stuck: once the HomeBase's 24/7 playback stops answering on a connection it stays that
-                        // way (asking again there only brings back footage from earlier requests). End here; the
-                        // player reopens it on a fresh connection, which answers within a few seconds.
+                        // Still nothing: end here, and the player reopens it on a fresh connection (a backstop for
+                        // a session that went away, e.g. with the old network; a slow start is far shorter).
                         reasked = true
                         log("$tag nothing from the HomeBase ${now - lastFeedAt} ms after asking: stuck on this connection")
                         end = IllegalStateException(STUCK); ended = true
