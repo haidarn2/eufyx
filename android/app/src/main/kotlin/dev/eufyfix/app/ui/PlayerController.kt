@@ -368,11 +368,11 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     }
 
     private fun waitForEventAt(atSec: Long) {
-        message = "Saving the recording…"
+        message = "Finding the recording…"
         loadJob?.cancel()
         loadJob = scope.launch {
             repeat(6) {
-                kotlinx.coroutines.delay(if (it == 0) 2_000 else 5_000)
+                if (it > 0) kotlinx.coroutines.delay(3_000) // first look right away: a recording under way is listed too
                 val fresh = runCatching { model.backend.events(sn, day.toString(), fresh = true) }.getOrNull() ?: return@repeat
                 events = fresh
                 val rel = atSec - dayStartSec()

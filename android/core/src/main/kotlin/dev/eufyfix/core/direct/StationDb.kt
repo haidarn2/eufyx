@@ -126,13 +126,15 @@ internal class StationDb(private val backend: DirectBackend) {
         return rows.asSequence()
             .filter { r ->
                 r["device_sn"].str == sn && PATH_RE.matches(r["storage_path"].str ?: "") &&
-                    (r["end_time"].str ?: "").let { it.isNotEmpty() && !it.startsWith("0000") } &&
-                    !r["start_time"].str.isNullOrEmpty()
+                    !r["start_time"].str.isNullOrEmpty() &&
+                    (finished(r) || inProgress(r["start_time"].str!!))
             }
             .map { r ->
                 val id = recordId(r)
                 val start = r["start_time"].str!!
-                val end = r["end_time"].str!!
+                // Still recording (no end time yet): listed up to now, so it can be played while it's written,
+                // as the eufy app does from a notification.
+                val end = if (finished(r)) r["end_time"].str!! else java.time.LocalDateTime.now().format(STAMP)
                 RecordedEvent(id, sn, start, end, secOfDay(start), secOfDay(end), detectionTypes(detected[id] ?: 0))
             }
             .distinctBy { it.id }
@@ -220,6 +222,17 @@ internal class StationDb(private val backend: DirectBackend) {
             require(Regex("^\\d{8}$").matches(d)) { "day must be yyyy-MM-dd" }
             return d
         }
+
+        private val STAMP = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
+
+        private fun finished(r: JsonElement) = (r["end_time"].str ?: "").let { it.isNotEmpty() && !it.startsWith("0000") }
+
+        /** A row without an end time that started in the last 10 minutes: a recording under way (older ones never finished). */
+        private fun inProgress(start: String): Boolean = runCatching {
+            val t = java.time.LocalDateTime.parse(start.trim().replace('T', ' ').take(19), STAMP)
+            val age = java.time.Duration.between(t, java.time.LocalDateTime.now()).seconds
+            age in -60..600
+        }.getOrDefault(false)
 
         fun secOfDay(s: String): Int {
             val m = Regex("(\\d{2}):(\\d{2}):(\\d{2})$").find(s) ?: return 0
