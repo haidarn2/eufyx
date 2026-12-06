@@ -20,6 +20,8 @@
 //!   presets <sn>                         the PTZ preset list (read-only query 6034)
 //!   presetpic <sn> <id> [out.jpg]        a preset's picture (read-only query 6097)
 //!   ptzsettings <sn>                     PTZ settings from the camera's params (and which PTZ params it reports)
+//!   settings <sn…> [fresh]               the camera page's settings as read (station table, else cloud copy)
+//!   signal <sn>                          the S4's Wi-Fi signal test (read-only 1405)
 //!   auth
 
 use std::io::Write;
@@ -390,6 +392,32 @@ fn main() {
             }
             b.close();
         }
-        _ => println!("commands: devices | connect <sn> [times] | live <sn> [secs] [repeat] [out] | ranges <sn> <from> <to> | playback <sn> <unixSec> [script] [out] | events <sn> <yyyy-MM-dd> | thumb <sn> [out.jpg] | evpic <sn> <id> [out.jpg] | event <sn> <id> [out] | storage <sn> | people <sn> | presets <sn> | presetpic <sn> <id> [out.jpg] | ptzsettings <sn> | auth"),
+        "settings" => {
+            // Read-only: what the camera page shows (station table, else cloud copy), and a fresh table on demand.
+            let b = backend();
+            let _ = block(b.devices(false));
+            for sn in args.iter().skip(1).filter(|a| *a != "fresh") {
+                let masked = format!("{}…{}", &sn[..5.min(sn.len())], &sn[sn.len().saturating_sub(2)..]);
+                match block(b.camera_settings(sn, args.iter().any(|a| a == "fresh"))) {
+                    Ok(Some(s)) => {
+                        println!("{masked}: from {}, snooze {:?}, can snooze {}, signal test {}", if s.from_station { "the station table" } else { "the cloud copy" }, s.snooze, s.can_snooze, s.signal_test);
+                        for x in &s.settings { println!("   [{}] {} = {:?}", x.group, x.key, x.value); }
+                    }
+                    Ok(None) => println!("{masked}: no settings page"),
+                    Err(e) => println!("{masked}: {e}"),
+                }
+            }
+            b.close();
+        }
+        "signal" => {
+            // The S4's Wi-Fi signal test (read-only 1405).
+            let sn = need(1, "sn");
+            let b = backend();
+            let _ = block(b.devices(false));
+            let r = block(b.wifi_signal_test(&sn, |v| println!("first answer: {v} dBm")));
+            println!("measured: {r:?}");
+            b.close();
+        }
+        _ => println!("commands: devices | connect <sn> [times] | live <sn> [secs] [repeat] [out] | ranges <sn> <from> <to> | playback <sn> <unixSec> [script] [out] | events <sn> <yyyy-MM-dd> | thumb <sn> [out.jpg] | evpic <sn> <id> [out.jpg] | event <sn> <id> [out] | storage <sn> | people <sn> | presets <sn> | presetpic <sn> <id> [out.jpg] | ptzsettings <sn> | settings <sn…> [fresh] | signal <sn> | auth"),
     }
 }

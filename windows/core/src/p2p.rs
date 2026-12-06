@@ -72,7 +72,7 @@ const RELAY_STEP_TIMEOUT: Duration = Duration::from_secs(4);
 /// The LAN shortcut's fallback: no acknowledgement from the station this long after P2P_RDY → CHECK_CAM.
 const FAST_FALLBACK: Duration = Duration::from_millis(500);
 const LEVEL2_SEQ_BASE: u32 = 16909056;
-const STATION_TABLE_QUERY: [u8; 8] = [0xff, 0, 0, 0, 0x87, 0x03, 0, 0];
+pub(crate) const STATION_TABLE_QUERY: [u8; 8] = [0xff, 0, 0, 0, 0x87, 0x03, 0, 0];
 
 fn debug_p2p() -> bool { std::env::var_os("EUFY_DEBUG_P2P").is_some() }
 fn fast_enabled() -> bool { std::env::var_os("EUFY_NO_FAST_LAN").is_none() }

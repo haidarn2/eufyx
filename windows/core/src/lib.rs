@@ -31,6 +31,10 @@
 //!     pub async fn ptz_settings(&self, sn: &str) -> Result<PtzSettings>;          // from the camera's params
 //!     pub async fn calibrate_ptz(&self, sn: &str) -> Result<Calibration>;         // 6251, up to 70 s
 //!     pub async fn set_property(&self, sn: &str, name: &str, value: PropValue) -> Result<()>;
+//!     pub async fn camera_settings(&self, sn: &str, fresh: bool) -> Result<Option<CameraSettings>>; // table, else cloud
+//!     pub async fn set_camera_setting(&self, sn: &str, key: &str, value: i64) -> Result<()>;      // P2P, ack, cloud
+//!     pub async fn snooze(&self, sn: &str, minutes: i64) -> Result<Option<Snooze>>;              // 0 = cancel
+//!     pub async fn wifi_signal_test(&self, sn: &str, first: impl Fn(i64)) -> Result<i64>;        // S4 1405, read-only
 //!     pub fn route(&self, sn: &str) -> Option<String>;
 //!     pub fn link_stats(&self, sn: &str) -> Option<LinkStats>;
 //!     pub fn link_stalled(&self, sn: &str);
@@ -62,6 +66,8 @@ mod cloud;
 mod continuous;
 mod control;
 mod crypto;
+mod device_settings;
+mod device_specs;
 mod devices;
 mod event_playback;
 mod json;
@@ -73,12 +79,14 @@ mod param_tables;
 mod properties;
 mod station_db;
 mod station_info;
+mod station_table;
 mod stations;
 mod wire;
 
 pub use api::*;
 pub use auth::Auth;
 pub use backend::Backend;
+pub use device_specs::{CameraSetting, CameraSettings, SettingKind, SettingOption, Snooze};
 pub use bytes::mask;
 pub use session::{EufySession, FileSessionStore, MemorySessionStore};
 

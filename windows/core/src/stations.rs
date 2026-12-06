@@ -14,6 +14,7 @@ use crate::cloud::EufyCloud;
 use crate::json as j;
 use crate::keys::KeyStore;
 use crate::p2p::{CipherKeys, CipherResolver, CloudLookup, NewSession, P2PSession};
+use crate::station_table::StationTables;
 use crate::Log;
 
 pub(crate) const SPARE_TTL: Duration = Duration::from_secs(180);
@@ -50,6 +51,8 @@ pub(crate) struct Stations {
     /// Bumped by [`Stations::retire`]: sessions begun before it are on the old network.
     generation: AtomicU64,
     pub keep_spare: AtomicBool,
+    /// The param table each station pushes on every session (1103 on channel 255), kept per station.
+    pub tables: Arc<StationTables>,
 }
 
 /// Closes a session that's still connecting when its caller goes away (a dropped future).
@@ -62,6 +65,7 @@ impl Stations {
         Arc::new_cyclic(|me| Stations {
             me: me.clone(), cloud, keys, log, rt, m: Mutex::new(Maps::default()), open_locks: Mutex::new(HashMap::new()),
             cipher_lock: tokio::sync::Mutex::new(()), generation: AtomicU64::new(0), keep_spare: AtomicBool::new(true),
+            tables: Arc::new(StationTables::default()),
         })
     }
 
@@ -110,6 +114,7 @@ impl Stations {
         }, self.rt.clone()).map_err(|e| Error::Other(format!("could not open a UDP socket: {e}")))?;
         let gen = self.generation.load(Ordering::Relaxed);
         self.m.lock().unwrap().open.push((s.clone(), gen));
+        std::mem::forget(s.add_frame_listener(self.tables.listener(&addr.sn)));
         let me = self.me.clone();
         let weak = Arc::downgrade(&s);
         std::mem::forget(s.add_close_listener(Arc::new(move || {

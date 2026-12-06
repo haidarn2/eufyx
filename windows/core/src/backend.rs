@@ -16,13 +16,14 @@ use std::time::{Duration, Instant};
 use crate::api::*;
 use crate::bytes::{now_ms, tail4};
 use crate::cloud::EufyCloud;
+use crate::device_specs::{CameraSettings, Snooze};
 use crate::devices::{self, DeviceInfo};
 use crate::keys::{Dsk, KeyStore};
 use crate::live::LiveStream;
 use crate::p2p::{CloudLookup, P2PSession};
 use crate::station_db::StationDb;
 use crate::stations::{StationAddr, Stations};
-use crate::{continuous, control, event_playback, home_time, json as j, station_db, station_info, wire, Log};
+use crate::{continuous, control, device_settings, event_playback, home_time, json as j, station_db, station_info, wire, Log};
 
 struct PowerOverride { on: bool, cloud_at_write: Option<PropValue>, at: Instant }
 struct NameOverride { name: String, at: Instant }
@@ -161,9 +162,20 @@ impl Core {
         self.rt.spawn(async move {
             let Ok(i) = c.info(&sn).await else { return };
             let Some(p) = control::cloud_param(&name, &value, &i.params) else { return };
+            c.store_params_in_cloud(&sn, &name, vec![p]);
+        });
+    }
+
+    /// [`Core::store_in_cloud`] for params already worked out (the camera settings' writes).
+    fn store_params_in_cloud(self: &Arc<Self>, sn: &str, name: &str, params: Vec<crate::cloud::CloudParam>) {
+        if !self.store_settings_in_cloud.load(Ordering::Relaxed) || params.is_empty() { return; }
+        let (c, sn, name) = (self.clone(), sn.to_string(), name.to_string());
+        self.rt.spawn(async move {
+            let Ok(i) = c.info(&sn).await else { return };
+            let ids = params.iter().map(|p| p.ty.to_string()).collect::<Vec<_>>().join(",");
             for attempt in 0..2 {
-                match c.cloud.upload_devs_params(&sn, &i.station_sn, std::slice::from_ref(&p)).await {
-                    Ok(()) => { (c.log)(&format!("[control {}] {name} stored in the cloud (param {})", tail4(&sn), p.ty)); return; }
+                match c.cloud.upload_devs_params(&sn, &i.station_sn, &params).await {
+                    Ok(()) => { (c.log)(&format!("[control {}] {name} stored in the cloud (param {ids})", tail4(&sn))); return; }
                     Err(e) => {
                         (c.log)(&format!("[control {}] storing {name} in the cloud failed{}: {}", tail4(&sn), if attempt == 0 { ", trying again in 30 s" } else { " again; the camera has it, the cloud copy may not" }, e.msg));
                         if attempt == 0 { tokio::time::sleep(Duration::from_secs(30)).await; }
@@ -397,6 +409,40 @@ impl Backend {
             }
             Ok(())
         }).await
+    }
+
+    /// The camera page's settings (Detection · Recording · Indicators · Notifications), the snooze and whether the
+    /// signal test is offered; `fresh` asks the HomeBase for its param table again. None: not offered for this device.
+    pub async fn camera_settings(&self, sn: &str, fresh: bool) -> Result<Option<CameraSettings>> {
+        let (c, sn) = (self.core.clone(), sn.to_string());
+        self.run(async move { device_settings::read(&c, &sn, fresh).await }).await
+    }
+
+    /// Change one [`CameraSetting`] (by key) and wait until the station confirms it; then store it in the cloud copy.
+    /// Only on the user's change on the camera page.
+    pub async fn set_camera_setting(&self, sn: &str, key: &str, value: i64) -> Result<()> {
+        let (c, sn, key) = (self.core.clone(), sn.to_string(), key.to_string());
+        self.run(async move {
+            let cloud = device_settings::set(&c, &sn, &key, value).await?;
+            c.store_params_in_cloud(&sn, &key, cloud);
+            Ok(())
+        }).await
+    }
+
+    /// Snooze the camera's notifications for `minutes` (0 cancels); returns the snooze now in force. User's tap only.
+    pub async fn snooze(&self, sn: &str, minutes: i64) -> Result<Option<Snooze>> {
+        let (c, sn) = (self.core.clone(), sn.to_string());
+        self.run(async move {
+            let (snooze, cloud) = device_settings::snooze(&c, &sn, minutes).await?;
+            c.store_params_in_cloud(&sn, "snooze", cloud);
+            Ok(snooze)
+        }).await
+    }
+
+    /// The S4's Wi-Fi signal test (read-only): dBm measured after ~11 s; `first` gets the quick first answer.
+    pub async fn wifi_signal_test(&self, sn: &str, first: impl Fn(i64) + Send + 'static) -> Result<i64> {
+        let (c, sn) = (self.core.clone(), sn.to_string());
+        self.run(async move { device_settings::signal_test(&c, &sn, first).await }).await
     }
 
     /// Whether a confirmed setting write is also stored in eufy's cloud copy (default on). (Addition to the contract.)
