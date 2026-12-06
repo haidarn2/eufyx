@@ -56,6 +56,9 @@ import kotlin.math.sign
 fun VideoSurface(
     player: StreamPlayer, videoW: Int, videoH: Int, lens: String, modifier: Modifier = Modifier,
     onTap: () -> Unit = {}, onTwoFinger: (Boolean) -> Unit = {},
+    /** Filled with the wide lens's rectangle on screen (this view's pixels), or null when it isn't shown. */
+    wideRect: androidx.compose.runtime.MutableState<androidx.compose.ui.geometry.Rect?>? = null,
+    onLongPress: (androidx.compose.ui.geometry.Offset) -> Unit = {},
 ) {
     val dual = videoW > 0 && videoH > videoW * 0.9f
     val shownH = if (dual && lens != "both") videoH / 2f else videoH.toFloat()
@@ -73,6 +76,7 @@ fun VideoSurface(
     val twoFinger by rememberUpdatedState(onTwoFinger)
     val (edges, edgeMod) = rememberEdgeGuard()
     val tap by rememberUpdatedState(onTap)
+    val longPress by rememberUpdatedState(onLongPress)
     val slop = LocalViewConfiguration.current.touchSlop
 
     BoxWithConstraints(modifier.background(Color.Black)) {
@@ -126,6 +130,15 @@ fun VideoSurface(
                 rect[0] = vx0; rect[1] = vy0; rect[2] = vx1 - vx0; rect[3] = vy1 - vy0
             }
         }
+        if (wideRect != null) {
+            val wr = when {
+                !dual || lens == "ptz" -> null
+                split -> androidx.compose.ui.geometry.Rect(px, py, px + pw / 2, py + ph) // wide on the left
+                lens == "both" -> androidx.compose.ui.geometry.Rect(px, py, px + pw, py + ph / 2) // wide on top
+                else -> androidx.compose.ui.geometry.Rect(px, py, px + pw, py + ph)
+            }
+            androidx.compose.runtime.SideEffect { if (wideRect.value != wr) wideRect.value = wr }
+        }
         rendererRef[0]?.let { r ->
             if (!split) r.setCrop(crop[0], crop[1], crop[2], crop[3])
             r.setTarget(rect[0], rect[1], rect[2], rect[3], viewSize[0], viewSize[1])
@@ -138,7 +151,7 @@ fun VideoSurface(
                 .fillMaxSize()
                 .then(edgeMod)
                 // A tap toggles the controls (no double-tap zoom: it delayed every tap and zoomed by accident).
-                .pointerInput(Unit) { detectTapGestures(onTap = { tap() }) }
+                .pointerInput(Unit) { detectTapGestures(onTap = { tap() }, onLongPress = { longPress(it) }) }
                 .pointerInput(boxW, boxH, maxW, maxH, split) {
                     awaitEachGesture {
                         val first = awaitFirstDown(requireUnconsumed = false)

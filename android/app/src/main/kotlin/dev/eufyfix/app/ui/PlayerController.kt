@@ -269,6 +269,29 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         model.settings.setLensView(sn, v)
     }
 
+    /** The aim crosshair's look, and a counter that bumps each time an aim is sent (the crosshair pulses). */
+    var crosshair by mutableStateOf(CrosshairStyle.of(model.settings.crosshair))
+        private set
+    var aimSent by mutableStateOf(0)
+        private set
+
+    fun chooseCrosshair(s: CrosshairStyle) {
+        crosshair = s
+        model.settings.crosshair = s.name
+    }
+
+    /** Turn the PTZ lens to (x, y), 0..1 of the wide lens. */
+    fun aimAt(x: Float, y: Float) {
+        aimSent++
+        ptz(PtzOp.Aim(x.toDouble().coerceIn(0.0, 1.0), y.toDouble().coerceIn(0.0, 1.0)))
+    }
+
+    /** Save the current position into preset slot `i` (the user's long-press); `done(true)` once the camera confirms. */
+    fun savePreset(i: Int, done: (Boolean) -> Unit) = scope.launch {
+        val ok = try { model.backend.ptz(sn, PtzOp.SavePreset(i)); true } catch (e: Exception) { message = "Couldn't save preset ${i + 1}: ${e.message}"; false }
+        done(ok)
+    }
+
     fun ptz(op: PtzOp) = scope.launch {
         try { model.backend.ptz(sn, op) } catch (e: Exception) { message = "PTZ: ${e.message}" }
     }

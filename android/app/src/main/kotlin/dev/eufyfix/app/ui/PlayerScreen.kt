@@ -10,6 +10,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -119,6 +120,11 @@ fun PlayerScreen(
     var stats by remember { mutableStateOf(false) }
     val poke = {}
 
+    val crosshairAt = remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
+    val wideRect = remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
+    val aimPos = remember(sn) { mutableStateOf(androidx.compose.ui.geometry.Offset(0.5f, 0.5f)) }
+    val haptics = androidx.compose.ui.platform.LocalHapticFeedback.current
+    androidx.compose.runtime.CompositionLocalProvider(LocalCrosshair provides crosshairAt) {
     androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
         val playback = ctl.tab == "playback"
         val chrome = !pinching
@@ -145,7 +151,23 @@ fun PlayerScreen(
         Row(Modifier.fillMaxSize()) {
             Box(Modifier.weight(1f).fillMaxHeight()) {
                 Box(if (below) Modifier.padding(top = headerH).fillMaxWidth().height(videoH) else Modifier.fillMaxSize()) {
-                    VideoSurface(ctl.player, st.width, st.height, ctl.lens, Modifier.fillMaxSize(), onTwoFinger = { pinching = it })
+                    val canAim = ctl.tab == "live" && ctl.device?.hasPtz == true && st.width > 0 && st.height > st.width * 0.9f && ctl.lens != "ptz"
+                    VideoSurface(
+                        ctl.player, st.width, st.height, ctl.lens, Modifier.fillMaxSize(), onTwoFinger = { pinching = it },
+                        wideRect = wideRect,
+                        onLongPress = { p ->
+                            // Long-press on the wide lens: put the crosshair there and aim.
+                            val r = wideRect.value
+                            if (canAim && ctl.crosshair != CrosshairStyle.OFF && r != null && r.contains(p)) {
+                                haptics.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+                                aimPos.value = androidx.compose.ui.geometry.Offset((p.x - r.left) / r.width, (p.y - r.top) / r.height)
+                                ctl.aimAt(aimPos.value.x, aimPos.value.y)
+                            }
+                        },
+                    )
+                    val wr = wideRect.value
+                    if (canAim && chrome && wr != null) AimCrosshair(wr, aimPos, ctl.crosshair, ctl.aimSent) { p -> ctl.aimAt(p.x, p.y) }
+                    else androidx.compose.runtime.SideEffect { crosshairAt.value = null }
                     StatusOverlay(st, ctl, Modifier.align(Alignment.Center))
                 }
                 if (below) ClipPanel(ctl, st, Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(boxH - headerH - videoH))
@@ -158,7 +180,7 @@ fun PlayerScreen(
                         // Back, the camera's name and how it's reached: one see-through pill.
                         Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
                             Row(
-                                Modifier.weight(1f, fill = false).height(40.dp).clip(RoundedCornerShape(20.dp)).background(Color(0x59000000))
+                                Modifier.weight(1f, fill = false).fadeUnderCrosshair().height(40.dp).clip(RoundedCornerShape(20.dp)).background(Color(0x59000000))
                                     .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(20.dp)).padding(end = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
@@ -175,15 +197,15 @@ fun PlayerScreen(
                             continuous = ctl.timelineView,
                             showingLive = ctl.tab == "live",
                         )
-                        PlayerTabs(actions, ctl.tab, narrow) {
+                        Box(Modifier.fadeUnderCrosshair()) { PlayerTabs(actions, ctl.tab, narrow) {
                             when (it) {
                                 "live" -> ctl.showLive()
                                 "playback" -> ctl.showPlayback()
                                 else -> onEvents(sn, ctl.day) // the Events page, this camera, this day
                             }
-                        }
+                        } }
                         Spacer(Modifier.width(2.dp))
-                        MoreMenu(ctl, st, onAny = poke)
+                        Box(Modifier.fadeUnderCrosshair()) { MoreMenu(ctl, st, onAny = poke) }
                     }
                 }
                 if (stats && chrome) StatsPanel(
@@ -192,7 +214,7 @@ fun PlayerScreen(
                         .width(minOf(320.dp, boxW - 12.dp)).heightIn(max = boxH - 64.dp - (if (playback) 118.dp else 12.dp)),
                 ) { stats = false }
                 ctl.message?.let {
-                    Text(it, color = Color.White, fontSize = 13.sp, modifier = Modifier.align(Alignment.TopCenter).padding(top = 72.dp)
+                    Text(it, color = Color.White, fontSize = 13.sp, modifier = Modifier.align(Alignment.TopCenter).padding(top = 72.dp).fadeUnderCrosshair()
                         .background(Color(0x99000000), RoundedCornerShape(8.dp)).padding(horizontal = 10.dp, vertical = 6.dp))
                 }
                 if (clips && chrome && !below && !side) ClipOverlay(ctl, st, short = boxH < 480.dp, modifier = Modifier.align(Alignment.BottomCenter))
@@ -244,11 +266,13 @@ fun PlayerScreen(
                         } else {
                             // Transport inline with the timeline: compact, always there.
                             Row(verticalAlignment = Alignment.CenterVertically) {
+                                SmallIcon(Ic.prevClip, "Previous event", small = true) { ctl.nextEvent(false) }
                                 SmallIcon(Ic.left, "Back 10 s") { ctl.skip(-10) }
                                 Box(Modifier.size(38.dp).clip(CircleShape).background(Color.White).clickable { ctl.togglePlay() }, contentAlignment = Alignment.Center) {
                                     Icon(if (ctl.paused || ctl.mode == null) Ic.play else Ic.pause, "Play or pause", tint = Color(0xFF111111), modifier = Modifier.size(18.dp))
                                 }
                                 SmallIcon(Ic.right, "Forward 10 s") { ctl.skip(10) }
+                                SmallIcon(Ic.nextClip, "Next event", small = true) { ctl.nextEvent(true) }
                                 Spacer(Modifier.width(4.dp))
                                 Box(Modifier.weight(1f)) { ThinTimeline(ctl, st, onTouch = {}) }
                             }
@@ -260,7 +284,7 @@ fun PlayerScreen(
                     // button so it doesn't sit over a third of the view.
                     val roomy = boxW >= 600.dp && boxH >= 520.dp
                     var ptzOpen by rememberSaveable(roomy) { mutableStateOf(roomy) }
-                    Box(Modifier.align(Alignment.BottomEnd).windowInsetsPadding(WindowInsets.displayCutout).padding(14.dp)) {
+                    Box(Modifier.align(Alignment.BottomEnd).windowInsetsPadding(WindowInsets.displayCutout).padding(14.dp).fadeUnderCrosshair()) {
                         androidx.compose.animation.AnimatedContent(
                             ptzOpen, label = "ptz",
                             transitionSpec = {
@@ -279,13 +303,14 @@ fun PlayerScreen(
                                 Modifier.size(52.dp).clip(CircleShape).background(Color(0x99000000)).border(1.dp, Color(0x33FFFFFF), CircleShape)
                                     .clickable { ptzOpen = true },
                                 contentAlignment = Alignment.Center,
-                            ) { Icon(Ic.target, "Pan and tilt", tint = Color.White, modifier = Modifier.size(24.dp)) }
+                            ) { Icon(Ic.joystick, "Pan and tilt", tint = Color.White, modifier = Modifier.size(26.dp)) }
                         }
                     }
                 }
             }
             if (side) ClipPanel(ctl, st, Modifier.width(360.dp).fillMaxHeight().windowInsetsPadding(WindowInsets.displayCutout))
         }
+    }
     }
 }
 
@@ -540,6 +565,11 @@ private fun MoreMenu(ctl: PlayerController, st: StreamPlayer.State, onAny: () ->
                         }
                     }
                 }
+                if (ctl.tab == "live" && dual && ctl.device?.hasPtz == true) MenuRow("Aim crosshair") {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        for (s in CrosshairStyle.entries) CrosshairSwatch(s, ctl.crosshair == s) { ctl.chooseCrosshair(s); onAny() }
+                    }
+                }
                 val nv = ctl.nightVision
                 if (ctl.tab == "live" && nv != null) MenuRow("Night vision") {
                     Segmented(NV_OPTIONS.map { it.first.toString() to it.second }, nv.toString(), small = true) { ctl.setNightVision(it.toInt()); onAny() }
@@ -747,10 +777,44 @@ private fun PtzPad(ctl: PlayerController) {
         }
         Spacer(Modifier.width(20.dp))
         Column {
-            Text("Presets", color = C.muted, fontSize = 12.sp)
+            Text("Presets · hold to save", color = C.muted, fontSize = 12.sp)
             Row(Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                for (i in 0..3) Chip("${i + 1}", false) { ctl.ptz(PtzOp.Preview(i)) }
+                for (i in 0..3) PresetChip(ctl, i)
             }
+        }
+    }
+}
+
+/**
+ * A preset slot: tap to go there (preview, never overwriting), hold to save the current position into it: a buzz,
+ * then a tick on the slot once the camera has stored it.
+ */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+@Composable
+private fun PresetChip(ctl: PlayerController, i: Int) {
+    val haptics = androidx.compose.ui.platform.LocalHapticFeedback.current
+    var state by remember { mutableStateOf(0) } // 0 idle, 1 saving, 2 saved, 3 failed
+    androidx.compose.runtime.LaunchedEffect(state) { if (state >= 2) { kotlinx.coroutines.delay(2_500); state = 0 } }
+    val bg = when (state) { 2 -> C.ok; 3 -> C.bad; else -> C.panel2 }
+    Box(
+        Modifier.size(40.dp).clip(RoundedCornerShape(9.dp)).background(bg)
+            .combinedClickable(
+                onClick = { ctl.ptz(PtzOp.Preview(i)) },
+                onLongClick = {
+                    haptics.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+                    state = 1
+                    ctl.savePreset(i) { ok ->
+                        state = if (ok) 2 else 3
+                        if (ok) haptics.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.Confirm)
+                    }
+                },
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        when (state) {
+            1 -> CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = C.text)
+            2 -> Icon(Ic.check, "Saved preset ${i + 1}", tint = Color.White, modifier = Modifier.size(20.dp))
+            else -> Text("${i + 1}", color = C.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
         }
     }
 }

@@ -527,6 +527,11 @@ class Settings(context: Context) {
         get() = prefs.getStringSet("notifyMuted", emptySet()) ?: emptySet()
         set(v) = prefs.edit().putStringSet("notifyMuted", v).apply()
 
+    /** The PTZ aim crosshair's look (CrosshairStyle name). */
+    var crosshair: String
+        get() = prefs.getString("crosshair", "RING") ?: "RING"
+        set(v) = prefs.edit().putString("crosshair", v).apply()
+
     /** The home screen's camera order (serial numbers), as arranged by dragging; empty = by name. */
     /** The country picked at the last sign-in (ISO 3166-1 alpha-2), preferred over a detected one next time. */
     var signInCountry: String?

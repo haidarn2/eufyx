@@ -16,7 +16,8 @@ class CommandRefusedException(message: String, val code: Int?) : Exception(messa
  *  - move: 1700 / 6030 `{cmd_type:1, rotate_type: left 1 | right 2 | up 3 | down 4, zoom:1}`
  *  - zoom: 1350 / 6203 `{x:0, y:0, w:0, h:0, offset:false, orgZoom:0, dstZoom}` (mValue3 0)
  *  - preview (move to a preset without touching it): 1700 / 6035 `{value: id}`. Never 6032 "goto": on the S4 its
- *    frame is the save frame and overwrites the slot. Not implemented, on purpose.
+ *    frame is the save frame and overwrites the slot. Only sent as an explicit save (SavePreset: 6097 thumbnail,
+ *    then 6032), from the user's long-press on a preset.
  *  - home: the preset list (1700 / 6034 `{value:0}` → notify `{points:[…]}`), the `isdefault` slot (else the first
  *    enabled), then preview.
  *  - aim: 1350 / 6475 `{func:1, id:0, x, y, w:0, h:0, camera_id:0}` on the wide lens, after server.mjs's measured
@@ -31,6 +32,8 @@ internal object Control {
     private const val PTZ_PRESET_QUERY = 6034
     private const val PTZ_PRESET_PREVIEW = 6035
     private const val PTZ_GO_ANYWHERE = 6475
+    private const val PTZ_PRESET_PIC = 6097
+    private const val PTZ_PRESET_SAVE = 6032 // = "goto" on other cameras; on the S4 it stores the slot
     private const val NIGHT_VISION_TYPE = 1277
     private const val IC_NIGHT_VISION_TYPE = 1013
 
@@ -112,6 +115,12 @@ internal object Control {
                 val home = enabled.firstOrNull { (it["isdefault"].int ?: (if (it["isdefault"].bool == true) 1 else 0)) != 0 } ?: enabled.firstOrNull()
                 val id = home?.let(::idOf) ?: throw IllegalStateException("no home preset saved")
                 control1700(b, sn, PTZ_PRESET_PREVIEW, mapOf("value" to id))
+            }
+            is PtzOp.SavePreset -> {
+                // As the eufy app saves one (SDK `presetSave`): the slot's thumbnail first, then the save frame.
+                require(op.preset in 0..15) { "preset must be 0–15" }
+                control1700(b, sn, PTZ_PRESET_PIC, mapOf("value" to op.preset))
+                control1700(b, sn, PTZ_PRESET_SAVE, linkedMapOf("settingstate" to 0, "value" to op.preset))
             }
             is PtzOp.Aim -> {
                 require(op.x in 0.0..1.0 && op.y in 0.0..1.0) { "x and y must be 0..1" }

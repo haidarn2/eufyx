@@ -170,6 +170,8 @@ sealed interface PtzOp {
     data object Home : PtzOp
     data class Preview(val preset: Int) : PtzOp // moves to a preset WITHOUT overwriting it (never "goto" on the S4)
     data class Aim(val x: Double, val y: Double) : PtzOp // 0..1 in the wide lens
+    /** Save the current position into preset slot `preset` (0-based), overwriting it. Only ever on the user's explicit long-press. */
+    data class SavePreset(val preset: Int) : PtzOp
 }
 
 interface EufyBackend : AutoCloseable {

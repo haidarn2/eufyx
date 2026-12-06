@@ -27,6 +27,15 @@ object Ic {
         icon("live", "M12 9.4a2.6 2.6 0 1 0 0 5.2a2.6 2.6 0 1 0 0 -5.2z", "M8.2 8.2a5.4 5.4 0 0 0 0 7.6M15.8 8.2a5.4 5.4 0 0 1 0 7.6M5.3 5.3a9.5 9.5 0 0 0 0 13.4M18.7 5.3a9.5 9.5 0 0 1 0 13.4", filled = setOf(0))
     }
     /** The history arrow without the clock hands (a skip button puts its seconds inside). */
+    /** A joystick: base, stick, ball (the pan-and-tilt pad's button). */
+    val joystick by lazy {
+        icon(
+            "joystick",
+            "M6 19h12a1.5 1.5 0 0 0 1.5-1.5v-.5a2 2 0 0 0-2-2h-11a2 2 0 0 0-2 2v.5A1.5 1.5 0 0 0 6 19z",
+            "M12 15V9.5",
+            "M12 4a2.75 2.75 0 1 0 0 5.5a2.75 2.75 0 1 0 0-5.5z",
+        )
+    }
     val replay by lazy { icon("replay", "M3.5 12a8.5 8.5 0 1 0 2.5-6", "M3.5 4.5v4.5H8") }
     val history by lazy { icon("history", "M3.5 12a8.5 8.5 0 1 0 2.5-6", "M3.5 4.5v4.5H8", "M12 7.5V12l3 2") }
     val refresh by lazy { icon("refresh", "M20 12a8 8 0 1 1-2.4-5.7", "M20 4.5v4.5h-4.5") }
