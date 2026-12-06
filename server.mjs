@@ -14,6 +14,7 @@ import {
   LoginStatus,
   ConsoleLogger,
   StoredSnapshotUnavailableError,
+  buildDeviceNameBody,
 } from "@mega-yfue/eufy-sdk";
 import { codecsFromInit, allowInBandParameterSets } from "./lib/mp4-codecs.mjs";
 import { videoOnlyInit, videoOnlyFragment } from "./lib/fmp4-video-only.mjs";
@@ -225,14 +226,55 @@ function noteRawParams(sn, params, source) {
   }
 }
 
+/** Renames the HomeBase confirmed, shown until the cloud list has them too (or 10 minutes pass). */
+const nameOverrides = new Map();
+
+/** Never shown, wherever they appear (record keys, param names, keys inside JSON values). */
+const SECRET = ["pwd", "passw", "secret", "token", "dsk", "wipn", "setup_code", "setup_id", "cipher", "private", "_key", "key_", "aes", "email", "phone"];
+const RECORD_HIDDEN = ["avatar", "nick", "user_id", "cover_path", "url"];
+const RECORD_HIDDEN_KEYS = new Set(["params", "member", "p2p_conn", "app_conn", "permission"]);
+const isSecret = (k) => SECRET.some((x) => String(k).toLowerCase().includes(x));
+const hiddenInRecord = (k) => {
+  const l = String(k).toLowerCase();
+  return isSecret(l) || RECORD_HIDDEN_KEYS.has(l) || l.endsWith("_did") || l.endsWith("did_list") || RECORD_HIDDEN.some((x) => l.includes(x));
+};
+function redactJson(v) {
+  if (Array.isArray(v)) return v.map(redactJson);
+  if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, isSecret(k) ? "•••" : redactJson(x)]));
+  return v;
+}
+/** A cloud record flattened to "a.b" → text, secrets and account details left out. */
+function flattenRecord(obj, prefix = "", out = {}) {
+  for (const [k, v] of Object.entries(obj ?? {})) {
+    if (hiddenInRecord(k)) continue;
+    const key = prefix ? `${prefix}.${k}` : k;
+    if (v && typeof v === "object" && !Array.isArray(v)) flattenRecord(v, key, out);
+    else if (Array.isArray(v)) out[key] = JSON.stringify(redactJson(v));
+    else if (v !== null && v !== undefined && v !== "") out[key] = String(v);
+  }
+  return out;
+}
+/** A param's value as text: JSON (or base64 JSON) decoded with its secrets masked. */
+function paramText(v) {
+  if (v === null || v === undefined) return "";
+  if (typeof v === "object") return JSON.stringify(redactJson(v));
+  const t = String(v).trim();
+  if (t.startsWith("{") || t.startsWith("[")) {
+    try { return JSON.stringify(redactJson(JSON.parse(t))); } catch { /* not JSON */ }
+  }
+  return t;
+}
+
 async function listDevices() {
   const client = requireClient();
   const list = await client.getDevices();
   return Promise.all(
     list.map(async (d) => {
+      const renamed = nameOverrides.get(d.sn);
+      if (renamed && (renamed.name === d.name || Date.now() - renamed.at > 600_000)) nameOverrides.delete(d.sn);
       const base = {
         sn: d.sn,
-        name: d.name || d.sn,
+        name: nameOverrides.get(d.sn)?.name || d.name || d.sn,
         model: d.model,
         deviceClass: d.deviceClass,
         stationSn: d.stationSn,
@@ -738,6 +780,55 @@ const server = http.createServer(async (req, res) => {
       const fn = cap?.[body.action];
       if (typeof fn !== "function") throw httpError(400, `no action ${body.capability}.${body.action} on this device`);
       return json(res, 200, { ok: true, result: (await fn.apply(cap, body.args ?? [])) ?? null });
+    }
+
+    // A device's own facts for its details page: the cloud record (flattened, secrets out) and params.
+    const detM = p.match(/^\/api\/devices\/([A-Za-z0-9_-]+)\/details$/);
+    if (detM && req.method === "GET") {
+      const client = requireClient();
+      if (url.searchParams.get("fresh") === "1") recordCache.delete(detM[1]);
+      const rec = await deviceRecord(detM[1]);
+      const insp = await client.inspectDevice(detM[1]).catch(() => null);
+      const params = (insp?.params ?? [])
+        .filter((x) => !isSecret(x.name ?? "") && !isSecret(x.label ?? ""))
+        .map((x) => ({ id: Number(x.paramType ?? x.id), name: x.name ?? x.label ?? null, value: paramText(x.value), updated: x.updateTime ?? x.update_time ?? null }))
+        .sort((a, b) => a.id - b.id);
+      return json(res, 200, {
+        sn: detM[1], name: nameOverrides.get(detM[1])?.name ?? rec.name, model: rec.model, deviceClass: rec.deviceClass,
+        stationSn: rec.stationSn ?? null, channel: rec.channel ?? rec.raw?.device_channel ?? null,
+        record: flattenRecord(rec.raw ?? {}), params,
+      });
+    }
+
+    // On/off (a card's switch): the SDK's "enabled" (1350/6250 on the S4, the 1035 frame on battery cameras).
+    const powerM = p.match(/^\/api\/devices\/([A-Za-z0-9_-]+)\/power$/);
+    if (powerM && req.method === "POST") {
+      const { on } = await readJson(req);
+      if (typeof on !== "boolean") throw httpError(400, "on must be true or false");
+      await requireClient().setProperty(powerM[1], "enabled", on);
+      logger.info(`[control ${powerM[1].slice(-4)}] switched ${on ? "on" : "off"}`);
+      return json(res, 200, { ok: true, on });
+    }
+
+    // Rename a camera: SET_DEVICE_NAME (1217), the SDK's 261-byte body at signCode 8 on the station channel (255);
+    // the HomeBase passes the name on to the cloud. Only from the user's rename on the camera page.
+    const nameM = p.match(/^\/api\/devices\/([A-Za-z0-9_-]+)\/name$/);
+    if (nameM && req.method === "POST") {
+      const name = String((await readJson(req)).name ?? "").trim();
+      if (!name || Buffer.byteLength(name, "utf8") > 127) throw httpError(400, "the name must be 1–127 bytes");
+      const client = requireClient();
+      const rec = await deviceRecord(nameM[1]);
+      if (rec.deviceClass !== "camera") throw httpError(400, "only cameras can be renamed here");
+      const channel = await deviceChannel(nameM[1]);
+      await client.p2p.replayLevel2Send(
+        nameM[1], "rename",
+        ({ session, accountId }) => session.sendRawLevel2Bytes(buildDeviceNameBody(channel, name, accountId), 255, 1217, 8),
+        undefined, { commandId: 1217, channel: 255 },
+      );
+      nameOverrides.set(nameM[1], { name, at: Date.now() });
+      recordCache.delete(nameM[1]);
+      logger.info(`[control ${nameM[1].slice(-4)}] renamed`);
+      return json(res, 200, { ok: true, name });
     }
 
     // Pan/tilt/zoom. GET → what this camera offers + stored presets; POST {op, …} → act.
