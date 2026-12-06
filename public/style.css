@@ -329,12 +329,7 @@ button.route-badge:hover { filter: brightness(1.2); }
 /* ---- events -------------------------------------------------------------------------------------------- */
 
 .page-inner.events { max-width: 920px; }
-@media (min-width: 1280px) {
-  /* Wide: each day's events flow into columns (newest first, left to right), the day and hour headings across. */
-  .page-inner.events { max-width: 1320px; }
-  .feed-day { display: grid; grid-template-columns: repeat(auto-fill, minmax(400px, 1fr)); column-gap: 10px; row-gap: 2px; align-items: start; }
-  .feed-day > :not(.ev-row) { grid-column: 1 / -1; }
-}
+/* One vertical list at every width (newest first), centred on wide screens. */
 .events-bar {
   position: sticky; top: 0; z-index: 4; margin: 0 -12px 6px; padding: 4px 12px 10px;
   background: linear-gradient(var(--bg) 88%, rgb(12 14 18 / 0));

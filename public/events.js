@@ -99,6 +99,14 @@ export function eventsPage() {
     let emptyNewest = null;
     st.days.forEach((d, i) => {
       const shown = d.events ? filtered(d.events) : null;
+      // A day with nothing (to show) isn't listed at all; a long run of them ends in the "look further back" note.
+      if (shown && !shown.length && !d.error) {
+        if (i >= st.resumeAt) {
+          if (!emptyRun) emptyNewest = d.day;
+          emptyRun++;
+        }
+        return;
+      }
       const sec = h("section.feed-day", { dataset: { day: d.day } });
       sec.append(h("div.feed-day-head", h("h2", dayLabel(d.day)), shown ? h("span", shown.length ? plural(shown.length, "event") : "No events") : null));
       if (!shown && d.error) {
@@ -159,7 +167,7 @@ export function eventsPage() {
   function syncTop() {
     if (!scroller) return;
     const barBottom = toolbar.getBoundingClientRect().bottom;
-    let day = st.days[0]?.day ?? st.start;
+    let day = feed.querySelector(".feed-day")?.dataset.day ?? st.days[0]?.day ?? st.start;
     for (const sec of feed.querySelectorAll(".feed-day")) {
       if (sec.getBoundingClientRect().top <= barBottom + 12) day = sec.dataset.day;
       else break;
@@ -226,8 +234,19 @@ export function eventsPage() {
   }
 
   camSelect.addEventListener("change", () => filter(() => (st.camera = camSelect.value || null)));
-  prevBtn.addEventListener("click", () => goTo(shiftDay(topDay, -1)));
-  nextBtn.addEventListener("click", () => goTo(shiftDay(topDay, 1)));
+  // ‹ / ›: the previous / next day that has events in the list (empty days aren't listed); past the loaded
+  // days, the day before / after.
+  const listedDays = () => [...feed.querySelectorAll(".feed-day")].map((n) => n.dataset.day); // newest first
+  prevBtn.addEventListener("click", () => {
+    const older = listedDays().find((d) => d < topDay);
+    if (older) scrollToDay(older);
+    else goTo(shiftDay(topDay, -1));
+  });
+  nextBtn.addEventListener("click", () => {
+    const newer = listedDays().filter((d) => d > topDay).at(-1);
+    if (newer) scrollToDay(newer);
+    else goTo(shiftDay(topDay, 1));
+  });
   dayBtn.addEventListener("click", () => {
     dateInput.max = todayIso();
     dateInput.value = topDay;
