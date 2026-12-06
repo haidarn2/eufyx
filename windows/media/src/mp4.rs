@@ -5,10 +5,11 @@
 //! the sample tables), and the `moov` written at the end by [`Mp4Writer::finish`]. A file whose writer never finished
 //! (the app was killed) has no `moov` and won't play; recordings are short and finish on every normal stop.
 //!
-//! Video: starts at the first keyframe that carries its parameter sets; those go into the sample entry (`avc1`/`avcC`,
-//! `hvc1`/`hvcC`) and are taken out of the samples, which are stored length-prefixed. Sample times come from the
-//! stream's millisecond stamps (timescale 90 kHz). A different picture size or codec mid-stream ends the file
-//! ([`PushError::Changed`]): the caller starts a new one.
+//! Video: starts at the first keyframe that carries its parameter sets; the first ones go into the sample entry
+//! (`avc1`/`avcC`, `hev1`/`hvcC`) and every keyframe keeps its own in the sample too (in-band, which `hev1` allows),
+//! so a stream that changes picture size mid-way plays on: the S4's own event recordings switch from 2688×3040 to
+//! 1280×1440 a few seconds in. Samples are stored length-prefixed; times come from the stream's millisecond stamps
+//! (timescale 90 kHz). A different codec mid-stream ends the file ([`PushError::Changed`]).
 //!
 //! Sound: AAC-LC from ADTS (the header is dropped, the AudioSpecificConfig is derived from it) at 1024 samples per
 //! frame, or AAC-ELD (ASC F8 F0 30 00: 16 kHz mono, 480 samples per frame). G.711 isn't stored (MP4 players rarely
@@ -30,7 +31,7 @@ const ADTS_RATES: [u32; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 
 
 #[derive(Debug)]
 pub enum PushError {
-    /// The stream changed codec or picture size: finish this file (and start another).
+    /// The stream changed codec: finish this file (and start another).
     Changed,
     Io(io::Error),
 }
@@ -137,34 +138,29 @@ impl Mp4Writer {
         let units = nals(au);
         let (mut vps, mut sps, mut pps) = (Vec::new(), Vec::new(), Vec::new());
         let mut body = Vec::with_capacity(au.len() + 16);
+        let mut pictures = false;
         for n in &units {
             if n.is_empty() { continue; }
             match (codec, nal_type(codec, n)) {
                 (VideoCodec::H265, 32) => vps.push(n.to_vec()),
                 (VideoCodec::H265, 33) | (VideoCodec::H264, 7) => sps.push(n.to_vec()),
                 (VideoCodec::H265, 34) | (VideoCodec::H264, 8) => pps.push(n.to_vec()),
-                (VideoCodec::H265, 35) | (VideoCodec::H264, 9) => {} // access unit delimiters
-                _ => {
-                    body.extend_from_slice(&(n.len() as u32).to_be_bytes());
-                    body.extend_from_slice(n);
-                }
+                (VideoCodec::H265, 35) | (VideoCodec::H264, 9) => continue, // access unit delimiters
+                _ => pictures = true,
             }
+            body.extend_from_slice(&(n.len() as u32).to_be_bytes());
+            body.extend_from_slice(n);
         }
         match &self.video {
             None => {
                 let ok = keyframe && !sps.is_empty() && !pps.is_empty() && (codec == VideoCodec::H264 || !vps.is_empty());
-                if !ok || body.is_empty() { return Ok(()); }
+                if !ok || !pictures { return Ok(()); }
                 let (width, height) = crate::annexb::picture_size(codec, au).unwrap_or((0, 0));
                 self.video = Some(Video { codec, width, height, vps, sps, pps, track: Track::default(), first_ts: ts_ms, last_ts: ts_ms });
             }
             Some(v) => {
                 if v.codec != codec { return Err(PushError::Changed); }
-                if !sps.is_empty() {
-                    if let Some(size) = crate::annexb::picture_size(codec, au) {
-                        if size != (v.width, v.height) { return Err(PushError::Changed); }
-                    }
-                }
-                if body.is_empty() { return Ok(()); }
+                if !pictures { return Ok(()); }
             }
         }
         let offset = self.pos;
@@ -404,7 +400,7 @@ fn trak_video(b: &mut Vec<u8>, v: &Video) {
     trak(b, 1, b"vide", VIDEO_TIMESCALE, dur, 0, Some((v.width, v.height)), |b| {
         full(b, b"stsd", 0, 0, |b| {
             b.extend_from_slice(&1u32.to_be_bytes());
-            let kind = if v.codec == VideoCodec::H264 { b"avc1" } else { b"hvc1" };
+            let kind = if v.codec == VideoCodec::H264 { b"avc1" } else { b"hev1" };
             bx(b, kind, |b| {
                 b.extend_from_slice(&[0; 6]);
                 b.extend_from_slice(&1u16.to_be_bytes()); // data reference index
@@ -540,7 +536,7 @@ mod tests {
     fn find<'a>(d: &'a [u8], path: &[&str]) -> Option<&'a [u8]> {
         let mut range = (0, d.len());
         for (k, name) in path.iter().enumerate() {
-            let skip = match path.get(k.wrapping_sub(1)).copied() { Some("stsd") => 8, Some("avc1") | Some("hvc1") => 78, Some("mp4a") => 28, Some("dref") => 8, _ => 0 };
+            let skip = match path.get(k.wrapping_sub(1)).copied() { Some("stsd") => 8, Some("avc1") | Some("hev1") => 78, Some("mp4a") => 28, Some("dref") => 8, _ => 0 };
             let (s, e) = range;
             let bs = boxes(d, s + skip, e);
             let (_, at, size) = bs.into_iter().find(|b| b.0 == *name)?;
@@ -596,10 +592,12 @@ mod tests {
         assert_eq!(stss, &[0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1]);
         let stts = find(&d, &["moov", "trak", "mdia", "minf", "stbl", "stts"]).unwrap();
         assert_eq!(&stts[4..16], &[0, 0, 0, 1, 0, 0, 0, 30, 0, 0, 0x0E, 0x10]); // 30 × 3600 (40 ms at 90 kHz)
-        // The first sample: the IDR slice, length-prefixed, without the AUD and parameter sets.
+        // The first sample: the parameter sets (in-band too) and the IDR slice, length-prefixed, without the AUD.
         let co64 = find(&d, &["moov", "trak", "mdia", "minf", "stbl", "co64"]).unwrap();
         let off = u64::from_be_bytes(co64[8..16].try_into().unwrap()) as usize;
-        assert_eq!(&d[off..off + 8], &[0, 0, 0, 4, 0x65, 1, 2, 3]);
+        let n = SPS.len() + PPS.len() + 8;
+        assert_eq!(&d[off..off + 5], &[0, 0, 0, SPS.len() as u8, 0x67]);
+        assert_eq!(&d[off + n..off + n + 8], &[0, 0, 0, 4, 0x65, 1, 2, 3]);
         // The sound track: AAC-LC 44.1 kHz stereo → ASC 12 10; starts 100 ms in (edit list).
         let traks: Vec<_> = boxes(&d, 0, d.len()).into_iter().filter(|b| b.0 == "moov").collect();
         let moov = &d[traks[0].1 + 8..traks[0].1 + traks[0].2];
@@ -614,7 +612,7 @@ mod tests {
     }
 
     #[test]
-    fn size_change_ends_the_file() {
+    fn size_change_carries_on_codec_change_ends() {
         let path = std::env::temp_dir().join(format!("eufyx-mp4-change-{}.mp4", std::process::id()));
         let mut w = Mp4Writer::create(&path, false).unwrap();
         w.push_video(VideoCodec::H264, true, 0, &au(&[&SPS, &PPS, &[0x65, 1]])).unwrap();
@@ -622,10 +620,10 @@ mod tests {
         let big = [0x67, 0x42, 0xC0, 0x1E, 0xF4, 0x05, 0x01, 0xEC, 0x80];
         assert_eq!(crate::annexb::picture_size(VideoCodec::H264, &au(&[&big])), Some((640, 480)));
         assert_eq!(crate::annexb::picture_size(VideoCodec::H264, &au(&[&SPS])), Some((320, 240)));
-        assert!(matches!(w.push_video(VideoCodec::H264, true, 40, &au(&[&big, &PPS, &[0x65, 1]])), Err(PushError::Changed)));
+        w.push_video(VideoCodec::H264, true, 40, &au(&[&big, &PPS, &[0x65, 1]])).unwrap();
         assert!(matches!(w.push_video(VideoCodec::H265, true, 80, &au(&[&[0x40, 1, 5]])), Err(PushError::Changed)));
         let s = w.finish().unwrap();
-        assert_eq!(s.video_frames, 1);
+        assert_eq!(s.video_frames, 2);
         std::fs::remove_file(&path).unwrap();
     }
 
