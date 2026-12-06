@@ -155,6 +155,8 @@ class McsClient(
         if (pid != null) {
             if (pid in persistentIds) return // already had it (sent again before our ack)
             persistentIds += pid
+            // Bounded (they're all sent back at the next login): the oldest are long acknowledged.
+            while (persistentIds.size > 200) persistentIds.removeAt(0)
             onIdsChanged(persistentIds.toList())
         }
         val data = LinkedHashMap<String, String>()

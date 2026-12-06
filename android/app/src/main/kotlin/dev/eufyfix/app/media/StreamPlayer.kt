@@ -101,7 +101,10 @@ class StreamPlayer {
             // (Not while a handover is under way: the outgoing stream's pictures aren't the ones being waited for.)
             // (And only from a keyframe that came in after the seek was asked: a late frame of the stream it replaced
             // can be near the target too, and would end the wait before the new stream had sent anything.)
-            if (target != null && !_state.value.handingOver && kotlin.math.abs(timestampMs - target) < 20_000 && lastKeyInNs >= seekAskedNs) {
+            // (Or, as a backstop, 1.5 s after a keyframe that came after the ask has been shown: the HomeBase answers
+            // a time it has nothing for with the next footage it has, however far.)
+            val fresh = lastKeyInNs >= seekAskedNs
+            if (target != null && !_state.value.handingOver && fresh && (kotlin.math.abs(timestampMs - target) < 20_000 || now - lastKeyInNs > 1_500_000_000L)) {
                 android.util.Log.d("eufy-app", "seek shown ${(now - seekAskedNs) / 1_000_000} ms after it was asked (keyframe in ${(lastKeyInNs - seekAskedNs) / 1_000_000} ms)")
                 _state.update { it.copy(seekingTo = null, positionMs = timestampMs) }
                 lastUi = now
@@ -284,7 +287,8 @@ class StreamPlayer {
         generation.incrementAndGet()
         pendingSeek.set(null)
         synchronized(swapLock) { activeFeed = null; pendingFeed = null }
-        _state.update { it.copy(handingOver = false) }
+        // Nothing is streaming now (the last picture stays on screen: its size is kept).
+        _state.update { it.copy(handingOver = false, phase = Phase.IDLE, seekingTo = null) }
         runCatching {
             control.execute {
                 handle?.let { runCatching { it.close() } }

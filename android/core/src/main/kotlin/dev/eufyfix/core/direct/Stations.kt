@@ -89,8 +89,17 @@ internal class Stations(
         cloud = addr.cloud,
     )
 
+    /** A connect that failed because the phone switched networks under it (retried once over the new one). */
+    private class StaleNetwork(cause: Throwable) : Exception(cause.message, cause)
+
+    /** Control sessions still connecting: closed when the network changes (they're pinned to the old one). */
+    private val connecting = ConcurrentHashMap.newKeySet<P2PSession>()
+
     /** The station's control session, connected and (when the station offers one) holding its level-2 key. */
-    suspend fun controlSession(addr: StationAddr): P2PSession {
+    suspend fun controlSession(addr: StationAddr): P2PSession =
+        try { openControl(addr) } catch (e: StaleNetwork) { openControl(addr) }
+
+    private suspend fun openControl(addr: StationAddr): P2PSession {
         control[addr.sn]?.let { if (it.isConnected && it.pathAnswering) return it }
         val m = openLocks.getOrPut(addr.sn) { Mutex() }
         return m.withLockCompat {
@@ -105,13 +114,20 @@ internal class Stations(
             val t0 = System.currentTimeMillis()
             val gen = generation
             val s = newSession(addr, "${addr.sn.takeLast(4)}/ctl").start()
+            connecting += s
             try {
                 s.awaitConnected()
                 s.awaitLevel2(10_000)
             } catch (e: Exception) {
                 s.close(if (e is kotlinx.coroutines.CancellationException) "cancelled while connecting (caller went away)" else "control connect failed: ${e.message}")
-                if (e !is kotlinx.coroutines.CancellationException) lastFailure[addr.sn] = System.currentTimeMillis() to e
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                // Begun on a network that has since gone: not this station's fault; try again over the new one
+                // (and don't hand the stale error to everyone waiting behind it).
+                if (gen != generation) throw StaleNetwork(e)
+                lastFailure[addr.sn] = System.currentTimeMillis() to e
                 throw e
+            } finally {
+                connecting -= s
             }
             if (gen != generation) {
                 // The phone switched networks while this connected: serve this caller, but don't keep it as the
@@ -201,6 +217,7 @@ internal class Stations(
      */
     fun retire(reason: String, graceMs: Long = RETIRE_GRACE_MS) {
         generation++
+        for (s in connecting.toList()) s.close(reason)
         val old = control.values.toList()
         control.clear()
         for (s in spares.values) s.session.close(reason)
@@ -216,6 +233,7 @@ internal class Stations(
     /** Close every session but stay usable (the next call reconnects): the app went to the background. */
     fun closeSessions(reason: String) {
         generation++
+        for (s in connecting.toList()) s.close(reason)
         for (s in pendingSpares.toList()) s.close(reason)
         for (s in control.values) s.close(reason)
         control.clear()

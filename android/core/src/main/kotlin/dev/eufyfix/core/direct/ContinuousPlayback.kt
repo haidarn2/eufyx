@@ -7,7 +7,11 @@ import dev.eufyfix.core.api.StreamHandle
 import dev.eufyfix.core.api.VideoCodec
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -60,7 +64,17 @@ internal object ContinuousPlayback {
             throw IllegalStateException("HomeBase not connected (or no level-2 key)")
     }
 
+    /** Range answers aren't tagged by camera or query: one query at a time per HomeBase. */
+    private val rangeLocks = ConcurrentHashMap<String, Mutex>()
+
     suspend fun ranges(b: DirectBackend, sn: String, fromSec: Long, toSec: Long, timeoutMs: Long = 10_000): List<Range> {
+        val station = b.info(sn).stationSn
+        // Once asked, the exchange runs to its answer (or timeout) even if the caller goes away, so its late answer
+        // can't be taken as the next query's.
+        return rangeLocks.getOrPut(station) { Mutex() }.withLock { withContext(NonCancellable) { rangesNow(b, sn, fromSec, toSec, timeoutMs) } }
+    }
+
+    private suspend fun rangesNow(b: DirectBackend, sn: String, fromSec: Long, toSec: Long, timeoutMs: Long): List<Range> {
         val channel = b.cameraChannel(sn)
         val session = b.controlSession(sn)
         val done = CompletableDeferred<List<Range>>()
@@ -176,6 +190,11 @@ internal object ContinuousPlayback {
         private var lastFeedAt = 0L
         private var deferredFeed: Long? = null
         private var reasked = false
+        /** Any datagram of the feed asked for has come (for the re-ask; not tied to tracing). */
+        @Volatile private var gotAny = false
+        /** A hole in the video since the last keyframe (lost datagrams): nothing is queued until the next keyframe. */
+        private var needKey = false
+        private val gapListener: () -> Unit = { synchronized(lock) { assembler.discard(); needKey = true } }
         private var playArgs: Map<String, Any?>? = null
         private var statVideo = 0; private var statAudio = 0; private var statDropped = 0; private var statFeeds = 0
         private var firstMs: Long? = null
@@ -198,6 +217,7 @@ internal object ContinuousPlayback {
             active.put(stationSn, this)?.let { if (it !== this) it.stop(IllegalStateException("another 24/7 playback started on this HomeBase"), notify = true) }
             session.frameListeners += listener
             session.closeListeners += closeListener
+            session.videoGapListeners += gapListener
             synchronized(lock) { startFeed(fromMs, seek = true) }
             tick.scheduleWithFixedDelay({ onTick() }, 8, 8, TimeUnit.MILLISECONDS)
         }
@@ -216,6 +236,7 @@ internal object ContinuousPlayback {
             val now = System.currentTimeMillis()
             if (seek && gate != null && now - lastFeedAt < REFEED_GAP_MS) {
                 deferredFeed = fromTs
+                halt() // (its footage would be thrown away anyway)
                 gate = Gate(fromTs, now, true)
                 awaitingSince = now
                 return
@@ -229,6 +250,8 @@ internal object ContinuousPlayback {
             statFeeds++
             gate = Gate(fromTs, System.currentTimeMillis(), seek)
             traceAny = false; traceVideo = false; traceRejected = 0
+            gotAny = false
+            needKey = false
             awaitingSince = System.currentTimeMillis(); lastFrameAt = awaitingSince
             assembler.discard()
             assembler = AccessUnitAssembler(AccessUnitAssembler.HB3_CHUNK) { statDropped++ }
@@ -288,9 +311,10 @@ internal object ContinuousPlayback {
                 }
             }
             if (f.channel != PLAYBACK_CHANNEL || stopped) return
+            gotAny = true
             if (f.commandId != Cmd.VIDEO_FRAME && f.commandId != Cmd.AUDIO_FRAME) return
             synchronized(lock) {
-                if (heldResume != null || feed == 0) return
+                if (heldResume != null || feed == 0 || deferredFeed != null) return
                 val raw = f.raw
                 if (f.commandId == Cmd.VIDEO_FRAME) {
                     if (raw.size < 22) return
@@ -312,6 +336,10 @@ internal object ContinuousPlayback {
                                 if (firstMs == null) firstMs = System.currentTimeMillis() - t0
                                 if (feedFor() != feed) tick.execute { synchronized(lock) { refeed() } }
                             }
+                        }
+                        if (accept && needKey) {
+                            // After lost datagrams the frames until the next keyframe can't be decoded properly.
+                            if (u.keyframe) needKey = false else accept = false
                         }
                         if (accept) {
                             if (ts <= lastQueuedTs) dropAudio = true // a duplicate from an old feed
@@ -371,7 +399,7 @@ internal object ContinuousPlayback {
                     }
                     throttle()
                     deferredFeed?.let { f -> if (now - lastFeedAt >= REFEED_GAP_MS) startFeed(f, seek = true) }
-                    if (feed != 0 && gate != null && deferredFeed == null && !traceAny && !reasked && now - lastFeedAt > REASK_MS) {
+                    if (feed != 0 && gate != null && deferredFeed == null && !gotAny && !reasked && now - lastFeedAt > REASK_MS) {
                         reasked = true
                         log("$tag nothing from the HomeBase ${now - lastFeedAt} ms after asking: asking again")
                         playArgs?.let { control(session, channel, CMD_PLAY, it) }
@@ -498,6 +526,7 @@ internal object ContinuousPlayback {
             tick.shutdown()
             session.frameListeners -= listener
             session.closeListeners -= closeListener
+            session.videoGapListeners -= gapListener
             active.remove(stationSn, this)
             synchronized(lock) {
                 halt()

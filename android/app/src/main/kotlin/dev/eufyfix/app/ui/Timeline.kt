@@ -17,6 +17,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.withFrameMillis
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -117,7 +118,18 @@ fun Timeline(
     val text = rememberTextMeasurer()
     val scrubNow by rememberUpdatedState(scrubbable)
     val snapNow by rememberUpdatedState(snapToEvents)
-    val eventsNow by rememberUpdatedState(events)
+    // The three days joined in this day's seconds, once per change (not on every draw).
+    val allRanges = remember(prev, ranges, next) {
+        (prev?.ranges?.map { (a, b) -> Pair(a - DAY, b - DAY) } ?: emptyList()) + ranges +
+            (next?.ranges?.map { (a, b) -> Pair(a + DAY, b + DAY) } ?: emptyList())
+    }
+    val allEvents = remember(prev, events, next) {
+        (prev?.events?.map { it.copy(startSec = it.startSec - DAY, endSec = it.endSec - DAY) } ?: emptyList()) + events +
+            (next?.events?.map { it.copy(startSec = it.startSec + DAY, endSec = it.endSec + DAY) } ?: emptyList())
+    }
+    // (Snapping and tapping look across the days drawn: an event on the previous day is a negative second, which the
+    // controller turns into a trip to that day.)
+    val eventsNow by rememberUpdatedState(allEvents)
     val scope = rememberCoroutineScope()
     val touchSlop = LocalViewConfiguration.current.touchSlop
     val snapPx = with(LocalDensity.current) { 14.dp.toPx() }
@@ -152,6 +164,8 @@ fun Timeline(
         center += d
         target = target?.let { it + d }
         if (gliding) target?.let { center = it.toFloat() }
+        // Arrows / "latest day" jumps (no seek pending): keep the view on the day now shown.
+        if (target == null && !touching) center = center.coerceIn(0f, maxOf(1f, maxSec))
     }
 
     // Now to the fraction of a second, every frame, when zoomed in far enough for a whole-second step to show (the
@@ -163,7 +177,9 @@ fun Timeline(
         nowF = nowSec?.toFloat() ?: 0f
     }
     var riding by remember { mutableStateOf(false) } // live and resting on the edge: follow it frame by frame
-    val smooth = nowSec != null && widthPx / span > 0.25f
+    // (Only while the live edge is in view: otherwise nothing that moves each frame is on screen.)
+    val edgeInView by remember(nowSec != null) { derivedStateOf { now?.let { abs(it - center) < spanNow * 0.6f } == true } }
+    val smooth = nowSec != null && widthPx / span > 0.25f && (live || edgeInView)
     LaunchedEffect(smooth) {
         if (!smooth) return@LaunchedEffect
         while (true) {
@@ -369,10 +385,6 @@ fun Timeline(
         },
     ) {
         widthPx = size.width
-        val allRanges = (prev?.ranges?.map { (a, b) -> Pair(a - DAY, b - DAY) } ?: emptyList()) + ranges +
-            (next?.ranges?.map { (a, b) -> Pair(a + DAY, b + DAY) } ?: emptyList())
-        val allEvents = (prev?.events?.map { it.copy(startSec = it.startSec - DAY, endSec = it.endSec - DAY) } ?: emptyList()) + events +
-            (next?.events?.map { it.copy(startSec = it.startSec + DAY, endSec = it.endSec + DAY) } ?: emptyList())
         drawTimeline(
             allRanges, allEvents, nowSec, if (smooth && nowSec != null) nowF else nowSec?.toFloat(), center, span, touching, text, compact, live, pendingFrom, onLive != null,
             endSec = if (nowSec == null && hasNext) 2 * DAY else DAY, prevLabel = prevLabel, nextLabel = if (hasNext) nextLabel else "",

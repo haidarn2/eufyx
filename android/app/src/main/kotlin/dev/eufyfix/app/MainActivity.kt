@@ -139,15 +139,19 @@ class MainActivity : ComponentActivity() {
                             },
                         )
                     }
-                    is Screen.Player -> PlayerScreen(
-                        model, s.sn, s.tab, s.event, at = s.at, record = s.record, onClose = { screen = s.back },
-                        onEvents = { sn, day ->
-                            model.eventsCamera = sn
-                            model.loadEvents(day)
-                            tab = "events"
-                            screen = Screen.Home
-                        },
-                    )
+                    // Keyed by the whole request: opening another camera or place (a notification tapped while the player is
+                    // open) starts a fresh player, and the old one's work (and its coroutines) ends with it.
+                    is Screen.Player -> androidx.compose.runtime.key(s.sn, s.tab, s.event?.id, s.at, s.record) {
+                        PlayerScreen(
+                            model, s.sn, s.tab, s.event, at = s.at, record = s.record, onClose = { screen = s.back },
+                            onEvents = { sn, day ->
+                                model.eventsCamera = sn
+                                model.loadEvents(day)
+                                tab = "events"
+                                screen = Screen.Home
+                            },
+                        )
+                    }
                     // Its scroll position outlives a trip to a camera's player and back.
                     is Screen.HomeBase -> saved.SaveableStateProvider("homebase:${s.sn}") {
                         dev.eufyfix.app.ui.HomeBaseScreen(

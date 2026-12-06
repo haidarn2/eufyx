@@ -243,6 +243,8 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         if (!backgrounded) return
         backgrounded = false
         if (tab == "live") return showLive()
+        // A day that loaded (or was loading) while away still has its start to make.
+        if (autoplay != null) { if (!loading) maybeAutoplay(); return }
         val sec = resumeAt ?: return
         val clipThere = events.firstOrNull { sec in it.startSec..it.endSec }
         when {
@@ -288,6 +290,9 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         clip = null
         paused = false
         resumeAt = null
+        // Whatever playback was still queued (a day loading to autoplay, a recording being waited for) is moot now.
+        autoplay = null
+        if (waitingForEvent) { loadJob?.cancel(); waitingForEvent = false; loading = false }
         showToday()
         when {
             // Still on its way to a recording, live still on screen: just stay.
@@ -439,7 +444,9 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
                 retries.addLast(now)
                 message = "Reconnecting…"
                 kotlinx.coroutines.delay(1000L shl (retries.size - 1).coerceAtMost(4))
-                if (tab == "live" && !backgrounded) { startLive(); message = null }
+                val p = player.state.value
+                if (tab == "live" && !backgrounded && !p.handingOver && (p.phase == StreamPlayer.Phase.ERROR || p.phase == StreamPlayer.Phase.ENDED)) { startLive(); message = null }
+                else if (message == "Reconnecting…") message = null
             }
         }
     }
@@ -549,14 +556,14 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         adjacentJob = scope.launch {
             if (prevDay == null) {
                 val p = d.minusDays(1)
-                val rg = runCatching { rangesOf(p) }.getOrDefault(emptyList())
-                val ev = runCatching { model.backend.events(sn, p.toString()) }.getOrDefault(emptyList())
+                val rg = orEmpty { rangesOf(p) }
+                val ev = orEmpty { model.backend.events(sn, p.toString()) }
                 if (day == d) prevDay = DaySpan(rg, ev)
             }
             if (nextDay == null && d < LocalDate.now()) {
                 val n = d.plusDays(1)
-                val rg = runCatching { rangesOf(n) }.getOrDefault(emptyList())
-                val ev = runCatching { model.backend.events(sn, n.toString()) }.getOrDefault(emptyList())
+                val rg = orEmpty { rangesOf(n) }
+                val ev = orEmpty { model.backend.events(sn, n.toString()) }
                 if (day == d) nextDay = DaySpan(rg, ev)
             }
         }
@@ -579,20 +586,25 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         // What's already known about it shows straight away; it's read again fresh.
         if (forward) { nextDay = null; prevDay = cur } else { prevDay = null; nextDay = cur }
         autoplay = SeekAt(at)
-        loadDay(prefill = adj)
+        loadDay(prefill = adj, keepAdjacent = true)
     }
+
+    /** A list, or an empty one when it fails (but a cancelled caller stops, rather than writing an empty day). */
+    private suspend fun <T> orEmpty(block: suspend () -> List<T>): List<T> = try { block() } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: Exception) { emptyList() }
 
     /** Autoplay: the timeline's resting place on a day just scrolled into. */
     private data class SeekAt(val sec: Int)
 
-    private fun loadDay(prefill: DaySpan? = null) {
+    private fun loadDay(prefill: DaySpan? = null, keepAdjacent: Boolean = false) {
         loadJob?.cancel()
+        todayJob?.cancel()
+        waitingForEvent = false
         val d = day
         loadedDay = d
         loading = true
         ranges = prefill?.ranges ?: emptyList()
         events = prefill?.events ?: emptyList()
-        if (prefill == null) { prevDay = null; nextDay = null }
+        if (!keepAdjacent) { prevDay = null; nextDay = null }
         loadJob = scope.launch {
             val evD = async { runCatching { model.backend.events(sn, d.toString()) } }
             val rgD = async { runCatching { rangesOf(d) } }
@@ -610,8 +622,12 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     }
 
     private fun maybeAutoplay() {
+        // In the background nothing starts; it runs when the app comes back (onForeground).
+        if (backgrounded) return
         val a = autoplay ?: return
         autoplay = null
+        // Went live meanwhile: only a day scrolled into (which can start from live) still plays.
+        if (tab != "playback" && a !is SeekAt) return
         when {
             a is SeekAt -> seekNear(a.sec)
             a is String && a != "latest" -> {
@@ -652,12 +668,17 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         }
     }
 
+    /** A notification's recording is being looked for (see [waitForEventAt]); going live cancels it. */
+    private var waitingForEvent = false
+
     private fun waitForEventAt(atSec: Long) {
         message = "Finding the recording…"
         loadJob?.cancel()
+        waitingForEvent = true
         loadJob = scope.launch {
-            repeat(6) {
+            try { repeat(6) {
                 if (it > 0) kotlinx.coroutines.delay(3_000) // first look right away: a recording under way is listed too
+                if (tab != "playback" || backgrounded) return@launch
                 val fresh = runCatching { model.backend.events(sn, day.toString(), fresh = true) }.getOrNull() ?: return@repeat
                 events = fresh
                 val rel = atSec - dayStartSec()
@@ -666,6 +687,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
                 if (e != null) { message = null; playEvent(e); return@launch }
             }
             message = "That recording isn't on the HomeBase (yet)."
+            } finally { waitingForEvent = false }
         }
     }
 
@@ -708,6 +730,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
      * it, live staying on screen until the recording has a picture). Today, in the stretch not saved yet: live.
      */
     fun seekTo(sec: Int, hold: Boolean = false) {
+        autoplay = null
         if (canLive) pendingFrom()?.let { if (sec >= it) return goLive(band = true) }
         val ms = (dayStartSec() + sec.coerceAtLeast(0)) * 1000L
         message = null
@@ -746,6 +769,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     private var targetHold = false
 
     fun playClip(e: RecordedEvent) {
+        autoplay = null
         tab = "playback"
         mode = "clip"
         clip = e
@@ -817,7 +841,9 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     }
 
     fun skip(seconds: Int) {
-        val pos = headSec(player.state.value) ?: return
+        val st = player.state.value
+        // From where a seek in flight is headed (two quick -10 s are -20), else the picture on screen.
+        val pos = st.seekingTo?.let { ((it / 1000) - dayStartSec()).toInt() } ?: headSec(st) ?: return
         val target = (pos + seconds).coerceIn(0, DAY - 1)
         if (mode == "cont") seekTo(target) else clip?.let { c -> if (covered(target)) seekTo(target) else if (target < c.startSec || target > c.endSec) tap(target) }
     }
@@ -894,7 +920,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
             if (!still()) return@collect
             if (clipEnd == "loop") return@collect playClip(c)
             val i = events.indexOfFirst { it.id == c.id }
-            events.getOrNull(i + 1)?.takeIf { i >= 0 }?.let { playClip(it) }
+            events.getOrNull(i + 1)?.takeIf { i >= 0 }?.let { playEvent(it) }
         }
     }
 

@@ -203,14 +203,23 @@ class AudioPlayer {
         val durMs = pcm.size / channels * 1000.0 / rate
         // A hole in the sound itself (lost on the way, or never recorded): its timestamps jump. Fill it with
         // silence, so what follows stays in step with the picture rather than coming early.
+        // Only what real time hasn't already covered: sound that's merely late (a Wi-Fi hiccup; live sound carries the
+        // picture's timestamps, which jump when it comes in a bunch) is a burst, not a hole, and the time the queue
+        // spent dry already played as silence.
         if (tsMs > 0 && lastTsMs > 0) {
             val hole = tsMs - (lastTsMs + lastDurMs)
-            if (hole in 150.0..5_000.0) {
-                statHoles++
-                writeSilence(t, minOf(hole, 2_000.0), rate, channels)
+            val arrivalGap = (now - lastWriteAt).toDouble()
+            val fill = hole - maxOf(0.0, arrivalGap - lastDurMs)
+            if (hole in 150.0..5_000.0 && fill >= 150.0) {
+                val room = maxOf(0.0, floor - queuedMs)
+                if (room >= 50.0) {
+                    statHoles++
+                    writeSilence(t, minOf(fill, 2_000.0, room), rate, channels)
+                }
             }
         }
         if (tsMs > 0) { lastTsMs = tsMs; lastDurMs = durMs }
+        lastWriteAt = now
         // Sound arrives in bursts (behind the video's big keyframes, or after a Wi-Fi hiccup). The queue's level is
         // how late sound has been arriving lately (the 95th percentile, measured from its timestamps), so it rides
         // the usual bursts out; the playback rate (pitch kept) steers it back to that level. Only a runaway drops.
@@ -243,6 +252,13 @@ class AudioPlayer {
         }
         val n = t.write(pcm, 0, pcm.size, AudioTrack.WRITE_NON_BLOCKING)
         if (n > 0) written += n / channels
+        else if (n < 0) {
+            // The track died (audio server restarted, device change): let the next frame build a new one.
+            Log.w("eufy-app", "audio: track write failed ($n); rebuilding it")
+            runCatching { t.release() }
+            track = null; trackRate = 0; trackChannels = 0
+            return
+        }
         frames++
         publish(queuedMs, floor)
     }
@@ -257,6 +273,7 @@ class AudioPlayer {
     }
 
     private var lastTsMs = 0L
+    private var lastWriteAt = 0L
     private var lastDurMs = 0.0
     private var statRebuffers = 0
     private var statHoles = 0

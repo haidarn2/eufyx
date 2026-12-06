@@ -150,8 +150,8 @@ fun CameraScreen(model: AppModel, sn: String, onClose: () -> Unit, onOpen: (Stri
                     }
                 }
 
-                if (facts.readings.isNotEmpty()) Section("Readings and settings") { Rows(facts.readings) }
                 if (facts.hardware.isNotEmpty()) Section("Hardware and firmware") { Rows(facts.hardware) }
+                if (facts.readings.isNotEmpty()) Section("Readings and settings") { Rows(facts.readings) }
                 Section("All info") { CamAllInfo(facts) }
                 Text(
                     "Only the name can be changed here; everything else shows what the camera, the HomeBase and the eufy cloud report.",

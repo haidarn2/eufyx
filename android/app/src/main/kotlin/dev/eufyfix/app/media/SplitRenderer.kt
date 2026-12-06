@@ -160,7 +160,7 @@ class SplitRenderer(output: Surface) {
         }
         if (!haveFrame) return
         // The buffer's real size right now (follows the window, which can be mid-resize).
-        val q = IntArray(1)
+        val q = query
         if (EGL14.eglQuerySurface(display, surface, EGL14.EGL_WIDTH, q, 0) && q[0] > 0) width = q[0]
         if (EGL14.eglQuerySurface(display, surface, EGL14.EGL_HEIGHT, q, 0) && q[0] > 0) height = q[0]
         st.getTransformMatrix(matrix)
@@ -170,7 +170,8 @@ class SplitRenderer(output: Surface) {
         GLES20.glUseProgram(program)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, tex)
-        GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(program, "uTex"), 1, false, matrix, 0)
+        if (uTexLoc < 0) { uTexLoc = GLES20.glGetUniformLocation(program, "uTex"); aPosLoc = GLES20.glGetAttribLocation(program, "aPos"); aUvLoc = GLES20.glGetAttribLocation(program, "aUv") }
+        GLES20.glUniformMatrix4fv(uTexLoc, 1, false, matrix, 0)
         val c = crop
         val t = target
         // The picture's rectangle in GL viewport terms (bottom-left origin).
@@ -191,15 +192,24 @@ class SplitRenderer(output: Surface) {
         EGL14.eglSwapBuffers(display, surface)
     }
 
+    // Looked up once (the program never changes), and scratch arrays reused: draw runs for every frame.
+    private val query = IntArray(1)
+    private val uvScratch = FloatArray(8)
+    private var uTexLoc = -1
+    private var aPosLoc = -1
+    private var aUvLoc = -1
+
     private val pos: FloatBuffer = floats(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)
     private val uv: FloatBuffer = ByteBuffer.allocateDirect(8 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
 
     private fun quad(x: Int, y: Int, w: Int, h: Int, t0: Float, t1: Float, s0: Float = 0f, s1: Float = 1f) {
         GLES20.glViewport(x, y, w, h)
         uv.clear()
-        uv.put(floatArrayOf(s0, t0, s1, t0, s0, t1, s1, t1)).position(0)
-        val aPos = GLES20.glGetAttribLocation(program, "aPos")
-        val aUv = GLES20.glGetAttribLocation(program, "aUv")
+        val a = uvScratch
+        a[0] = s0; a[1] = t0; a[2] = s1; a[3] = t0; a[4] = s0; a[5] = t1; a[6] = s1; a[7] = t1
+        uv.put(a).position(0)
+        val aPos = aPosLoc
+        val aUv = aUvLoc
         GLES20.glEnableVertexAttribArray(aPos)
         GLES20.glVertexAttribPointer(aPos, 2, GLES20.GL_FLOAT, false, 0, pos)
         GLES20.glEnableVertexAttribArray(aUv)

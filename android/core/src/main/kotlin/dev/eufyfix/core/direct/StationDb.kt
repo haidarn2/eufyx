@@ -135,7 +135,7 @@ internal class StationDb(private val backend: DirectBackend) {
                 // Still recording (no end time yet): listed up to now, so it can be played while it's written,
                 // as the eufy app does from a notification.
                 val end = if (finished(r)) r["end_time"].str!! else java.time.LocalDateTime.now().format(STAMP)
-                RecordedEvent(id, sn, start, end, secOfDay(start), secOfDay(end), detectionTypes(detected[id] ?: 0))
+                RecordedEvent(id, sn, start, end, secOfDay(start), endSec(start, end), detectionTypes(detected[id] ?: 0))
             }
             .distinctBy { it.id }
             .sortedBy { it.start }
@@ -233,6 +233,17 @@ internal class StationDb(private val backend: DirectBackend) {
             val age = java.time.Duration.between(t, java.time.LocalDateTime.now()).seconds
             age in -60..600
         }.getOrDefault(false)
+
+        /** The end in seconds of the START's day: past midnight it runs over 86400 (never before the start). */
+        fun endSec(start: String, end: String): Int {
+            val s = secOfDay(start)
+            var e = secOfDay(end)
+            val days = runCatching {
+                java.time.temporal.ChronoUnit.DAYS.between(java.time.LocalDate.parse(start.trim().take(10)), java.time.LocalDate.parse(end.trim().take(10)))
+            }.getOrDefault(0L)
+            e += (days * 86_400).toInt()
+            return maxOf(e, s)
+        }
 
         fun secOfDay(s: String): Int {
             val m = Regex("(\\d{2}):(\\d{2}):(\\d{2})$").find(s) ?: return 0

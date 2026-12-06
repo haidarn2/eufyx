@@ -115,23 +115,32 @@ class VideoDecoder(
     /** Queue one access unit. `presentNs` is when it should be shown (System.nanoTime()). Any thread. */
     fun submit(codecType: VideoCodec, keyframe: Boolean, timestampMs: Long, w: Int, h: Int, data: ByteArray, presentNs: Long) {
         framesIn++
-        handler.post { maybeReconfigure(codecType, keyframe, w, h, data) }
+        if (keyframe) handler.post { maybeReconfigure(codecType, keyframe, w, h, data) } // (only keyframes can change it)
         synchronized(lock) {
-            // Never let the queue grow without bound (decoder stalled, surface gone): keep from the last keyframe.
+            // Never let the queue grow without bound (decoder stalled, surface gone): keep from the last keyframe,
+            // and once frames have been dropped, drop the rest of that group too (they'd decode against a missing
+            // reference: a smeared picture until the next keyframe).
             if (pending.size > 90) {
                 if (keyframe) {
                     dropped += pending.size
                     pending.clear()
-                } else return
+                } else { skipToKey = true; dropped++; return }
+            }
+            if (skipToKey) {
+                if (!keyframe) { dropped++; return }
+                skipToKey = false
             }
             pending.addLast(Frame(data, timestampMs * 1000, keyframe, presentNs))
         }
         handler.post(::feed)
     }
 
+    /** Frames were dropped mid-group: drop the rest until the next keyframe (under [lock]). */
+    private var skipToKey = false
+
     /** Drop everything queued and in the codec (a seek). The next frame must be a keyframe. */
     fun flush() {
-        synchronized(lock) { pending.clear() }
+        synchronized(lock) { pending.clear(); skipToKey = false }
         handler.post {
             val c = codec ?: return@post
             try {
