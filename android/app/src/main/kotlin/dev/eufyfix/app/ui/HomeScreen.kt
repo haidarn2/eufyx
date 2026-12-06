@@ -28,6 +28,8 @@ import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -292,7 +294,8 @@ fun HomeScreen(model: AppModel, onOpen: (sn: String, tab: String, event: Recorde
                         noPicture = d.sn in state.noPicture,
                         continuous = model.recordsContinuously(d.sn),
                         onOpen = { tab -> onOpen(d.sn, tab, null) },
-                        onSnapshot = { model.snapshot(d.sn) },
+                        powerPending = model.powerPending[d.sn],
+                        onPower = { on, done -> model.setPower(d.sn, on, done) },
                     )
                 }
             }
@@ -340,7 +343,10 @@ private fun TopBar(onRefresh: () -> Unit) {
 private val grayscale = ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(0f) })
 
 @Composable
-private fun CameraCard(d: Device, pic: CardPicture?, noPicture: Boolean, continuous: Boolean, onOpen: (String) -> Unit, onSnapshot: () -> Unit) {
+private fun CameraCard(
+    d: Device, pic: CardPicture?, noPicture: Boolean, continuous: Boolean, onOpen: (String) -> Unit,
+    powerPending: Boolean?, onPower: (Boolean, (Throwable?) -> Unit) -> Unit,
+) {
     val state = d.state
     val off = state != CameraState.ON
     val shape = RoundedCornerShape(14.dp)
@@ -372,11 +378,13 @@ private fun CameraCard(d: Device, pic: CardPicture?, noPicture: Boolean, continu
                     )
                 }
                 Spacer(Modifier.weight(1f))
-                if (!off) {
-                    Box(
-                        Modifier.size(32.dp).clip(RoundedCornerShape(9.dp)).background(Color(0x8C0F1116)).clickable(onClick = onSnapshot),
-                        contentAlignment = Alignment.Center,
-                    ) { Icon(Ic.camera, "Fresh snapshot", tint = Color.White, modifier = Modifier.size(17.dp)) }
+                // On/off (where the camera can be switched from here and is reachable). Its 44 dp touch area overhangs
+                // the shade's padding rather than making the shade taller.
+                if (d.canSwitchPower && state != CameraState.OFFLINE) {
+                    PowerSwitch(
+                        on = state == CameraState.ON, name = d.name, pending = powerPending, onSwitch = onPower,
+                        modifier = Modifier.offset(x = 5.dp).height(32.dp).wrapContentHeight(unbounded = true),
+                    )
                 }
             }
             // Live · Playback · Events along the bottom (whichever this camera has; see cardActions).

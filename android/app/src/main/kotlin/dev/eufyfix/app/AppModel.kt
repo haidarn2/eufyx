@@ -395,7 +395,50 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         _home.update { it.copy(pictures = it.pictures + (sn to CardPicture(bmp.asImageBitmap(), pic.takenAt, live)), noPicture = it.noPicture - sn) }
     }
 
-    fun snapshot(sn: String) = viewModelScope.launch { loadPicture(sn, live = true) }
+    /** Cameras being switched on/off right now: serial → the state asked for. */
+    val powerPending = androidx.compose.runtime.mutableStateMapOf<String, Boolean>()
+
+    /**
+     * Switch a camera on/off: only ever from the user's tap on its card. Runs here rather than in the card, so
+     * scrolling the card away doesn't drop the station's answer. `done` gets null once the station confirmed it.
+     */
+    fun setPower(sn: String, on: Boolean, done: (Throwable?) -> Unit) {
+        if (sn in powerPending) return
+        powerPending[sn] = on
+        viewModelScope.launch {
+            val err = try {
+                backend.setProperty(sn, "enabled", on)
+                // The backend shows the confirmed state until the cloud list catches up.
+                runCatching { updateDevices(backend.devices(refresh = false)) }
+                null
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.w("eufy-app", "switching ${sn.takeLast(4)} ${if (on) "on" else "off"} failed: ${e.message ?: e}")
+                e
+            } finally {
+                powerPending -= sn
+            }
+            done(err)
+            if (err == null) {
+                // Re-read the list a little later (the HomeBase reports the change to the cloud in its own time).
+                delay(6_000)
+                runCatching { updateDevices(backend.devices(refresh = true)) }
+            }
+        }
+    }
+
+    /** Take a new device list without the full refresh (no pictures, no loading state). */
+    private suspend fun updateDevices(devices: List<Device>) {
+        val sorted = devices.sortedBy { it.name.lowercase() }
+        _home.update {
+            it.copy(
+                cameras = sorted.filter { d -> d.kind == DeviceKind.CAMERA },
+                others = sorted.filter { d -> d.kind != DeviceKind.CAMERA },
+            )
+        }
+        withContext(Dispatchers.IO) { cache.saveDevices(sorted) }
+    }
 
     /** Load a day's events for every camera (`day` null = the day shown). Keeps the old list up meanwhile. */
     fun loadEvents(day: LocalDate? = null) {

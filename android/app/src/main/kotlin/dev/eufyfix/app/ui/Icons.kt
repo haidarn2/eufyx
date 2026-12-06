@@ -76,6 +76,7 @@ object Ic {
     val mail by lazy { icon("mail", "M5 5.5h14A1.5 1.5 0 0 1 20.5 7v10a1.5 1.5 0 0 1-1.5 1.5H5A1.5 1.5 0 0 1 3.5 17V7A1.5 1.5 0 0 1 5 5.5z", "M4 7l8 6 8-6") }
     val search by lazy { icon("search", "M10.5 4a6.5 6.5 0 1 0 0 13a6.5 6.5 0 1 0 0 -13z", "M15.5 15.5L20 20") }
     val key by lazy { icon("key", "M7.5 8.5a3.5 3.5 0 1 0 0 7a3.5 3.5 0 1 0 0 -7z", "M11 12h9.5M17.5 12v3M20.5 12v2.5") }
+    val power by lazy { icon("power", "M12 3.5v8", "M7.2 6.6a7.5 7.5 0 1 0 9.6 0", stroke = 2.4f) }
     val target by lazy { icon("target", "M12 5a7 7 0 1 0 0 14a7 7 0 1 0 0 -14z", "M12 9.8a2.2 2.2 0 1 0 0 4.4a2.2 2.2 0 1 0 0 -4.4z", "M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3") }
 
     fun event(type: String) = when (type) {
