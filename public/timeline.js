@@ -359,7 +359,11 @@ export class Timeline {
         }
       }
     }
-    const sig = `${this.center.toFixed(3)}|${this.span.toFixed(1)}|${s.nowSec == null ? "" : s.nowSec.toFixed(2)}|${this.hoverX}|${this.touching}|${s.live}|${s.pendingFrom}|${s.highlight}|${s.liveOffered}|${s.scrubbable}|${this.dataVersion}|${this.width}`;
+    // In device pixels: zoomed out, the playhead and the now line move far less than a pixel a frame, and
+    // redrawing the whole strip 60 times a second for that cost real main-thread time beside the video.
+    const perPx = this.span / Math.max(1, this.width * (this.dpr || 1));
+    const px = (sec) => Math.round(sec / perPx);
+    const sig = `${px(this.center)}|${this.span.toFixed(1)}|${s.nowSec == null ? "" : px(s.nowSec)}|${this.hoverX}|${this.touching}|${s.live}|${s.pendingFrom}|${s.highlight}|${s.liveOffered}|${s.scrubbable}|${this.dataVersion}|${this.width}`;
     if (sig === this.lastSig) return;
     this.lastSig = sig;
     this.draw();

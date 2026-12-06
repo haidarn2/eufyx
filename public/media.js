@@ -16,7 +16,15 @@ const VIDEO_CODECS = {
   h264: ["avc1.640033", "avc1.4d0033", "avc1.42e033"],
 };
 
+const configCache = new Map(); // codec → chosen config (asking the browser again costs a stream start a frame)
 async function pickDecoderConfig(codec) {
+  if (configCache.has(codec)) return configCache.get(codec);
+  const cfg = await findDecoderConfig(codec);
+  if (cfg) configCache.set(codec, cfg);
+  return cfg;
+}
+
+async function findDecoderConfig(codec) {
   for (const c of VIDEO_CODECS[codec] ?? []) {
     const cfg = { codec: c, hardwareAcceleration: "prefer-hardware", optimizeForLatency: true };
     try {
@@ -100,6 +108,7 @@ export class FramePlayer {
     this.lateness = []; // recent (arrival − source − base), ms
     this.jitter = 150; // current allowance, ms
     this.needKey = true;
+    this.pendingMedia = null;
     this.firstShown = false;
     this.resetStats();
     this.audioInfo = null;
@@ -123,7 +132,10 @@ export class FramePlayer {
     ws.onclose = () => {
       if (this.ws !== ws || this.failed) return;
       if (!this.playback && this.reconnect(sn)) return;
-      if (this.phase !== "ended") this.setPhase("ended", this.firstShown ? (this.playback ? null : "The live stream keeps dropping.") : "Couldn't connect to the camera.");
+      if (this.phase !== "ended") {
+        const why = !this.firstShown ? "Couldn't connect to the camera." : this.playback ? (this.ended ? null : "Playback stopped.") : "The live stream keeps dropping.";
+        this.setPhase("ended", why);
+      }
     };
     const loop = () => {
       if (this.ws !== ws) return;
@@ -138,10 +150,21 @@ export class FramePlayer {
       if (!msg.width || !msg.height) return; // geometry not stated yet; the next announcement will
       if (msg.codec !== this.codec || !this.decoder || this.decoder.state === "closed") {
         this.codec = msg.codec;
+        // The server sends the first keyframe right behind this: keep what arrives while the browser answers
+        // (dropping it cost a whole GOP, ~2 s, before the first picture; and a held seek showed nothing).
+        const ws = this.ws;
+        this.pendingMedia = [];
         const cfg = await pickDecoderConfig(msg.codec);
+        if (this.ws !== ws) return; // stopped or restarted meanwhile
+        const pending = this.pendingMedia;
+        this.pendingMedia = null;
         if (!cfg) return this.fail(`This browser can't decode ${msg.codec} with WebCodecs.`);
         this.decoderConfig = cfg;
         this.makeDecoder();
+        this.width = msg.width;
+        this.height = msg.height;
+        for (const buf of pending) this.onMedia(buf);
+        return;
       } else if (msg.width !== this.width || msg.height !== this.height) {
         // Resolution change: reconfigure; the frame that follows is a keyframe with new parameter sets.
         this.decoder.configure(this.decoderConfig);
@@ -192,6 +215,17 @@ export class FramePlayer {
   /** Playback: jump to recorded time `ms` (epoch ms). `hold` shows that frame and stays paused. */
   seek(ms, hold = false) {
     this.send({ type: "seek", t: Math.floor(ms), hold });
+    // The server holds (or plays) from here: keep ours in step, or resume() would think it's already playing.
+    if (this.playback && this.paused !== !!hold) {
+      this.paused = !!hold;
+      if (hold) this.audioCtx?.suspend();
+      else {
+        this.base = null;
+        this.lateness = [];
+        this.audioCtx?.resume();
+        this.audioNext = 0;
+      }
+    }
   }
 
   setSpeed(v) {
@@ -266,6 +300,12 @@ export class FramePlayer {
     const kind = dv.getUint8(0);
     const arrival = performance.now();
     if (kind === 2) return this.onAudio(dv.getUint8(2), new Uint8Array(buf, 16), arrival);
+    if (kind === 1 && this.pendingMedia) {
+      this.rxBytes -= buf.byteLength; // counted when replayed
+      if ((dv.getUint8(1) & 1) === 1) this.pendingMedia = []; // from the newest keyframe on
+      this.pendingMedia.push(buf);
+      return;
+    }
     if (kind !== 1 || !this.decoder || this.decoder.state !== "configured") return;
     this.lastVideoAt = arrival;
 
@@ -289,7 +329,11 @@ export class FramePlayer {
     if (this.recvBySrc.size > 300) this.recvBySrc.delete(this.recvBySrc.keys().next().value);
 
     // Don't let the decoder backlog grow without bound if the tab was hidden etc.
-    if (this.decoder.decodeQueueSize > 30 && !key) return;
+    if (this.decoder.decodeQueueSize > 30 && !key) {
+      this.needKey = true; // later deltas would decode against the missing one: wait for a keyframe
+      this.stats.dropped++;
+      return;
+    }
     this.decoder.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp: src * 1000, data: new Uint8Array(buf, 16) }));
   }
 
@@ -325,8 +369,12 @@ export class FramePlayer {
     if (!this.queue.length || this.base === null) return;
     // Allowance follows the 95th percentile of recent lateness, eased so it doesn't twitch.
     if (this.lateness.length > 10) {
-      const s = [...this.lateness].sort((a, b) => a - b);
-      const target = Math.min(1500, Math.max(60, s[Math.floor(s.length * 0.95)] + 30));
+      if (this.latenessKey !== this.lateness.length + this.base) {
+        this.latenessKey = this.lateness.length + this.base; // base creeps with every frame received
+        const s = [...this.lateness].sort((a, b) => a - b);
+        this.jitterTarget = Math.min(1500, Math.max(60, s[Math.floor(s.length * 0.95)] + 30));
+      }
+      const target = this.jitterTarget;
       this.jitter += (target - this.jitter) * (target > this.jitter ? 0.2 : 0.01);
     }
     const now = performance.now();

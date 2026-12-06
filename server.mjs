@@ -7,6 +7,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { readFileSync, writeFileSync, existsSync, statSync, createReadStream } from "node:fs";
+import { pipeline } from "node:stream";
 import { WebSocketServer } from "ws";
 import {
   EufyMega,
@@ -30,7 +31,9 @@ const HOST = process.env.HOST || "127.0.0.1";
 const PORT = Number(process.env.PORT || 8080);
 const logger = new ConsoleLogger(process.env.EUFY_LOG || "warn");
 // Event recordings played back from the HomeBase, cached as MP4 here (camera footage: keep it local).
-const playback = new Playback(() => requireClient(), path.join(ROOT, ".playback-cache"), console);
+const playback = new Playback(() => requireClient(), path.join(ROOT, ".playback-cache"), console, {
+  stationOf: async (sn) => (await deviceRecord(sn)).stationSn,
+});
 
 // ---------------------------------------------------------------------------------------------
 // eufy client + login state machine
@@ -81,12 +84,20 @@ async function resumeSession() {
   console.log(`resumed cached session: ${a.status}`);
 }
 
-async function startLogin({ email, password, country }, { resume = false } = {}) {
-  if (!resume && (!email || !password)) throw httpError(400, "email and password are required");
-  if (eufy) await eufy.disconnect().catch(() => {});
+/** Drop everything read for the signed-in account (sign-in as someone else, sign-out). */
+function forgetAccount() {
   deviceRefs.clear();
   deviceFetchedAt.clear();
   recordCache.clear();
+  listCache = null;
+  listLoad = null;
+  playback.clear();
+}
+
+async function startLogin({ email, password, country }, { resume = false } = {}) {
+  if (!resume && (!email || !password)) throw httpError(400, "email and password are required");
+  if (eufy) await eufy.disconnect().catch(() => {});
+  forgetAccount();
   authEmail = email;
   eufy = new EufyMega({
     email,
@@ -222,7 +233,6 @@ function noteRawParams(sn, params, source) {
     const change = { ts: Date.now(), source, id: Number(id), from: prev === undefined ? null : prev.slice(0, 200), to: v.slice(0, 200) };
     log.push(change);
     if (log.length > RAW_LOG_MAX) log.shift();
-    broadcast({ type: "rawParam", sn, ...change });
   }
 }
 
@@ -387,11 +397,30 @@ async function ptzCalibrate(sn) {
 // Device records change rarely (name, channel, station); keep them a minute so a playback start or
 // a seek doesn't wait on a cloud round trip.
 const recordCache = new Map(); // sn → {rec, at}
+let listCache = null; // {list, at, client}
+let listLoad = null; // {job, client}: the cloud list in flight, shared by everyone who asks meanwhile
+/** The account's device records, from the cloud at most once a minute (a list is 1 + one-per-house POSTs). */
+async function deviceList() {
+  const client = requireClient();
+  if (listCache?.client === client && Date.now() - listCache.at < 60_000) return listCache.list;
+  if (!listLoad || listLoad.client !== client) {
+    const job = client.getDevices().then((list) => {
+      if (client === eufy) {
+        listCache = { list, at: Date.now(), client };
+        for (const d of list) recordCache.set(d.sn, { rec: d, at: Date.now() });
+      }
+      return list;
+    }).finally(() => {
+      if (listLoad?.job === job) listLoad = null;
+    });
+    listLoad = { job, client };
+  }
+  return listLoad.job;
+}
 async function deviceRecord(sn) {
   const hit = recordCache.get(sn);
   if (hit && Date.now() - hit.at < 60_000) return hit.rec;
-  const list = await requireClient().getDevices();
-  for (const d of list) recordCache.set(d.sn, { rec: d, at: Date.now() });
+  const list = await deviceList();
   const rec = list.find((d) => d.sn === sn);
   if (!rec) throw httpError(404, `no device ${sn}`);
   return rec;
@@ -497,6 +526,9 @@ async function snapshot(sn, live) {
       throw httpError(404, `no stored snapshot (${e.reason ?? "unavailable"})`);
     }
   }
+  // A plain (non-live) request never wakes the camera: a battery camera would be woken every time the
+  // Cameras page refreshes its pictures.
+  if (!live) throw httpError(404, "no stored snapshot on this camera");
   if (!cam.snapshotLive) throw httpError(404, "live snapshot not supported");
   const r = await cam.snapshotLive({ timeoutMs: 15000 });
   return r.jpeg;
@@ -509,6 +541,7 @@ async function snapshot(sn, live) {
 async function streamLive(ws, sn, { rawInit = false, keepAudio = false } = {}) {
   const client = requireClient();
   const dev = await device(sn);
+  if (ws.readyState !== ws.OPEN) return; // closed while the device was fetched: don't start a stream for nobody
   const cam = dev.camera?.();
   if (!cam?.recordFragments) throw new Error("this device has no live stream");
 
@@ -573,6 +606,7 @@ function frameMessage(kind, flags, audioCodec, sourceTimestamp, data, wallMs = D
 async function streamFrames(ws, sn) {
   const client = requireClient();
   const dev = await device(sn);
+  if (ws.readyState !== ws.OPEN) return; // closed while the device was fetched
   const cam = dev.camera?.();
   if (!cam?.live) throw new Error("this device has no live stream");
 
@@ -652,13 +686,31 @@ const MIME = {
   ".ico": "image/x-icon",
 };
 
+const CONTROL_PROPERTIES = new Set(["nightVision"]);
+
 function httpError(status, message) {
   return Object.assign(new Error(message), { status });
 }
 const errMsg = (e) => (e instanceof Error ? e.message : String(e));
 
+/**
+ * Host names this server answers to. Bound to loopback, only loopback names: otherwise a page on some other
+ * site could point its own name at 127.0.0.1 (DNS rebinding) and pass the same-origin check. Extra names (a
+ * tunnel or reverse proxy in front) go in ALLOWED_HOSTS, comma-separated.
+ */
+const LOOPBACK = HOST === "127.0.0.1" || HOST === "localhost" || HOST === "::1";
+const ALLOWED_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", ...String(process.env.ALLOWED_HOSTS ?? "").split(",").map((h) => h.trim().toLowerCase()).filter(Boolean)]);
+function hostAllowed(host) {
+  if (!LOOPBACK) return true; // listening beyond loopback on purpose (the startup warning says so)
+  const name = String(host ?? "").toLowerCase().replace(/:\d+$/, "");
+  return ALLOWED_HOSTS.has(name);
+}
+
 /** Reject cross-site requests (another tab's page can't drive this server through your browser). */
 function sameOrigin(req) {
+  if (!hostAllowed(req.headers.host)) return false;
+  // Browsers mark a subresource or fetch from another site; following a link here (a navigation) is fine.
+  if (req.headers["sec-fetch-site"] === "cross-site" && req.headers["sec-fetch-mode"] !== "navigate") return false;
   const origin = req.headers.origin;
   if (!origin) return true;
   try {
@@ -696,10 +748,12 @@ function serveFile(req, res, file, type) {
       return res.end();
     }
     res.writeHead(206, { ...headers, "content-range": `bytes ${start}-${end}/${size}`, "content-length": end - start + 1 });
-    return createReadStream(file, { start, end }).pipe(res);
+    // pipeline, not pipe: a seek aborts the request, and the file must be closed then (and a read error
+    // mustn't go unhandled).
+    return pipeline(createReadStream(file, { start, end }), res, () => {});
   }
   res.writeHead(200, { ...headers, "content-length": size });
-  return createReadStream(file).pipe(res);
+  return pipeline(createReadStream(file), res, () => {});
 }
 
 function json(res, status, value) {
@@ -708,7 +762,12 @@ function json(res, status, value) {
 }
 
 async function serveStatic(res, urlPath) {
-  const rel = urlPath === "/" ? "index.html" : decodeURIComponent(urlPath).replace(/^\/+/, "");
+  let rel;
+  try {
+    rel = urlPath === "/" ? "index.html" : decodeURIComponent(urlPath).replace(/^\/+/, "");
+  } catch {
+    throw httpError(400, "bad path");
+  }
   const file = path.resolve(PUBLIC, rel);
   if (!file.startsWith(PUBLIC + path.sep)) throw httpError(403, "forbidden");
   try {
@@ -721,9 +780,14 @@ async function serveStatic(res, urlPath) {
 }
 
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, "http://local");
-  const p = url.pathname;
+  let url, p = "?";
   try {
+    try {
+      url = new URL(req.url, "http://local"); // "//" and the like throw
+    } catch {
+      throw httpError(400, "bad request");
+    }
+    p = url.pathname;
     if (!sameOrigin(req)) throw httpError(403, "cross-origin request refused");
 
     if (p === "/api/auth" && req.method === "GET") return json(res, 200, publicAuth());
@@ -742,23 +806,12 @@ const server = http.createServer(async (req, res) => {
         await eufy.disconnect().catch(() => {});
       }
       eufy = null;
+      forgetAccount();
       auth = { status: "logged-out" };
+      broadcast({ type: "auth", auth: publicAuth() }); // other tabs go back to sign-in too
       return json(res, 200, auth);
     }
     if (p === "/api/devices" && req.method === "GET") return json(res, 200, await listDevices());
-
-    const insp = p.match(/^\/api\/devices\/([A-Za-z0-9_-]+)\/inspect$/);
-    if (insp && req.method === "GET") {
-      const client = requireClient();
-      const rec = (await client.getDevices()).find((d) => d.sn === insp[1]);
-      // Network-related fields of the raw cloud record only (it also holds keys we don't want to echo).
-      const network = Object.fromEntries(
-        Object.entries(rec?.raw ?? {}).filter(([k, v]) =>
-          /ip|mac|wifi|ssid|wan|lan|bridge|net|conn|parent|station|channel/i.test(k) && /^(string|number|boolean)$/.test(typeof v),
-        ),
-      );
-      return json(res, 200, { ...(await client.inspectDevice(insp[1])), network });
-    }
 
     const desc = p.match(/^\/api\/devices\/([A-Za-z0-9_-]+)\/describe$/);
     if (desc && req.method === "GET") {
@@ -766,20 +819,16 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { describe: dev.describe(), properties: dev.getProperties() });
     }
 
-    // Generic control: POST {property, value} → setProperty, or {capability, action, args} → dev.<cap>().<action>(...args)
+    // Settings the page changes: POST {property, value}. Only the ones it uses (it once took any property or
+    // any capability call, which a hostile page could have used to, say, unlock a door).
     const ctl = p.match(/^\/api\/devices\/([A-Za-z0-9_-]+)\/control$/);
     if (ctl && req.method === "POST") {
       const client = requireClient();
       const body = await readJson(req);
-      if (body.property) {
-        await client.setProperty(ctl[1], String(body.property), body.value);
-        return json(res, 200, { ok: true });
-      }
-      const dev = await device(ctl[1]);
-      const cap = dev[body.capability]?.();
-      const fn = cap?.[body.action];
-      if (typeof fn !== "function") throw httpError(400, `no action ${body.capability}.${body.action} on this device`);
-      return json(res, 200, { ok: true, result: (await fn.apply(cap, body.args ?? [])) ?? null });
+      if (!CONTROL_PROPERTIES.has(body.property)) throw httpError(400, "that setting can't be changed here");
+      if (!/^(string|number|boolean)$/.test(typeof body.value)) throw httpError(400, "bad value");
+      await client.setProperty(ctl[1], String(body.property), body.value);
+      return json(res, 200, { ok: true });
     }
 
     // A device's own facts for its details page: the cloud record (flattened, secrets out) and params.
@@ -860,7 +909,7 @@ const server = http.createServer(async (req, res) => {
     if (p === "/api/activity" && req.method === "GET") {
       const client = requireClient();
       const day = url.searchParams.get("date") ?? "";
-      const cams = (await client.getDevices()).filter((d) => d.deviceClass === "camera" && d.stationSn);
+      const cams = (await deviceList()).filter((d) => d.deviceClass === "camera" && d.stationSn);
       const lists = await Promise.allSettled(cams.map((d) => playback.events(d.sn, day)));
       const events = lists
         .flatMap((r, i) => (r.status === "fulfilled" ? r.value.map((e) => ({ sn: cams[i].sn, ...e })) : []))
@@ -882,7 +931,7 @@ const server = http.createServer(async (req, res) => {
       if (!/^\d{8}$/.test(before)) throw httpError(400, "before must be YYYY-MM-DD");
       const sn = url.searchParams.get("sn") || null;
       const type = url.searchParams.get("type") || null;
-      const cams = (await client.getDevices()).filter((d) => d.deviceClass === "camera" && d.stationSn && (!sn || d.sn === sn));
+      const cams = (await deviceList()).filter((d) => d.deviceClass === "camera" && d.stationSn && (!sn || d.sn === sn));
       const stations = [...new Set(cams.map((d) => d.stationSn))];
       const days = await Promise.all(stations.map((st) => playback.lastEventDay(st, cams.filter((d) => d.stationSn === st).map((d) => d.sn), before, type).catch((e) => (logger.warn("[playback] last-day:", errMsg(e)), null))));
       return json(res, 200, { day: days.filter(Boolean).sort().at(-1) ?? null });
@@ -904,16 +953,6 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { from, to, ranges });
     }
 
-    // Raw param changes seen for a device (newest last) — for identifying settings the SDK doesn't name.
-    const rawM = p.match(/^\/api\/devices\/([A-Za-z0-9_-]+)\/raw-changes$/);
-    if (rawM && req.method === "GET") {
-      await device(rawM[1]);
-      // Also diff the full param read (cloud record + whatever the device reported live).
-      const insp = await requireClient().inspectDevice(rawM[1]);
-      noteRawParams(rawM[1], Object.fromEntries((insp.params ?? []).map((x) => [String(x.paramType), x.value])), "read");
-      return json(res, 200, { changes: rawChanges.get(rawM[1]) ?? [], known: Object.fromEntries(rawParams.get(`${rawM[1]}|read`) ?? []) });
-    }
-
     // The picture of the camera's latest event, as the eufy app's device list shows it.
     const thumbM = p.match(/^\/api\/devices\/([A-Za-z0-9_-]+)\/thumb$/);
     if (thumbM && req.method === "GET") {
@@ -921,9 +960,6 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { "content-type": "image/jpeg", "cache-control": "no-store", ...(at ? { "x-event-time": at } : {}) });
       return res.end(jpeg);
     }
-
-    const rtspUrl = p.match(/^\/api\/devices\/([A-Za-z0-9_-]+)\/rtsp-url$/);
-    if (rtspUrl && req.method === "GET") return json(res, 200, { url: (await requireClient().reportedRtspUrl(rtspUrl[1])) ?? null });
 
     const snap = p.match(/^\/api\/devices\/([A-Za-z0-9_-]+)\/snapshot$/);
     if (snap && req.method === "GET") {
@@ -957,7 +993,13 @@ const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
 const eventSockets = new Set();
 
 server.on("upgrade", (req, socket, head) => {
-  const url = new URL(req.url, "http://local");
+  let url;
+  try {
+    url = new URL(req.url, "http://local");
+  } catch {
+    socket.destroy();
+    return;
+  }
   if (!sameOrigin(req) || !["/ws/events", "/ws/live", "/ws/playback"].includes(url.pathname)) {
     socket.destroy();
     return;
@@ -973,11 +1015,20 @@ server.on("upgrade", (req, socket, head) => {
     const sn = url.searchParams.get("sn") ?? "";
     if (url.pathname === "/ws/playback") {
       const t = Math.floor(Number(url.searchParams.get("t")));
+      // The page can send a seek / hold the moment the socket opens, before the stream below is ready to
+      // listen (it waits on the device list and the P2P connection): keep those and hand them over.
+      const early = [];
+      const keep = (m) => early.push(m);
+      ws.on("message", keep);
+      const takeEarly = () => {
+        ws.off("message", keep);
+        return early.splice(0);
+      };
       const run = async () => {
         if (!(t > 1e9 && t < Date.now() / 1000 + 60)) throw new Error("t must be a past unix-second time");
         const rec = await deviceRecord(sn);
         const channel = await deviceChannel(sn);
-        await streamContinuous({ client: requireClient(), rec, channel, beginSec: t, ws, message: frameMessage, send, log: console, speed: Number(url.searchParams.get("speed")) || 1, audio: url.searchParams.get("audio") === "1" });
+        await streamContinuous({ client: requireClient(), rec, channel, beginSec: t, ws, message: frameMessage, send, log: console, speed: Number(url.searchParams.get("speed")) || 1, audio: url.searchParams.get("audio") === "1", takeEarly });
       };
       run().catch((e) => {
         logger.warn(`[24/7 ${sn}]`, errMsg(e));
@@ -1019,6 +1070,11 @@ function jsonReplacer(_key, value) {
 
 // ---------------------------------------------------------------------------------------------
 
+// Can't listen (the port's taken…): say so and exit, rather than sit there running for nobody.
+server.on("error", (e) => {
+  console.error(`can't serve on ${HOST}:${PORT}: ${errMsg(e)}`);
+  process.exit(1);
+});
 server.listen(PORT, HOST, () => {
   console.log(`eufyx running at http://${HOST === "0.0.0.0" ? "localhost" : HOST}:${PORT}`);
   if (HOST !== "127.0.0.1" && HOST !== "localhost") {
@@ -1043,5 +1099,8 @@ async function shutdown() {
   await eufy?.disconnect().catch(() => {});
   process.exit(0);
 }
+// Backstop: one bad callback shouldn't take every viewer's video down with it.
+process.on("uncaughtException", (e) => logger.error("[uncaught]", e?.stack ?? errMsg(e)));
+process.on("unhandledRejection", (e) => logger.error("[unhandled]", e?.stack ?? errMsg(e)));
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);

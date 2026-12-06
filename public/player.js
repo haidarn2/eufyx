@@ -23,6 +23,13 @@ const NV_LABELS = { 0: "Off", 1: "Infrared", 2: "Spotlight", 3: "Infrared (alway
 /** Day data across player openings: "sn|day" → {events, ranges, at}. */
 const dayCache = new Map();
 
+/**
+ * Whether a cached day can be used as is: read after the day was over (plus 10 minutes for the HomeBase to close
+ * its last 24/7 file), it's final; read while it was still going on (the player opened yesterday, or just after
+ * midnight), only for a minute.
+ */
+const dayFresh = (hit, iso) => !!hit && (hit.at >= (dayStartOf(iso) + DAY + 600) * 1000 || Date.now() - hit.at < 60_000);
+
 // ---- crosshair ----------------------------------------------------------------------------------------
 
 export const CROSSHAIRS = [["RING", "Ring"], ["BRACKETS", "Brackets"], ["CROSS", "Cross"], ["RETICLE", "Scope"], ["OFF", "Off"]];
@@ -426,7 +433,7 @@ export class Player {
       this.maybeAutoplay();
       this.loadAdjacent();
     };
-    if (hit && (d !== todayIso() || Date.now() - hit.at < 60_000)) return done();
+    if (dayFresh(hit, d)) return done();
     this.loading = true;
     const stale = () => seq !== this.loadSeq || this.closed;
     Promise.allSettled([this.eventsOf(d), this.rangesOf(d)]).then(([ev, rg]) => {
@@ -452,10 +459,11 @@ export class Player {
     const d = this.day;
     const fetchDay = async (iso) => {
       const hit = dayCache.get(`${this.sn}|${iso}`);
-      if (hit && (iso !== todayIso() || Date.now() - hit.at < 60_000)) return { ranges: hit.ranges, events: hit.events };
-      const ranges = await this.rangesOf(iso).catch(() => []);
-      const events = await this.eventsOf(iso).catch(() => []);
-      if (iso !== todayIso()) dayCache.set(`${this.sn}|${iso}`, { ranges, events, at: Date.now() });
+      if (dayFresh(hit, iso)) return { ranges: hit.ranges, events: hit.events };
+      let ok = 0;
+      const ranges = await this.rangesOf(iso).then((v) => (ok++, v), () => []);
+      const events = await this.eventsOf(iso).then((v) => (ok++, v), () => []);
+      if (ok) dayCache.set(`${this.sn}|${iso}`, { ranges, events, at: Date.now() });
       return { ranges, events };
     };
     if (!this.prevDay) {
@@ -469,7 +477,8 @@ export class Player {
   }
 
   /** The timeline came to rest in the day before or after: that day becomes the one shown, playing from there. */
-  crossDay(sec) {
+  /** `follow`: 24/7 playback simply played past midnight: the day under it changes, the stream carries on. */
+  crossDay(sec, { follow = false } = {}) {
     const forward = sec >= DAY;
     const d = shiftDay(this.day, forward ? 1 : -1);
     if (d > todayIso()) return;
@@ -486,7 +495,7 @@ export class Player {
       this.prevDay = null;
       this.nextDay = cur;
     }
-    this.autoplay = { seekAt: at };
+    this.autoplay = follow ? null : { seekAt: at };
     this.loadDay({ prefill: adj, keepAdjacent: true });
   }
 
@@ -529,7 +538,8 @@ export class Player {
     } else if (this.ranges.length) this.seekTo(this.ranges[0][0]);
     // Clips start from the newest (what just happened), a 24/7 camera's day from its first event.
     else if (this.events.length) this.playClip(this.timelineView ? this.events[0] : this.events.at(-1));
-    else this.findLatestDay();
+    else if (this.isToday()) this.findLatestDay();
+    else this.message = "Nothing recorded on this day.";
   }
 
   /** A notification's recording isn't listed yet (the camera is still recording): look again a few times. */
@@ -712,6 +722,10 @@ export class Player {
   togglePlay() {
     if (this.tab === "live") return;
     if (this.mode == null) {
+      if (this.loading) {
+        this.autoplay ??= true; // plays once the day is in (a day's own autoplay wins)
+        return;
+      }
       if (this.resumeAt != null && this.covered(this.resumeAt)) return this.seekTo(this.resumeAt);
       this.autoplay = true;
       return this.maybeAutoplay();
@@ -1280,6 +1294,8 @@ export class Player {
   sync() {
     const el = this.el;
     const d = this.device;
+    // Played on past midnight: the next day is the one on screen now (its events, ranges and skips).
+    if (this.mode === "cont" && !this.target && !this.loading && this.playheadSec() >= DAY + 1) this.crossDay(this.playheadSec(), { follow: true });
     const live = this.tab === "live";
     const today = this.isToday();
     const nowMs = Date.now();
@@ -1803,7 +1819,8 @@ class PtzPanel {
     this.isOpen = false;
     this.moreOpen = false;
     this.presets = [];
-    this.zoomValue = 1;
+    // The camera doesn't report its zoom: remember the last level set here, so reopening the player shows it.
+    this.zoomValue = Number(prefs.get(`ptz-zoom:${this.sn}`, 1)) || 1;
     this.lockUntil = 0;
     this.state = null;
     this.bindZoom();
@@ -1929,6 +1946,7 @@ class PtzPanel {
     await this.act({ op: "preset", verb: "preview", id }, `Moving to preset ${id + 1}…`).catch(() => {});
     const z = Number(p?.zoom) || 1;
     this.zoomValue = z;
+    prefs.set(`ptz-zoom:${this.sn}`, z);
     this.syncZoom();
   }
 
@@ -1960,6 +1978,7 @@ class PtzPanel {
   setZoom(v) {
     v = Math.max(1, Math.min(8, Math.round(v)));
     this.zoomValue = v;
+    prefs.set(`ptz-zoom:${this.sn}`, v);
     this.syncZoom();
     clearTimeout(this.zoomTimer);
     this.zoomTimer = setTimeout(() => this.act({ op: "zoom", value: v }).catch(() => {}), 150);
@@ -2047,6 +2066,7 @@ class PtzPanel {
   }
 
   render() {
+    this.stopRepeat(); // the held arrow is about to be replaced: its pointerup may never come
     const box = this.box;
     if (!this.isOpen) {
       box.className = "pl-ptz closed";

@@ -53,10 +53,14 @@ export function eventsPage() {
     try {
       const r = await api(`/api/activity?date=${compactDay(d.day)}`);
       if (gen !== st.generation) return;
+      // A quiet refresh that found nothing new leaves the rows (and their pictures) alone.
+      const same = quiet && !d.error && d.events && sameEvents(d.events, r.events);
       d.events = r.events;
       d.error = null;
+      if (same) return;
     } catch (e) {
       if (gen !== st.generation) return;
+      if (quiet && d.events) return; // keep what's shown; the next refresh tries again
       d.error = e.message;
     } finally {
       d.loading = false;
@@ -68,6 +72,7 @@ export function eventsPage() {
   function startFeed(day) {
     st.generation++;
     st.start = day > todayIso() ? todayIso() : day;
+    st.followToday = st.start === todayIso(); // a feed opened on today moves on to the new day after midnight
     st.days = [{ day: st.start, events: null, error: null, loading: false }];
     st.resumeAt = 0;
     st.jumping = false;
@@ -308,18 +313,30 @@ export function eventsPage() {
     }
   });
   dateInput.addEventListener("change", () => dateInput.value && goTo(dateInput.value));
-  refreshBtn.addEventListener("click", () => startFeed(st.start === todayIso() ? todayIso() : st.start));
+  refreshBtn.addEventListener("click", () => startFeed(st.followToday ? todayIso() : st.start));
 
+  /** Today's events again; a feed that was on today and is now on yesterday (midnight passed) starts on the new day. */
+  function refreshToday({ atTop = true } = {}) {
+    if (st.followToday && st.start !== todayIso()) {
+      if (atTop) startFeed(todayIso());
+    } else if (st.days[0]?.day === todayIso() && st.days[0].events) loadDay(0, { quiet: true });
+  }
+
+  // Device updates come every couple of minutes and with every push: rebuild the rows only when a name the rows
+  // show changed (and only while the page is shown; show() renders anyway).
+  let namesKey = "";
   subscribe((kind) => {
-    if (kind === "devices") {
-      renderFilters();
-      if (st.days.some((d) => d.events)) render();
-    }
+    if (kind !== "devices") return;
+    renderFilters();
+    const key = store.devices.map((d) => `${d.sn}=${d.name}`).join("|");
+    if (key === namesKey) return;
+    namesKey = key;
+    if (visible && st.days.some((d) => d.events)) render();
   });
 
   // Today, while shown: new events appear as they're recorded.
   setInterval(() => {
-    if (visible && !document.hidden && st.days[0]?.day === todayIso() && st.days[0].events) loadDay(0, { quiet: true });
+    if (visible && !document.hidden) refreshToday({ atTop: !scroller || scroller.scrollTop < 40 });
   }, 60_000);
 
   renderFilters();
@@ -351,7 +368,7 @@ export function eventsPage() {
       else {
         render();
         if (day) scrollToDay(day);
-        else if (st.days[0]?.day === todayIso() && st.days[0].events) loadDay(0, { quiet: true });
+        else refreshToday();
       }
     },
     hide() {
@@ -360,11 +377,16 @@ export function eventsPage() {
     /** A new event just came in: today's list again shortly (the HomeBase lists it once it's recorded). */
     refreshSoon() {
       clearTimeout(this.soon);
-      this.soon = setTimeout(() => {
-        if (st.days[0]?.day === todayIso() && st.days[0].events) loadDay(0, { quiet: true });
-      }, 45_000);
+      this.soon = setTimeout(() => visible && refreshToday({ atTop: !scroller || scroller.scrollTop < 40 }), 45_000);
     },
   };
+}
+
+/** Same events, same order (ids; an event still recording changes its end, so that counts too). */
+function sameEvents(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i].id !== b[i].id || a[i].sn !== b[i].sn || a[i].end !== b[i].end) return false;
+  return true;
 }
 
 const lower = (s) => (s === "Today" || s === "Yesterday" ? s.toLowerCase() : s);
