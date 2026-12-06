@@ -54,16 +54,19 @@ video gaps). The HomeBase↔PC leg is wired and clean (<1 ms). `GET /api/devices
 device's raw params plus its network fields (SSID, IP, Wi-Fi RSSI).
 ### Pan/tilt/zoom (S4 and other `ptz` cameras)
 
-The player shows a PTZ bar under the video for cameras with the `ptz` capability:
+On a camera with the `ptz` capability the player has a joystick button inside the picture's bottom-right
+corner (folded by default). It opens a see-through pad:
 
-- **Pan/tilt pad**: one step per click (hold to repeat). The arrow keys work too. Shift makes a ⅓-size step,
-  and steps shrink as you zoom in (the camera divides its turn by the `zoom` value sent with the move).
-  ⌂ / `H` returns to the home preset.
-- **Zoom** 1–8× (`+`/`-`), **turn speed** Slow/Mid/Fast (param 6015).
-- **Presets**: thumbnails of the saved slots (the PTZ half of the stacked image). Click one to move there,
-  save the current view into the next free slot, set home, or delete (two clicks).
-- **Bullseye (go anywhere)**: on dual-lens cameras, with **both lenses** shown, a target sits on the wide (bullet) lens. Drag it onto
-  something, or just click the wide view, and the PTZ turns to that spot. This is the eufy app's
+- **Pan/tilt pad**: one step per click (hold to repeat; the arrow keys work while the pad is open). Shift makes
+  a ⅓-size step, and steps shrink as you zoom in (the camera divides its turn by the `zoom` value sent with
+  the move). ⌂ / `H` goes to the home preset.
+- **Presets 1–4**: click to move there (`preview`), press and hold to save the current view into that slot
+  (a check shows once the camera has it).
+- **More**: zoom 1–8× (`+`/`-`), turn speed Slow/Mid/Fast (param 6015), the tracking switches, calibration,
+  and the saved views as pictures (set home, delete with two clicks).
+- **Aim crosshair (go anywhere)**: on dual-lens cameras a crosshair (Ring / Brackets / Cross / Scope / Off, in
+  the player menu and Settings) sits on the wide (bullet) lens. Drag it onto something and let go (or press and
+  hold on the wide view), and the PTZ turns to that spot. Controls it passes over fade out. This is the eufy app's
   bullet→PTZ bullseye: SET_PAYLOAD (1350) sub-command 6475 `{func:1, id:0, x, y, w:0, h:0, camera_id:0}`,
   with x/y 0–1 of the wide image (from eufy's T8172 plugin; `func` 1 = go, found on hardware). It works
   without the app's bullet/PTZ linkage switch. The camera's own mapping misses: at 1× the target lands
@@ -71,8 +74,8 @@ The player shows a PTZ bar under the video for cameras with the `ptz` capability
   the measured miss (`correctAim`, a per-height table measured on this S4); afterwards it lands within
   ~2% at 1× and stays centred at 4×. Targets at the horizon (top ~third of the wide view) are above the
   PTZ's tilt limit and can't be centred; they sit in the upper part of the PTZ view.
-- **Lens view**: the S4 streams both sensors stacked in one frame (bullet on top, PTZ below). The header
-  picker shows both, the wide lens only or the PTZ only, remembered per camera.
+- **Lens view**: the S4 streams both sensors stacked in one frame (bullet on top, PTZ below). The player menu
+  shows both, the wide lens only or the PTZ only, remembered per camera.
 
 S4 gotchas, found on hardware:
 - **Never send preset `goto`.** Its frame is byte-identical to save, and the S4 *overwrites* the slot with
@@ -98,38 +101,29 @@ Tracking switches and calibration (from eufy's T8172 plugin):
 
 ### Playback (24/7 and event recordings on the HomeBase)
 
-The player's **Playback** tab is a transport bar, a day timeline and the day's events:
-- **Timeline** (`public/timeline.js`, canvas). The tinted band with a line along its foot is 24/7 footage,
-  blue marks are events, and later today is hatched. Scroll or pinch to zoom (it glides). Swipe or drag to
-  pan, and a fling keeps moving. Click anywhere to play from that moment; an event plays from 2 s before
-  it. **Drag the playhead to scrub**: the picture follows the drag and playback resumes where you let go.
-  Zoom presets are 24h / 6h / 1h / 10m. All times use a 12-hour clock.
-- **Transport**: play/pause (Space), back/forward 10 s (← / →, Shift for 1 min), speed 1× 2× 4× 8× 16×
-  ([ / ]), sound (M). The clock shows the recorded time of the frame on screen.
-- Each camera card has **Live** and **Playback** buttons on hover.
-- Sound is on by default. One header button (or M) mutes Live and Playback alike.
-- Entering Playback opens **today and starts playing from 12 AM** (the first 24/7 footage after midnight; cameras without 24/7 play the first event). Clicking anything first takes over.
-- **Days**: ‹ › and the date button. Each day's data is cached, so going back to one is instant. Today
-  refreshes every minute.
-- **Event types**: each event is tagged person (blue), vehicle (violet), pet (green) or plain motion (grey).
-  The tags come from the HomeBase's AI crops (`record_crop_picture_info.detection_type`, a bit flag:
-  1 = face, 2 = person, 4 = vehicle, 8 = pet). Timeline marks take the colour and show the icon once you
-  zoom in. The footer legend shows per-type counts, and clicking a type hides or shows it. Chips show
-  each event's type icons.
-- **Event chips** jump to each event. The chip of the event under the playhead lights up.
-- **Cameras that are off** (`enabled: false`, e.g. Garage and Side) get an "Off" badge, and clicking them
-  opens Playback directly. If Live reports the camera is disabled, the player switches to Playback. With
-  nothing recorded today, autoplay opens the most recent day with recordings (up to two weeks back) at its
-  latest event.
-- Cameras without 24/7 play events as clips, and **Auto-play next** runs through the day.
-- **Zoom into the picture** (live and playback): scroll over the video to zoom around the pointer (up to 8×),
-  drag to pan, double-click or press 0 to reset. On the S4 the bullseye still aims correctly while zoomed,
-  and a pan never aims the PTZ.
-- The player always fits the window. Fullscreen covers the whole player, and the header and controls float
-  over the picture while the pointer is near them.
+Live and the recordings are **one view** (`public/player.js`, a port of the Android app's player):
+- **Timeline** (`public/timeline.js`, canvas): the playhead is fixed in the middle and the day moves under it.
+  Its right end today is **live** (a red line with a dot); the stretch the HomeBase hasn't saved yet (24/7 is
+  saved in ~5-minute files) is striped and labelled "Still being saved", and coming to rest there goes live.
+  Drag (with fling) or wheel to move through time, ctrl-wheel or pinch to zoom, click to jump. One seek goes
+  out when it comes to rest (or when a drag holds still). The days either side scroll in, with a divider and
+  the day's name at midnight; resting there switches day. Events are coloured by type (person blue, vehicle
+  violet, pet green, motion grey).
+- **LIVE** pill when live; behind it, "N min behind · Go live". Playback that catches up with what's saved
+  carries on into a newly saved file, else goes live. Switching keeps the old picture until the new one has one.
+- **Transport** (while behind live): previous event · play/pause · next event, speed 1–16× for 24/7. Double-click
+  (or double-tap) either side of the picture skips 10 s, more clicks add up; ← / → do the same (Shift: 1 min),
+  Space plays/pauses, L goes live, M mutes, F fullscreen, [ / ] speed, 0 resets the picture zoom.
+- **Cameras without 24/7** play events as clips: while live the timeline isn't scrubbable (click an event); while
+  a clip plays, scrubbing snaps to the clip under the playhead or the next one; when one ends: Next / Loop / Stop
+  (player menu). Their clips list beside the picture (or under it on narrow screens); a 24/7 camera's events list
+  beside it on wide screens.
+- The header has the camera's name, a Local/Remote badge (opens the stream numbers: data rate, buffer, fps,
+  stalls, sound), Events (this camera's events), sound, fullscreen and a menu (lens, speed, crosshair, night
+  vision, live mode low latency / compatible, sound, clip end).
+- Opening a camera that's off shows its recordings; with nothing recorded today it opens the most recent day
+  with recordings. Scroll over the picture to zoom into it (drag to pan).
 - Live view reconnects by itself (up to 5 times a minute) when the camera drops the stream.
-- The lens-view picker applies to recordings too. The live stream stops while you're in Playback, so the
-  two don't compete for the camera's Wi-Fi.
 
 How it works (`lib/playback.mjs`):
 - **List**: the station's event album query, which is what the eufy app's event list uses: a
