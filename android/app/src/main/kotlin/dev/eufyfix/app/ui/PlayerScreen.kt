@@ -136,6 +136,11 @@ fun PlayerScreen(
         val shownH = if (st.width > 0 && st.height > st.width * 0.9f && ctl.lens != "both") st.height / 2f else st.height.toFloat()
         val aspect = if (st.width > 0 && st.height > 0) (shownH / st.width).coerceIn(0.4f, 1.2f) else 9f / 16f
         val videoH = minOf(boxW * aspect, boxH - headerH - minPanel)
+        // The picture is fitted and centred: what's left under it. When that holds the playback strip with its
+        // transport on a row of its own (~170 dp), use it, so the timeline gets the full width without covering the
+        // picture (e.g. the S4's two lenses stacked in portrait).
+        val pictureH = if (st.width > 0 && st.height > 0) minOf(boxH, boxW * (shownH / st.width)) else boxW * 9f / 16f
+        val roomyStrip = (boxH - pictureH) / 2 >= 170.dp
 
         Row(Modifier.fillMaxSize()) {
             Box(Modifier.weight(1f).fillMaxHeight()) {
@@ -216,15 +221,37 @@ fun PlayerScreen(
                                 )
                             }
                         }
-                        // Transport inline with the timeline: compact, always there.
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            SmallIcon(Ic.left, "Back 10 s") { ctl.skip(-10) }
-                            Box(Modifier.size(38.dp).clip(CircleShape).background(Color.White).clickable { ctl.togglePlay() }, contentAlignment = Alignment.Center) {
-                                Icon(if (ctl.paused || ctl.mode == null) Ic.play else Ic.pause, "Play or pause", tint = Color(0xFF111111), modifier = Modifier.size(18.dp))
+                        if (roomyStrip) {
+                            // Dead space under the picture (portrait): transport centred on its own row, the timeline
+                            // the full width under it.
+                            Row(
+                                Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 2.dp),
+                                horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                SmallIcon(Ic.prevClip, "Previous event", small = true) { ctl.nextEvent(false) }
+                                Spacer(Modifier.width(14.dp))
+                                SkipButton(-10) { ctl.skip(-10) }
+                                Spacer(Modifier.width(14.dp))
+                                Box(Modifier.size(46.dp).clip(CircleShape).background(Color.White).clickable { ctl.togglePlay() }, contentAlignment = Alignment.Center) {
+                                    Icon(if (ctl.paused || ctl.mode == null) Ic.play else Ic.pause, "Play or pause", tint = Color(0xFF111111), modifier = Modifier.size(20.dp))
+                                }
+                                Spacer(Modifier.width(14.dp))
+                                SkipButton(10) { ctl.skip(10) }
+                                Spacer(Modifier.width(14.dp))
+                                SmallIcon(Ic.nextClip, "Next event", small = true) { ctl.nextEvent(true) }
                             }
-                            SmallIcon(Ic.right, "Forward 10 s") { ctl.skip(10) }
-                            Spacer(Modifier.width(4.dp))
-                            Box(Modifier.weight(1f)) { ThinTimeline(ctl, st, onTouch = {}) }
+                            ThinTimeline(ctl, st, onTouch = {})
+                        } else {
+                            // Transport inline with the timeline: compact, always there.
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                SmallIcon(Ic.left, "Back 10 s") { ctl.skip(-10) }
+                                Box(Modifier.size(38.dp).clip(CircleShape).background(Color.White).clickable { ctl.togglePlay() }, contentAlignment = Alignment.Center) {
+                                    Icon(if (ctl.paused || ctl.mode == null) Ic.play else Ic.pause, "Play or pause", tint = Color(0xFF111111), modifier = Modifier.size(18.dp))
+                                }
+                                SmallIcon(Ic.right, "Forward 10 s") { ctl.skip(10) }
+                                Spacer(Modifier.width(4.dp))
+                                Box(Modifier.weight(1f)) { ThinTimeline(ctl, st, onTouch = {}) }
+                            }
                         }
                     }
                 }
@@ -428,6 +455,18 @@ private fun Graph(label: String, value: String, data: FloatArray, count: Int, co
             drawPath(fill, color.copy(alpha = 0.18f))
             drawPath(path, color, style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.5.dp.toPx()))
         }
+    }
+}
+
+/** A skip button: a curved arrow with the seconds in it, like a media app's. */
+@Composable
+private fun SkipButton(seconds: Int, onClick: () -> Unit) {
+    Box(Modifier.size(40.dp).clip(CircleShape).clickable(onClick = onClick), contentAlignment = Alignment.Center) {
+        Icon(
+            Ic.replay, if (seconds < 0) "Back ${-seconds} s" else "Forward $seconds s", tint = Color.White,
+            modifier = Modifier.size(26.dp).graphicsLayer { if (seconds > 0) scaleX = -1f },
+        )
+        Text("${kotlin.math.abs(seconds)}", color = Color.White, fontSize = 8.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 1.dp))
     }
 }
 
