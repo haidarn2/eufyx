@@ -56,6 +56,8 @@ internal class LiveStream(
         const val SWITCH_CMD = 6202
         /** How long to wait for the stacked picture after asking for it before showing whatever comes. */
         const val BOTH_WAIT_MS = 2_000L
+        /** How long PTZ / picture-in-picture wait out recording keyframes before showing whatever comes. */
+        const val PIP_WAIT_MS = 3_000L
     }
 
     /** BOTH: the 6202 is due at the next video unit (after each start). */
@@ -63,6 +65,13 @@ internal class LiveStream(
     /** BOTH: output held until a stacked keyframe after the switch; `switchSentAt` 0 = not asked yet. */
     @Volatile private var bothGate = lens == Lens.BOTH
     private var switchSentAt = 0L
+    /**
+     * PTZ and picture-in-picture: a start can open with a keyframe of the recording stream (both lenses stacked, or the
+     * wide lens at 3840×2160): the wrong picture for these (PTZ: only the latter). Held back until a live-sized one-lens keyframe,
+     * [PIP_WAIT_MS] at most; `pipGateSince` = the start. (Wide needs none: a stacked frame is cropped to its top.)
+     */
+    @Volatile private var pipGate = false
+    private var pipGateSince = 0L
     private val ecc = Crypto.generateEc()
     private val decoder = VideoFrameDecoder(ecc.privateKey)
     private var rsa: Crypto.RsaPair? = null
@@ -75,7 +84,7 @@ internal class LiveStream(
     private var params: AnnexB.ParamSets? = null
     /** The latest keyframe's picture size from its SPS (null: none parsed yet). */
     private var spsSize: Pair<Int, Int>? = null
-    /** Units held back waiting for the stacked picture (BOTH). */
+    /** Units held back waiting for the picture asked for (BOTH, PTZ, PiP). */
     var gatedUnits = 0L
         private set
     private var codec: VideoCodec = VideoCodec.H264
@@ -150,6 +159,7 @@ internal class LiveStream(
             switchDue = true
             synchronized(this) { bothGate = true; switchSentAt = 0L }
         }
+        if (lens == Lens.PTZ || lens == Lens.PIP_WIDE || lens == Lens.PIP_PTZ) synchronized(this) { pipGate = true; pipGateSince = System.currentTimeMillis() }
         if (!session.sendMediaPayloadLevel2(Cmd.START_REALTIME_MEDIA, channel, payload)) log("[live ch$channel] start not sent (no level-2 key)")
         else if (lens != null && lastLoggedLens != lens) { lastLoggedLens = lens; log("[live ch$channel] lens ${lens.id}") }
     }
@@ -162,6 +172,19 @@ internal class LiveStream(
         val ok = session.sendControlLevel2(SWITCH_CMD, channel, linkedMapOf("camera_id" to 0, "channel_id" to channel, "msgType" to 16), mValue3 = 0)
         synchronized(this) { switchSentAt = System.currentTimeMillis() }
         log("[live ch$channel] both lenses asked for (6202)${if (ok) "" else ": not sent"} at +${System.currentTimeMillis() - startedAt} ms")
+    }
+
+    /** PTZ / PiP: whether this unit opens (or is past) the gate: the first live-sized one-lens keyframe (or any after the wait). */
+    private fun passesPipGate(keyframe: Boolean, w: Int, h: Int): Boolean = synchronized(this) {
+        if (!pipGate) return true
+        if (!keyframe) return false
+        val waited = System.currentTimeMillis() - pipGateSince
+        // (PTZ can show a stacked one: it is cropped to its bottom lens, the PTZ.)
+        val recording = if (stacked(w, h)) lens != Lens.PTZ else w > 1920
+        if (recording && waited < PIP_WAIT_MS) return false
+        pipGate = false
+        if (recording) log("[live ch$channel] ${lens?.id}: still ${w}x$h after $waited ms, showing it")
+        return true
     }
 
     /** BOTH: whether this unit opens (or is past) the gate; logs how it opened. */
@@ -235,7 +258,10 @@ internal class LiveStream(
             }
         }
         val u = assembler.push(f.raw) { annexbOf(it, f.signCode) } ?: return
-        if (switchDue) sendSwitch()
+        // BOTH: the unit that asks for both lenses is from before the switch (often the recording's stacked keyframe,
+        // followed by one-lens frames): never shown, so the gate opens on a stacked keyframe that comes after it.
+        val switchUnit = switchDue
+        if (switchUnit) sendSwitch()
         if (awaitingKeyframe) {
             if (!u.keyframe) return
             awaitingKeyframe = false
@@ -256,7 +282,7 @@ internal class LiveStream(
         var h = spsSize?.second ?: u.height
         if (w <= 0 || h <= 0) { w = u.width; h = u.height }
         flowing = true
-        if (!passesBothGate(u.keyframe, w, h)) { gatedUnits++; return }
+        if (switchUnit || !passesBothGate(u.keyframe, w, h) || !passesPipGate(u.keyframe, w, h)) { gatedUnits++; return }
         width = w; height = h
         if (firstFrameMs == null) {
             firstFrameMs = System.currentTimeMillis() - startedAt
@@ -294,7 +320,7 @@ internal class LiveStream(
         val c = Audio.codecOf(frame) ?: return
         val body = if (Audio.isSealed(frame) && decoder.mediaKey != null) decoder.openAudio(frame) else if (frame.size > Audio.HEADER) frame.copyOfRange(Audio.HEADER, frame.size) else null
         if (body == null || body.isEmpty()) return
-        if (params == null || bothGate) return
+        if (params == null || bothGate || pipGate) return
         audioFrames++
         sink.onAudio(if (lastVideoTs > 0) lastVideoTs else System.currentTimeMillis(), body, c)
     }
@@ -309,7 +335,7 @@ internal class LiveStream(
         try {
             if (session.isConnected) session.sendMediaPayloadLevel2(Cmd.STOP_REALTIME_MEDIA, channel, emptyMap<String, Any>())
         } catch (_: Exception) {}
-        log("[live ch$channel] stopped: ${videoUnits} video${if (gatedUnits > 0) " (+$gatedUnits held for the stacked picture)" else ""}, ${audioFrames} audio, first frame ${firstFrameMs} ms${error?.let { ", error: ${it.message}" } ?: ""}")
+        log("[live ch$channel] stopped: ${videoUnits} video${if (gatedUnits > 0) " (+$gatedUnits held back for the lens asked for)" else ""}, ${audioFrames} audio, first frame ${firstFrameMs} ms${error?.let { ", error: ${it.message}" } ?: ""}")
         if (notify) try { sink.onEnd(error) } catch (_: Exception) {}
         onStopped()
     }
