@@ -10,7 +10,7 @@
 //!     pub fn new(store: Arc<dyn SessionStore>, remote_keys: Option<Arc<dyn SessionStore>>, log: Log) -> Backend;
 //!     pub fn logged_in(&self) -> bool;
 //!     pub async fn devices(&self, refresh: bool) -> Result<Vec<Device>>;
-//!     pub fn live(&self, sn: &str, sink: Arc<dyn MediaSink>, audio: bool) -> Box<dyn StreamHandle>;
+//!     pub fn live(&self, sn: &str, sink: Arc<dyn MediaSink>, audio: bool, lens: Lens) -> Box<dyn StreamHandle>; // lens: S4 only
 //!     pub fn playback(&self, sn: &str, begin_sec: i64, sink: Arc<dyn MediaSink>, speed: i32, audio: bool) -> Box<dyn StreamHandle>;
 //!     pub fn event_playback(&self, sn: &str, event_id: &str, sink: Arc<dyn MediaSink>) -> Box<dyn StreamHandle>;
 //!     pub async fn continuous_ranges(&self, sn: &str, from_sec: i64, to_sec: i64) -> Result<Vec<Range>>;

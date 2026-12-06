@@ -58,7 +58,7 @@ impl Settings {
     pub fn muted(&self) -> bool { self.v.get("muted").and_then(Value::as_bool).unwrap_or(true) }
     pub fn set_muted(&mut self, v: bool) { self.set("muted", json!(v)) }
 
-    /// "both" | "wide" | "ptz" for a dual-lens camera.
+    /// "both" | "wide" | "ptz" | "pip" | "pipptz" for a dual-lens camera (`eufy_core::Lens` ids; PiP is live only).
     pub fn lens(&self, sn: &str) -> String { self.map_get("lens", sn).and_then(Value::as_str).unwrap_or("both").to_string() }
     pub fn set_lens(&mut self, sn: &str, v: &str) { self.map_set("lens", sn, json!(v)) }
 

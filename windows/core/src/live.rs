@@ -4,12 +4,21 @@
 //! fresh P-256 public point (X‖Y hex, "IOS"), or, if the station answers with plaintext keyframes, a 1024-bit RSA
 //! modulus ("Android") on the next start. It is re-sent every 3 s until video flows, then only after 6 s of silence.
 //! Stop: 1350/1004. Frames are delivered to the sink on the session's pump thread.
+//!
+//! S4 (T8172) lenses (research/probes-2.md §1): the start carries the lens fields of [`lens_fields`] (one lens, or
+//! picture-in-picture). Both lenses have no start fields that work on this firmware, and the camera's last lens
+//! choice is sticky, so "both" is the plain start followed, at the first video of that start, by 1350/6202
+//! `{camera_id:0, channel_id, msgType:16}` on the same session (both lenses within ~0.35 s; the first ~2 s may be
+//! 2688×3040). The unit that answered the start isn't shown (it is the sticky lens, or the recording's 2688×3040 keyframe
+//! with the sticky lens behind it); then nothing until a stacked keyframe (or 2 s), so the picture doesn't flip from one
+//! lens to two and back. The PTZ lens and picture-in-picture likewise wait (≤ 3 s) past a leading recording keyframe. Frame sizes come from each
+//! keyframe's own SPS.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::api::{MediaSink, VideoCodec};
+use crate::api::{Lens, MediaSink, VideoCodec};
 use crate::bytes::now_ms;
 use crate::crypto::{self, EcPair, RsaPair};
 use crate::json as j;
@@ -20,6 +29,47 @@ use crate::Log;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Opened { Plain, Ecc, Rsa }
+
+/// The camera models whose live start takes lens fields (the S4).
+pub(crate) fn is_dual_lens_model(model: &str) -> bool { model.starts_with("T8172") }
+
+/// The 1350/1003 start fields that pick an S4 picture (merged over the plain start; measured in probes-2.md §1).
+pub(crate) fn lens_fields(lens: Lens) -> serde_json::Map<String, serde_json::Value> {
+    let v = match lens {
+        Lens::Both => j::json!({}),
+        Lens::Wide => j::json!({"camera_type": 0, "stitch_mode": 1, "chn_list": [{"sensor": 0, "cameraType": 0}]}),
+        Lens::Ptz => j::json!({"camera_type": 1, "stitch_mode": 1, "chn_list": [{"sensor": 1, "cameraType": 1}]}),
+        Lens::PipWide => j::json!({"stitch_mode": 7, "station_video_type": 2, "chn_list": [], "pip_cord": {"x1": 650, "y1": 650, "x2": 1000, "y2": 1000}}),
+        Lens::PipPtz => j::json!({"stitch_mode": 7, "station_video_type": 0, "chn_list": []}),
+    };
+    match v { serde_json::Value::Object(m) => m, _ => unreachable!() }
+}
+
+/// The whole start payload (`lens` None: a camera without lenses, today's payload exactly).
+pub(crate) fn start_payload(os: &str, account_id: &str, key: &str, lens: Option<Lens>) -> serde_json::Value {
+    let mut p = j::json!({"ClientOS": os, "accountId": account_id, "camera_type": 0, "entrytype": 0, "key": key, "streamtype": 2});
+    if let (Some(l), serde_json::Value::Object(m)) = (lens, &mut p) { m.extend(lens_fields(l)); }
+    p
+}
+
+/// Both lenses stacked (wide over PTZ): a frame clearly taller than wide.
+pub(crate) fn stacked(w: i32, h: i32) -> bool { w > 0 && h as f32 > w as f32 * 0.9 }
+
+#[derive(Debug, PartialEq)]
+enum Gate { Hold, Open, Late }
+
+/// The layout gate on one unit: (deadline, stacked wanted). Opens on a keyframe of the layout wanted (stacked, or
+/// a live-sized single picture: not a 2688×3040 / 3840×2160 recording keyframe), or on any keyframe once the
+/// deadline has passed; holds everything else.
+fn gate_verdict(g: (Instant, bool), keyframe: bool, w: i32, h: i32, now: Instant) -> Gate {
+    let wanted = if g.1 { stacked(w, h) } else { !stacked(w, h) && w <= 1920 };
+    if !keyframe { Gate::Hold } else if wanted { Gate::Open } else if now >= g.0 { Gate::Late } else { Gate::Hold }
+}
+
+/// How long after the 6202 the "both" stream waits for a stacked keyframe before showing whatever comes.
+const BOTH_WAIT: Duration = Duration::from_secs(2);
+/// How long after a PTZ / picture-in-picture start a recording keyframe is held back.
+const ONE_WAIT: Duration = Duration::from_secs(3);
 
 struct State {
     decoder: VideoFrameDecoder,
@@ -45,6 +95,12 @@ struct State {
     last_video_ts: i64,
     max_piece: usize,
     guards: Vec<ListenerGuard>,
+    /// The size in the latest keyframe's SPS (P-frames inherit it).
+    sps_size: Option<(i32, i32)>,
+    /// "Both": a start went out and its first video hasn't come yet (then the 6202 is sent).
+    want_6202: bool,
+    /// Showing nothing until a keyframe of the layout asked for (deadline, stacked wanted), or the deadline passes.
+    shape_gate: Option<(Instant, bool)>,
 }
 
 pub(crate) struct LiveStream {
@@ -52,6 +108,8 @@ pub(crate) struct LiveStream {
     channel: u8,
     sink: Arc<dyn MediaSink>,
     pub audio: AtomicBool,
+    /// S4 only (None: any other camera, today's start).
+    lens: Option<Lens>,
     log: Log,
     on_stopped: Box<dyn Fn() + Send + Sync>,
     ecc_public_hex: String,
@@ -65,12 +123,13 @@ pub(crate) struct LiveStream {
 enum Out { Video(VideoCodec, bool, i64, u32, u32, Vec<u8>), Audio(i64, Vec<u8>, crate::api::AudioCodec) }
 
 impl LiveStream {
-    pub fn start(session: Arc<P2PSession>, channel: u8, sink: Arc<dyn MediaSink>, audio: bool, log: Log, rt: tokio::runtime::Handle, on_stopped: Box<dyn Fn() + Send + Sync>) -> Arc<LiveStream> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn start(session: Arc<P2PSession>, channel: u8, sink: Arc<dyn MediaSink>, audio: bool, lens: Option<Lens>, log: Log, rt: tokio::runtime::Handle, on_stopped: Box<dyn Fn() + Send + Sync>) -> Arc<LiveStream> {
         let ecc = EcPair::generate();
         let ecc_public_hex = crate::bytes::hex(&ecc.public_uncompressed()[1..65]);
         let now = Instant::now();
         let ls = Arc::new(LiveStream {
-            session: session.clone(), channel, sink, audio: AtomicBool::new(audio), log, on_stopped, ecc_public_hex,
+            session: session.clone(), channel, sink, audio: AtomicBool::new(audio), lens, log, on_stopped, ecc_public_hex,
             stopped: AtomicBool::new(false), started: now, rt: rt.clone(),
             st: Mutex::new(State {
                 decoder: VideoFrameDecoder::new(ecc.secret),
@@ -80,6 +139,7 @@ impl LiveStream {
                 awaiting_keyframe: false, params: ParamKeeper::default(), width: 0, height: 0,
                 last_media_at: now, flowing: false, last_start_at: now, awaiting_since: now, first_frame_ms: None, first_piece_ms: None,
                 video_units: 0, audio_frames: 0, clock_base: None, last_video_ts: 0, max_piece: 0, guards: Vec::new(),
+                sps_size: None, want_6202: false, shape_gate: None,
             }),
         });
         let w = Arc::downgrade(&ls);
@@ -132,11 +192,18 @@ impl LiveStream {
         let (key, os) = {
             let mut st = self.st.lock().unwrap();
             st.last_start_at = Instant::now();
-            if !st.start_rsa { (self.ecc_public_hex.clone(), "IOS") }
+            let ko = if !st.start_rsa { (self.ecc_public_hex.clone(), "IOS") }
             else if let Some(r) = &st.rsa { (r.modulus_hex.clone(), "Android") }
-            else { return; } // the RSA key is still being made; sent once it's ready
+            else { return; }; // the RSA key is still being made; sent once it's ready
+            // "Both": each start (a re-assert too) may fall back to the camera's sticky lens: switch again after it.
+            if self.lens == Some(Lens::Both) { st.want_6202 = true; }
+            // A start can open with a recording keyframe (2688×3040 both lenses, or 3840×2160 wide): for the PTZ lens
+            // or a picture-in-picture that's the wrong picture, so wait for the live one (the wide lens is right
+            // either way: a stacked frame is cropped to its top).
+            if matches!(self.lens, Some(Lens::Ptz | Lens::PipWide | Lens::PipPtz)) { st.shape_gate = Some((Instant::now() + ONE_WAIT, false)); }
+            ko
         };
-        let payload = j::json!({"ClientOS": os, "accountId": self.session.admin_user_id, "camera_type": 0, "entrytype": 0, "key": key, "streamtype": 2});
+        let payload = start_payload(os, &self.session.admin_user_id, &key, self.lens);
         if !self.session.send_media_payload_level2(cmd::START_REALTIME_MEDIA, self.channel, payload) {
             (self.log)(&format!("[live ch{}] start not sent (no level-2 key)", self.channel));
         }
@@ -213,16 +280,38 @@ impl LiveStream {
         if u.keyframe {
             data = st.params.keyframe(data); // keyframes must carry their parameter sets
             self.settle_key(st);
+            // The size is the keyframe's own SPS (a start can open with one 2688×3040 keyframe before the layout asked for).
+            let codec = st.params.codec();
+            st.sps_size = st.params.params.as_ref().and_then(|p| p.sps.last()).and_then(|s| annexb::geometry(codec, s));
         }
         if !u.keyframe && st.params.params.is_none() { return None; } // nothing decodable before the first keyframe
         let codec = st.params.codec();
-        let (mut w, mut h) = (u.width, u.height);
-        if w <= 0 || h <= 0 {
-            if let Some((gw, gh)) = st.params.params.as_ref().and_then(|p| p.sps.last()).and_then(|s| annexb::geometry(codec, s)) { w = gw; h = gh; }
+        let (w, h) = st.sps_size.filter(|&(w, h)| w > 0 && h > 0).unwrap_or((u.width, u.height));
+        st.flowing = true;
+        if st.want_6202 {
+            // "Both": the start has been answered; switch this stream to both lenses.
+            st.want_6202 = false;
+            let ch = self.channel;
+            if self.session.send_control_level2(6202, ch, j::json!({"camera_id": 0, "channel_id": ch, "msgType": 16}), 0) {
+                (self.log)(&format!("[live ch{ch}] both lenses asked for (6202) after the first frame ({w}x{h}, {} ms)", self.started.elapsed().as_millis()));
+                st.shape_gate = Some((Instant::now() + BOTH_WAIT, true));
+                // This unit is the start's answer: the camera's sticky lens, or the recording's stacked keyframe
+                // (2688×3040) with that lens right behind it. Both lenses come with the next keyframe (~0.35 s).
+                return None;
+            }
+        }
+        if let Some(g) = st.shape_gate {
+            // Show nothing until the layout asked for arrives (from a keyframe), so the picture doesn't jump from one
+            // layout to another and back.
+            match gate_verdict(g, u.keyframe, w, h, Instant::now()) {
+                Gate::Hold => return None,
+                Gate::Open => (self.log)(&format!("[live ch{}] {} picture ({w}x{h}) at {} ms", self.channel, if g.1 { "both-lens" } else { "live" }, self.started.elapsed().as_millis())),
+                Gate::Late => (self.log)(&format!("[live ch{}] the layout asked for didn't come in time: showing {w}x{h} as it comes", self.channel)),
+            }
+            st.shape_gate = None;
         }
         st.width = w;
         st.height = h;
-        st.flowing = true;
         if st.first_frame_ms.is_none() {
             let ms = self.started.elapsed().as_millis();
             st.first_frame_ms = Some(ms);
@@ -292,4 +381,58 @@ impl LiveStream {
 
     /// Stop at the app's request (the sink is not told: it asked).
     pub fn stop(&self) { self.finish(None, false); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lens_start_payloads() {
+        let plain = start_payload("IOS", "acc", "k", None);
+        assert_eq!(plain, j::json!({"ClientOS": "IOS", "accountId": "acc", "camera_type": 0, "entrytype": 0, "key": "k", "streamtype": 2}));
+        assert_eq!(start_payload("IOS", "acc", "k", Some(Lens::Both)), plain);
+        let w = start_payload("IOS", "acc", "k", Some(Lens::Wide));
+        assert_eq!(w["camera_type"], 0);
+        assert_eq!(w["stitch_mode"], 1);
+        assert_eq!(w["chn_list"], j::json!([{"sensor": 0, "cameraType": 0}]));
+        let p = start_payload("IOS", "acc", "k", Some(Lens::Ptz));
+        assert_eq!(p["camera_type"], 1);
+        assert_eq!(p["chn_list"], j::json!([{"sensor": 1, "cameraType": 1}]));
+        let pw = start_payload("IOS", "acc", "k", Some(Lens::PipWide));
+        assert_eq!(pw["stitch_mode"], 7);
+        assert_eq!(pw["station_video_type"], 2);
+        assert_eq!(pw["chn_list"], j::json!([]));
+        assert_eq!(pw["pip_cord"], j::json!({"x1": 650, "y1": 650, "x2": 1000, "y2": 1000}));
+        let pp = start_payload("IOS", "acc", "k", Some(Lens::PipPtz));
+        assert_eq!(pp["station_video_type"], 0);
+        assert!(pp.get("pip_cord").is_none());
+        assert_eq!(pp["key"], "k");
+    }
+
+    #[test]
+    fn lens_ids_and_shapes() {
+        for l in Lens::ALL { assert_eq!(Lens::from_id(l.id()), l); }
+        assert_eq!(Lens::from_id("nonsense"), Lens::Both);
+        assert!(stacked(1280, 1440) && stacked(2688, 3040) && stacked(1920, 2160));
+        assert!(!stacked(1280, 720) && !stacked(3840, 2160) && !stacked(0, 0));
+        assert!(is_dual_lens_model("T8172") && !is_dual_lens_model("T8160"));
+    }
+
+    #[test]
+    fn layout_gate() {
+        let now = Instant::now();
+        let both = (now + BOTH_WAIT, true);
+        assert_eq!(gate_verdict(both, false, 1280, 1440, now), Gate::Hold); // never from a P-frame
+        assert_eq!(gate_verdict(both, true, 1280, 720, now), Gate::Hold); // the sticky single lens
+        assert_eq!(gate_verdict(both, true, 1280, 1440, now), Gate::Open);
+        assert_eq!(gate_verdict(both, true, 2688, 3040, now), Gate::Open);
+        assert_eq!(gate_verdict(both, true, 1280, 720, now + BOTH_WAIT), Gate::Late);
+        let one = (now + ONE_WAIT, false);
+        assert_eq!(gate_verdict(one, true, 2688, 3040, now), Gate::Hold); // the recording's keyframes
+        assert_eq!(gate_verdict(one, true, 3840, 2160, now), Gate::Hold);
+        assert_eq!(gate_verdict(one, true, 1280, 720, now), Gate::Open);
+        assert_eq!(gate_verdict(one, true, 1920, 1080, now), Gate::Open); // (auto quality)
+        assert_eq!(gate_verdict(one, true, 3840, 2160, now + ONE_WAIT), Gate::Late);
+    }
 }

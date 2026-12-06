@@ -8,7 +8,7 @@
 //! Usage: eufy-probe <command> …   (EUFY_SESSION overrides the session file; EUFYX_LOG=0 silences the core log)
 //!   devices
 //!   connect <sn> [times]                 control-session connect time (fresh backend each time)
-//!   live <sn> [seconds] [repeat] [out]   out: a file base for the Annex-B video (+ .aac)
+//!   live <sn> [seconds] [repeat] [lens] [out]   lens: both|wide|ptz|pip|pipptz (S4); out: a file base for the Annex-B video (+ .aac)
 //!   ranges <sn> <fromUnix> <toUnix>
 //!   playback <sn> <unixSec> [script] [out]   script: w<sec>,s<n>,a0|a1,p,r,k<sec>,h<sec>
 //!   events <sn> <yyyy-MM-dd>
@@ -66,6 +66,13 @@ struct Stats {
     phase_first_at: Option<Instant>,
     phase_first_ts: i64,
     phase_last_ts: i64,
+    /// Frame size changes: (ms since start, "WxH").
+    geometry: Vec<(u128, String)>,
+    key_sizes: Vec<usize>,
+    /// Bytes / time from 3 s in (past the first keyframes and any switch).
+    steady_bytes: u64,
+    steady_first: Option<Instant>,
+    steady_last: Option<Instant>,
 }
 
 struct CaptureSink { t0: Mutex<Instant>, out: Option<String>, st: Mutex<Stats>, done: Condvar }
@@ -91,6 +98,11 @@ impl CaptureSink {
             s.video, s.keyframes, if ts_span > 0 { format!("{:.1}", (s.video - 1) as f64 * 1000.0 / ts_span as f64) } else { "-".into() }, s.bytes / 1024, s.max_unit / 1024, s.max_gap);
         println!("  codec {:?} sizes {:?} audio {} ({:?}) flushes {}; first stamp {} (now-{} ms)", s.codec, s.sizes, s.audio, s.audio_codec, s.flushes, s.first_ts,
             chrono::Utc::now().timestamp_millis() - s.first_ts);
+        let steady_ms = match (s.steady_first, s.steady_last) { (Some(a), Some(b)) => b.duration_since(a).as_millis().max(1), _ => 0 };
+        let total_ms = if span > 0 { span } else { 1 };
+        println!("  geometry {:?}; keyframes KiB {:?}; {} kbit/s overall, steady (from 3 s) {} kbit/s",
+            s.geometry, s.key_sizes.iter().take(10).map(|b| b / 1024).collect::<Vec<_>>(), s.bytes * 8 / total_ms as u64,
+            if steady_ms > 0 { (s.steady_bytes * 8 / steady_ms as u64).to_string() } else { "-".into() });
         println!("  end: {}", match &s.ended { Some(Some(e)) => format!("error {e}"), Some(None) => "normal".into(), None => "still open".into() });
     }
 
@@ -119,6 +131,13 @@ impl MediaSink for CaptureSink {
         s.max_unit = s.max_unit.max(data.len());
         s.codec = Some(codec);
         *s.sizes.entry(format!("{w}x{h}")).or_insert(0) += 1;
+        let g = format!("{w}x{h}");
+        if s.geometry.last().map(|x| x.1 != g).unwrap_or(true) { s.geometry.push((now.duration_since(t0).as_millis(), g)); }
+        if keyframe { s.key_sizes.push(data.len()); }
+        if now.duration_since(t0) >= Duration::from_secs(3) {
+            if s.steady_first.is_none() { s.steady_first = Some(now); } else { s.steady_bytes += data.len() as u64; }
+            s.steady_last = Some(now);
+        }
         if s.first_ts == 0 { s.first_ts = ts; }
         s.last_ts = ts;
         s.arrivals.push(now);
@@ -151,7 +170,9 @@ impl MediaSink for CaptureSink {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    println!("eufyx core probe: {}", args.join(" "));
+    // (Serials masked in the echo.)
+    let shown: Vec<String> = args.iter().map(|a| if a.len() == 16 && a.starts_with('T') && a.chars().all(|c| c.is_ascii_alphanumeric()) { format!("{}…{}", &a[..5], &a[12..]) } else { a.clone() }).collect();
+    println!("eufyx core probe: {}", shown.join(" "));
     let t0 = Instant::now();
     let log = logger(t0);
     let arg = |i: usize| args.get(i).cloned();
@@ -205,16 +226,21 @@ fn main() {
         }
         "live" => {
             let sn = need(1, "sn");
-            let secs: u64 = arg(2).and_then(|v| v.parse().ok()).unwrap_or(10);
-            let repeat: usize = arg(3).and_then(|v| v.parse().ok()).unwrap_or(1);
-            let out = arg(4);
+            // After the sn: numbers are seconds then repeat, a lens id is the lens, anything else the output base.
+            let rest: Vec<String> = args.iter().skip(2).cloned().collect();
+            let nums: Vec<u64> = rest.iter().filter_map(|v| v.parse().ok()).collect();
+            let secs: u64 = nums.first().copied().unwrap_or(10);
+            let repeat: usize = nums.get(1).copied().unwrap_or(1) as usize;
+            let lens = rest.iter().find(|v| Lens::ALL.iter().any(|l| l.id() == v.as_str())).map(|v| Lens::from_id(v)).unwrap_or_default();
+            let out = rest.iter().find(|v| v.parse::<u64>().is_err() && !Lens::ALL.iter().any(|l| l.id() == v.as_str())).cloned();
+            println!("lens {}", lens.id());
             let b = backend();
             if let Err(e) = block(b.devices(false)) { println!("devices failed: {e}"); return; }
             for i in 1..=repeat {
                 let sink = CaptureSink::new(if i == 1 { out.clone() } else { None });
                 let t = Instant::now();
                 *sink.t0.lock().unwrap() = t;
-                let h = b.live(&sn, sink.clone(), true);
+                let h = b.live(&sn, sink.clone(), true, lens);
                 std::thread::sleep(Duration::from_secs(secs));
                 h.close();
                 std::thread::sleep(Duration::from_millis(800));
@@ -390,6 +416,6 @@ fn main() {
             }
             b.close();
         }
-        _ => println!("commands: devices | connect <sn> [times] | live <sn> [secs] [repeat] [out] | ranges <sn> <from> <to> | playback <sn> <unixSec> [script] [out] | events <sn> <yyyy-MM-dd> | thumb <sn> [out.jpg] | evpic <sn> <id> [out.jpg] | event <sn> <id> [out] | storage <sn> | people <sn> | presets <sn> | presetpic <sn> <id> [out.jpg] | ptzsettings <sn> | auth"),
+        _ => println!("commands: devices | connect <sn> [times] | live <sn> [secs] [repeat] [lens] [out] | ranges <sn> <from> <to> | playback <sn> <unixSec> [script] [out] | events <sn> <yyyy-MM-dd> | thumb <sn> [out.jpg] | evpic <sn> <id> [out.jpg] | event <sn> <id> [out] | storage <sn> | people <sn> | presets <sn> | presetpic <sn> <id> [out.jpg] | ptzsettings <sn> | auth"),
     }
 }

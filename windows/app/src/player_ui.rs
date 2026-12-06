@@ -16,7 +16,7 @@ use crate::player::Controller;
 use crate::theme::*;
 use crate::timeline::{self, Timeline, LIVE_RED};
 use crate::util::{self, clock12, day_label, now_ms, plural, DAY};
-use crate::video::VideoView;
+use crate::video::{self, VideoView};
 use crate::widgets::*;
 
 const NV_OPTIONS: [(&str, &str); 3] = [("1", "Infrared"), ("2", "Spotlight"), ("0", "Off")];
@@ -58,7 +58,8 @@ pub struct PlayerScreen {
     more: crate::ptz_more::PtzMore,
     pad_rect: Option<Rect>,
     /// Tests: `EUFYX_SELFTEST=capture`: once live plays, a snapshot, then a 6 s recording (local files only);
-    /// `ptzmore`: the pad and its "more" panel open (reads only: the preset list and pictures).
+    /// `ptzmore`: the pad and its "more" panel open (reads only: the preset list and pictures); `lens`: the S4's live
+    /// lenses in turn (wide, PTZ, both PiPs, both), 8 s each.
     selftest: Option<(u8, Instant)>,
 }
 
@@ -70,7 +71,7 @@ impl PlayerScreen {
         let name = m.device(sn).map(|d| d.name.clone()).unwrap_or_else(|| sn.to_string());
         let capture = crate::capture::Capture::new(&m.ctx, media.gpu.clone(), m.backend.clone(), sn, &name);
         let more = crate::ptz_more::PtzMore::new(m, sn);
-        PlayerScreen { ctl, view, timeline: Timeline::default(), stats: None, menu: None, ptz_open: false, aim: Vec2::new(0.5, 0.5), aim_drag: false, aim_pulse: None, skip: None, skip_shown: None, escape_used: false, preset_press: None, capture, more, pad_rect: None, selftest: match std::env::var("EUFYX_SELFTEST").ok().as_deref() { Some("capture") => Some((0, Instant::now())), Some("ptzmore") => Some((10, Instant::now())), _ => None } }
+        PlayerScreen { ctl, view, timeline: Timeline::default(), stats: None, menu: None, ptz_open: false, aim: Vec2::new(0.5, 0.5), aim_drag: false, aim_pulse: None, skip: None, skip_shown: None, escape_used: false, preset_press: None, capture, more, pad_rect: None, selftest: match std::env::var("EUFYX_SELFTEST").ok().as_deref() { Some("capture") => Some((0, Instant::now())), Some("ptzmore") => Some((10, Instant::now())), Some("lens") => Some((20, Instant::now())), _ => None } }
     }
 
     /// Esc closed something in the player this frame (it shouldn't also go back).
@@ -110,6 +111,17 @@ impl PlayerScreen {
                     self.more.toggle();
                     self.selftest = None;
                 }
+                // lens: every 8 s of live picture, the next S4 lens (each a make-before-break restart), ending on both.
+                20..=24 if st.phase == Phase::Playing && st.width > 0 && !st.handing_over && due(8) => {
+                    let lens = ["wide", "ptz", "pip", "pipptz", "both"][(step - 20) as usize];
+                    m.log(&format!("[selftest] lens {lens} (on screen {}x{})", st.width, st.height));
+                    self.ctl.choose_lens(m, lens);
+                    self.selftest = if step < 24 { Some((step + 1, Instant::now())) } else { Some((25, Instant::now())) };
+                }
+                25 if st.phase == Phase::Playing && !st.handing_over && due(8) => {
+                    m.log(&format!("[selftest] lens done (on screen {}x{})", st.width, st.height));
+                    self.selftest = None;
+                }
                 _ => {}
             }
             ui.ctx().request_repaint_after(Duration::from_millis(200));
@@ -123,7 +135,7 @@ impl PlayerScreen {
         let header_h = 64.0;
         let narrow = full.width() < 560.0;
         let tiny = full.width() < 420.0;
-        let shown_h = if st.width > 0 && st.height as f32 > st.width as f32 * 0.9 && self.ctl.lens != "both" { st.height as f32 / 2.0 } else { st.height as f32 };
+        let shown_h = if video::stacked(st.width, st.height) && video::stacked_view(&self.ctl.lens) != "both" { st.height as f32 / 2.0 } else { st.height as f32 };
         let aspect = if st.width > 0 && st.height > 0 { (shown_h / st.width as f32).clamp(0.4, 1.2) } else { 9.0 / 16.0 };
         let min_panel = 300.0;
         let below = list && full.height() - header_h - full.width() * (9.0 / 16.0) >= min_panel;
@@ -136,8 +148,11 @@ impl PlayerScreen {
         self.keys(ui, m, &st);
 
         // The picture.
-        let can_aim = live && self.ctl.has_ptz() && st.width > 0 && st.height as f32 > st.width as f32 * 0.9 && self.ctl.lens != "ptz" && self.ctl.crosshair != "OFF";
+        // Aiming needs the wide lens on screen: the stacked picture's top (or one-lens crop), the wide lens sent alone,
+        // or the wide-main picture-in-picture (outside its PTZ inset).
+        let can_aim = live && self.ctl.has_ptz() && video::wide_region(st.width, st.height, &self.ctl.lens).is_some() && self.ctl.crosshair != "OFF";
         let vo = self.view.show(ui, video_rect, st.width, st.height, &self.ctl.lens, true);
+        let hole = vo.wide_hole;
         let can_skip = !live && self.ctl.mode == Some("cont");
         if vo.response.double_clicked() && can_skip {
             if let Some(p) = vo.response.interact_pointer_pos() {
@@ -149,7 +164,7 @@ impl PlayerScreen {
         } else if vo.response.clicked() && !self.view.zoomed() {
             // Live on a PTZ camera: a click on the wide lens puts the crosshair there and aims.
             if let (true, Some(w), Some(p)) = (can_aim, vo.wide, vo.response.interact_pointer_pos()) {
-                if w.contains(p) {
+                if w.contains(p) && !hole.is_some_and(|h| h.contains(p)) {
                     self.aim = Vec2::new((p.x - w.left()) / w.width(), (p.y - w.top()) / w.height());
                     self.ctl.aim_at(self.aim.x, self.aim.y);
                     self.aim_pulse = Some(Instant::now());
@@ -180,7 +195,7 @@ impl PlayerScreen {
         }
         if can_aim {
             if let Some(w) = vo.wide {
-                self.crosshair(ui, w);
+                self.crosshair(ui, w, hole);
             }
         }
         self.status_overlay(ui, &st, video_rect);
@@ -609,9 +624,12 @@ impl PlayerScreen {
     }
 
     /// The aim crosshair over the wide lens: drag it onto something and let go, and the PTZ lens turns to it.
-    fn crosshair(&mut self, ui: &mut Ui, wide: Rect) {
+    fn crosshair(&mut self, ui: &mut Ui, wide: Rect, hole: Option<Rect>) {
         if wide.width() < 10.0 || wide.height() < 10.0 {
             return;
+        }
+        if !self.aim_drag && hole.is_some_and(|h| h.contains(Pos2::new(wide.left() + self.aim.x * wide.width(), wide.top() + self.aim.y * wide.height()))) {
+            self.aim = Vec2::new(0.5, 0.5); // (not parked on the PiP's PTZ inset)
         }
         let c = Pos2::new(wide.left() + self.aim.x * wide.width(), wide.top() + self.aim.y * wide.height());
         let hit = Rect::from_center_size(c, Vec2::splat(64.0));
@@ -628,8 +646,12 @@ impl PlayerScreen {
         }
         if resp.drag_stopped() {
             self.aim_drag = false;
-            self.ctl.aim_at(self.aim.x, self.aim.y);
-            self.aim_pulse = Some(Instant::now());
+            // Let go over the picture-in-picture's PTZ inset: that isn't the wide lens, so nothing to aim at.
+            let at = Pos2::new(wide.left() + self.aim.x * wide.width(), wide.top() + self.aim.y * wide.height());
+            if !hole.is_some_and(|h| h.contains(at)) {
+                self.ctl.aim_at(self.aim.x, self.aim.y);
+                self.aim_pulse = Some(Instant::now());
+            }
         }
         let p = ui.painter();
         if let Some(t) = self.aim_pulse {
@@ -736,7 +758,7 @@ impl PlayerScreen {
             bottom -= 62.0;
         }
         // The PTZ lens's zoom, whenever that lens is in view.
-        let zoomable = st.width > 0 && st.height as f32 > st.width as f32 * 0.9 && self.ctl.lens != "wide";
+        let zoomable = video::ptz_visible(st.width, st.height, &self.ctl.lens);
         if zoomable {
             let z = self.ctl.ptz_zoom;
             let rail = Rect::from_min_max(Pos2::new(right_bottom.x - 48.0, bottom - 120.0), Pos2::new(right_bottom.x - 4.0, bottom));
@@ -762,15 +784,28 @@ impl PlayerScreen {
 
     fn menu_body(&mut self, ui: &mut Ui, m: &mut Model, st: &PlayerState) {
         ui.spacing_mut().item_spacing.y = 6.0;
-        let dual = st.width > 0 && st.height as f32 > st.width as f32 * 0.9;
+        // A dual-lens camera: the S4 (whose live picture may be one lens), or any stacked picture.
+        let dual = self.ctl.dual_lens() || video::stacked(st.width, st.height);
         let label = |ui: &mut Ui, s: &str| {
             ui.add(egui::Label::new(egui::RichText::new(s).font(font(12.0)).color(MUTED)).selectable(false));
         };
         if dual {
             label(ui, "Lens");
-            if let Some(v) = segmented(ui, &[("both", "Both"), ("wide", "Wide"), ("ptz", "PTZ")], &self.ctl.lens.clone(), Id::unique("mn-lens")) {
+            // Live, the S4 sends just the lens chosen; recordings hold both, cropped here (picture-in-picture is
+            // live only: there it shows as both).
+            let pip_live = self.ctl.tab == "live" && self.ctl.dual_lens();
+            let shown = if pip_live { self.ctl.lens.clone() } else { video::stacked_view(&self.ctl.lens).to_string() };
+            if let Some(v) = segmented(ui, &[("both", "Both"), ("wide", "Wide"), ("ptz", "PTZ")], &shown, Id::unique("mn-lens")) {
                 self.ctl.choose_lens(m, &v);
                 self.view.reset_zoom();
+            }
+            if pip_live {
+                ui.add_space(4.0);
+                label(ui, "Picture in picture");
+                if let Some(v) = segmented(ui, &[("pip", "Wide main"), ("pipptz", "PTZ main")], &shown, Id::unique("mn-pip")) {
+                    self.ctl.choose_lens(m, &v);
+                    self.view.reset_zoom();
+                }
             }
             ui.add_space(6.0);
         }
@@ -793,7 +828,7 @@ impl PlayerScreen {
             }
             ui.add_space(6.0);
         }
-        if self.ctl.tab == "live" && dual && self.ctl.has_ptz() {
+        if self.ctl.tab == "live" && video::wide_region(st.width, st.height, &self.ctl.lens).is_some() && self.ctl.has_ptz() {
             label(ui, "Aim crosshair");
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;

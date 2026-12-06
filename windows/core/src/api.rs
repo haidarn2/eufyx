@@ -53,6 +53,34 @@ impl Device {
     pub fn can_switch_power(&self) -> bool { self.capabilities.contains("power") }
 }
 
+/// Which picture a dual-lens camera (S4, T8172) sends live. Other cameras ignore it. Ids ("both", "wide", "ptz",
+/// "pip", "pipptz") are what the app stores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum Lens {
+    /// Both lenses stacked (wide on top, PTZ below), 1280×1440.
+    #[default]
+    Both,
+    /// The wide lens alone, 1280×720.
+    Wide,
+    /// The PTZ lens alone, 1280×720.
+    Ptz,
+    /// Picture-in-picture: the wide lens with the PTZ lens inset bottom-right (x, y 0.65–1.0), 1280×720.
+    PipWide,
+    /// Picture-in-picture: the PTZ lens with the wide lens inset top-left, 1280×720.
+    PipPtz,
+}
+
+impl Lens {
+    pub const ALL: [Lens; 5] = [Lens::Both, Lens::Wide, Lens::Ptz, Lens::PipWide, Lens::PipPtz];
+    pub fn id(self) -> &'static str {
+        match self { Lens::Both => "both", Lens::Wide => "wide", Lens::Ptz => "ptz", Lens::PipWide => "pip", Lens::PipPtz => "pipptz" }
+    }
+    /// From a stored id; anything unknown is [`Lens::Both`].
+    pub fn from_id(s: &str) -> Lens { Lens::ALL.into_iter().find(|l| l.id() == s).unwrap_or(Lens::Both) }
+    /// Where the PTZ lens sits inside a [`Lens::PipWide`] picture (fractions of the frame: x0, y0, x1, y1).
+    pub const PIP_INSET: (f32, f32, f32, f32) = (0.65, 0.65, 1.0, 1.0);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum VideoCodec { H264, H265 }
 

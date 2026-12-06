@@ -55,6 +55,39 @@ pub struct ViewOut {
     pub picture: Rect,
     /// The wide lens on screen (points), when it's shown.
     pub wide: Option<Rect>,
+    /// Inside `wide`, a part that isn't the wide lens (the PTZ inset of a picture-in-picture): no aiming there.
+    pub wide_hole: Option<Rect>,
+}
+
+/// Both lenses stacked in one frame (wide over PTZ): what a dual-lens camera sends for "both" and its recordings.
+pub fn stacked(vw: u32, vh: u32) -> bool { vw > 0 && vh as f32 > vw as f32 * 0.9 }
+
+/// The part of a stacked frame a lens choice shows: "wide" (top), "ptz" (bottom) or "both" (picture-in-picture
+/// choices included: a stacked frame is both lenses whatever was asked for).
+pub fn stacked_view(lens: &str) -> &'static str {
+    match lens { "wide" => "wide", "ptz" => "ptz", _ => "both" }
+}
+
+/// Where the wide lens is in a frame, as fractions (x0, y0, x1, y1), plus the inset that isn't it (PiP), or None when
+/// it isn't in view. A frame that isn't stacked is what the camera sent for the lens asked for (live).
+pub fn wide_region(vw: u32, vh: u32, lens: &str) -> Option<((f32, f32, f32, f32), Option<(f32, f32, f32, f32)>)> {
+    if vw == 0 || vh == 0 { return None; }
+    if stacked(vw, vh) {
+        return match stacked_view(lens) { "ptz" => None, "wide" => Some(((0.0, 0.0, 1.0, 1.0), None)), _ => Some(((0.0, 0.0, 1.0, 0.5), None)) };
+    }
+    match lens {
+        "wide" => Some(((0.0, 0.0, 1.0, 1.0), None)),
+        "pip" => Some(((0.0, 0.0, 1.0, 1.0), Some(eufy_core::Lens::PIP_INSET))),
+        // PTZ alone, the PTZ-main picture-in-picture (where its wide inset sits isn't measured), or a single-lens
+        // picture whose lens isn't known.
+        _ => None,
+    }
+}
+
+/// The PTZ lens is in view (its zoom control makes sense).
+pub fn ptz_visible(vw: u32, vh: u32, lens: &str) -> bool {
+    if vw == 0 || vh == 0 { return false; }
+    if stacked(vw, vh) { stacked_view(lens) != "wide" } else { matches!(lens, "ptz" | "pip" | "pipptz") }
 }
 
 pub struct VideoView {
@@ -78,22 +111,25 @@ impl VideoView {
     pub fn show(&mut self, ui: &mut Ui, rect: Rect, vw: u32, vh: u32, lens: &str, interact: bool) -> ViewOut {
         let response = ui.interact(rect, ui.scope_id().with("video"), if interact { Sense::click_and_drag() } else { Sense::hover() });
         ui.painter().rect_filled(rect, 0, egui::Color32::BLACK);
-        let dual = vw > 0 && vh as f32 > vw as f32 * 0.9;
-        let shown_h = if dual && lens != "both" { vh as f32 / 2.0 } else { vh as f32 };
-        let stacked = if vw > 0 && vh > 0 { vw as f32 / shown_h } else { 16.0 / 9.0 };
+        let dual = stacked(vw, vh);
+        // A stacked frame is cropped by the lens chosen; any other frame is shown whole (the camera already sent the
+        // one lens, or the picture-in-picture, asked for).
+        let view = if dual { stacked_view(lens) } else { "both" };
+        let shown_h = if dual && view != "both" { vh as f32 / 2.0 } else { vh as f32 };
+        let stacked_aspect = if vw > 0 && vh > 0 { vw as f32 / shown_h } else { 16.0 / 9.0 };
         let (mw, mh) = (rect.width(), rect.height());
-        let split_aspect = if vw > 0 && vh > 0 { 2.0 * vw as f32 / (vh as f32 / 2.0) } else { stacked };
+        let split_aspect = if vw > 0 && vh > 0 { 2.0 * vw as f32 / (vh as f32 / 2.0) } else { stacked_aspect };
         let fit_area = |a: f32| {
             let w = mw.min(mh * a);
             w * (w / a)
         };
-        let split = dual && lens == "both" && fit_area(split_aspect) > fit_area(stacked) * 1.2;
-        let aspect = if split { split_aspect } else { stacked };
+        let split = dual && view == "both" && fit_area(split_aspect) > fit_area(stacked_aspect) * 1.2;
+        let aspect = if split { split_aspect } else { stacked_aspect };
         let bw = mw.min(mh * aspect);
         let bh = bw / aspect;
         let bx = (mw - bw) / 2.0;
         let by = (mh - bh) / 2.0;
-        let key = (lens.to_string(), vw, vh);
+        let key = (view.to_string(), vw, vh);
         if key != self.key || split {
             if key != self.key {
                 self.key = key;
@@ -151,6 +187,7 @@ impl VideoView {
         let frac = |r: Rect| [(r.left() - rect.left()) / mw, (r.top() - rect.top()) / mh, (r.right() - rect.left()) / mw, (r.bottom() - rect.top()) / mh];
         let mut draws = Vec::new();
         let mut wide = None;
+        let mut wide_hole = None;
         if vw > 0 {
             if split {
                 let l = Rect::from_min_size(pic.min, Vec2::new(pw / 2.0, ph));
@@ -159,14 +196,42 @@ impl VideoView {
                 draws.push(Draw { src: VRect::BOTTOM, dst: frac(r) });
                 wide = Some(l);
             } else {
-                let src = if dual && lens == "wide" { VRect::TOP } else if dual && lens == "ptz" { VRect::BOTTOM } else { VRect::FULL };
+                let src = if view == "wide" { VRect::TOP } else if view == "ptz" { VRect::BOTTOM } else { VRect::FULL };
                 draws.push(Draw { src, dst: frac(pic) });
-                wide = if !dual || lens == "ptz" { None } else if lens == "both" { Some(Rect::from_min_size(pic.min, Vec2::new(pw, ph / 2.0))) } else { Some(pic) };
+                // (A stacked frame cropped to one lens: that lens fills the picture.)
+                let at = |f: (f32, f32, f32, f32)| Rect::from_min_max(Pos2::new(pic.left() + f.0 * pw, pic.top() + f.1 * ph), Pos2::new(pic.left() + f.2 * pw, pic.top() + f.3 * ph));
+                if let Some((w, hole)) = wide_region(vw, vh, lens) {
+                    wide = Some(at(w));
+                    wide_hole = hole.map(at);
+                }
             }
             let cb = egui::PaintCallback { rect, callback: Arc::new(VideoCallback(Arc::new(Paint { surface: self.surface.clone(), draws }))) };
             ui.painter().with_clip_rect(rect.intersect(ui.clip_rect())).add(cb);
         }
         let picture = Rect::from_min_size(Pos2::new(rect.left() + bx, rect.top() + by), Vec2::new(bw, bh));
-        ViewOut { response, picture, wide: if dual { wide } else { None } }
+        ViewOut { response, picture, wide, wide_hole }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lens_regions() {
+        // Stacked (both lenses): cropped by the choice; PiP choices show both.
+        assert_eq!(wide_region(1280, 1440, "both"), Some(((0.0, 0.0, 1.0, 0.5), None)));
+        assert_eq!(wide_region(1280, 1440, "pip"), Some(((0.0, 0.0, 1.0, 0.5), None)));
+        assert_eq!(wide_region(2688, 3040, "wide"), Some(((0.0, 0.0, 1.0, 1.0), None)));
+        assert_eq!(wide_region(1280, 1440, "ptz"), None);
+        // One lens / PiP sent by the camera: the whole frame.
+        assert_eq!(wide_region(1280, 720, "wide"), Some(((0.0, 0.0, 1.0, 1.0), None)));
+        assert_eq!(wide_region(1280, 720, "pip"), Some(((0.0, 0.0, 1.0, 1.0), Some((0.65, 0.65, 1.0, 1.0)))));
+        assert_eq!(wide_region(1280, 720, "ptz"), None);
+        assert_eq!(wide_region(1280, 720, "pipptz"), None);
+        assert_eq!(wide_region(1280, 720, "both"), None);
+        assert_eq!(wide_region(0, 0, "wide"), None);
+        assert!(ptz_visible(1280, 1440, "both") && !ptz_visible(1280, 1440, "wide") && ptz_visible(1280, 1440, "pipptz"));
+        assert!(!ptz_visible(1280, 720, "wide") && ptz_visible(1280, 720, "pip") && ptz_visible(1280, 720, "ptz") && !ptz_visible(1280, 720, "both"));
     }
 }

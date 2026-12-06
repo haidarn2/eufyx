@@ -239,7 +239,8 @@ impl Backend {
         }).await
     }
 
-    pub fn live(&self, sn: &str, sink: Arc<dyn MediaSink>, audio: bool) -> Box<dyn StreamHandle> {
+    /// Live view. `lens` picks the picture of a dual-lens S4 (T8172); every other camera gets today's start unchanged.
+    pub fn live(&self, sn: &str, sink: Arc<dyn MediaSink>, audio: bool, lens: Lens) -> Box<dyn StreamHandle> {
         let h = Arc::new(LiveHandle { closed: AtomicBool::new(false), want_audio: AtomicBool::new(audio), stream: Mutex::new(None), task: Mutex::new(None) });
         let (c, sn, h2) = (self.core.clone(), sn.to_string(), h.clone());
         let task = self.core.rt.spawn(async move {
@@ -259,7 +260,10 @@ impl Backend {
                     let s = s2.clone();
                     rt.spawn(async move { tokio::time::sleep(Duration::from_millis(400)).await; s.close("live stream ended"); });
                 });
-                let ls = LiveStream::start(session, channel, sink.clone(), h2.want_audio.load(Ordering::Relaxed), c.log.clone(), c.rt.clone(), on_stopped);
+                // Only the S4 takes lens fields (and needs them: its lens choice is sticky, so a plain start gets
+                // whatever lens was asked for last, by anyone).
+                let lens = crate::live::is_dual_lens_model(&i.device.model).then_some(lens);
+                let ls = LiveStream::start(session, channel, sink.clone(), h2.want_audio.load(Ordering::Relaxed), lens, c.log.clone(), c.rt.clone(), on_stopped);
                 *h2.stream.lock().unwrap() = Some(ls.clone());
                 if h2.closed.load(Ordering::Acquire) { ls.stop(); }
                 Ok(())

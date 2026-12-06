@@ -68,8 +68,9 @@ impl GridScreen {
     }
 
     fn start(m: &Model, t: &Tile) {
-        let (b, sn) = (m.backend.clone(), t.sn.clone());
-        t.player.play(1, None, move |sink| b.live(&sn, sink, false));
+        // The S4 sends the lens chosen for it (the tile shows it as the player would).
+        let (b, sn, lens) = (m.backend.clone(), t.sn.clone(), eufy_core::Lens::from_id(&m.settings.lens(&t.sn)));
+        t.player.play(1, None, move |sink| b.live(&sn, sink, false, lens));
     }
 
     /// (Re)open the tiles for the chosen cameras, keeping the streams of those that stay.

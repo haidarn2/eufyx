@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::NaiveDate;
-use eufy_core::{Backend, CameraState, Device, MediaSink, PropValue, PtzOp, RecordedEvent, StreamHandle};
+use eufy_core::{Backend, CameraState, Device, Lens, MediaSink, PropValue, PtzOp, RecordedEvent, StreamHandle};
 use eufy_media::{Phase, PlayerState, StreamPlayer};
 
 pub use crate::player_ui::PlayerScreen;
@@ -426,17 +426,17 @@ impl Controller {
         if self.on_screen == Some("live") && st.handing_over {
             self.cancel_switch();
         } else if self.has_picture(&st) {
-            let (b, sn) = (self.backend.clone(), self.sn.clone());
-            self.switch_stream("live", 1, None, Box::new(move |sink| b.live(&sn, sink, true)));
+            let (b, sn, lens) = (self.backend.clone(), self.sn.clone(), self.live_lens());
+            self.switch_stream("live", 1, None, Box::new(move |sink| b.live(&sn, sink, true, lens)));
         } else {
             self.start_live();
         }
     }
 
     fn start_live(&mut self) {
-        let (b, sn) = (self.backend.clone(), self.sn.clone());
+        let (b, sn, lens) = (self.backend.clone(), self.sn.clone(), self.live_lens());
         self.direct("live");
-        self.player.play(1, None, move |sink| b.live(&sn, sink, true));
+        self.player.play(1, None, move |sink| b.live(&sn, sink, true, lens));
     }
 
     /// A fresh live stream taking over (a stall): the picture stays meanwhile.
@@ -444,8 +444,8 @@ impl Controller {
         self.switch_seq += 1;
         self.pending = None;
         self.on_screen = Some("live");
-        let (b, sn) = (self.backend.clone(), self.sn.clone());
-        self.player.handover(None, None, None, move |sink| b.live(&sn, sink, true));
+        let (b, sn, lens) = (self.backend.clone(), self.sn.clone(), self.live_lens());
+        self.player.handover(None, None, None, move |sink| b.live(&sn, sink, true, lens));
     }
 
     fn has_picture(&self, st: &PlayerState) -> bool { self.on_screen.is_some() && st.width > 0 && matches!(st.phase, Phase::Playing | Phase::Ended) }
@@ -528,9 +528,27 @@ impl Controller {
         self.player.set_audio(!self.muted);
     }
 
+    /// A dual-lens camera whose live stream takes a lens (the S4).
+    pub fn dual_lens(&self) -> bool { self.device.as_ref().map(|d| d.model.starts_with("T8172")).unwrap_or(false) }
+
+    /// The lens live asks the camera for (ignored by cameras other than the S4).
+    fn live_lens(&self) -> Lens { Lens::from_id(&self.lens) }
+
+    /// Live on the S4 the lens is the stream's: a new choice restarts it (make before break: the picture on screen
+    /// stays until the new one's first frame). Recordings hold both lenses; there it's only which part is shown.
     pub fn choose_lens(&mut self, m: &mut Model, v: &str) {
+        let changed = self.lens != v;
         self.lens = v.to_string();
         m.settings.set_lens(&self.sn, v);
+        if !changed || self.tab != "live" || !self.dual_lens() || self.backgrounded || self.on_screen != Some("live") {
+            return;
+        }
+        let st = self.state();
+        if self.has_picture(&st) || st.handing_over {
+            self.live_handover();
+        } else if self.pending.is_none() {
+            self.start_live();
+        }
     }
 
     pub fn choose_crosshair(&mut self, m: &mut Model, v: &str) {
