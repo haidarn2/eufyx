@@ -741,6 +741,20 @@ input:disabled + .switch-ui { opacity: 0.5; }
 .play-btn svg.ic { width: 18px; height: 18px; }
 .speed-chip { font-size: 12px; font-weight: 700; padding: 6px 11px; border-radius: 999px; background: rgb(255 255 255 / 0.22); font-variant-numeric: tabular-nums; transition: background 0.15s; }
 .speed-chip:hover { background: rgb(255 255 255 / 0.32); }
+/* timeline zoom: - / span / + in one pill; the span opens the levels */
+.tz { position: relative; display: inline-flex; align-items: center; height: 30px; border-radius: 999px; background: rgb(255 255 255 / 0.12); flex: none; }
+.tz-step { width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; color: #fff; transition: background 0.15s, opacity 0.15s; }
+.tz-step svg.ic { width: 14px; height: 14px; }
+.tz-step:hover:not(:disabled) { background: rgb(255 255 255 / 0.14); }
+.tz-step:disabled { opacity: 0.3; cursor: default; }
+.tz-label { min-width: 34px; height: 30px; padding: 0 2px; font-size: 12px; font-weight: 700; font-variant-numeric: tabular-nums; color: #fff; text-align: center; border-radius: 8px; }
+.tz-label:hover { text-decoration: underline; text-underline-offset: 3px; text-decoration-color: rgb(255 255 255 / 0.4); }
+.tz-pick { position: absolute; bottom: calc(100% + 8px); right: -4px; z-index: 30; display: flex; gap: 2px; padding: 4px; border-radius: 999px; background: rgb(24 27 34 / 0.96); border: 1px solid rgb(255 255 255 / 0.1); box-shadow: 0 8px 24px rgb(0 0 0 / 0.45); animation: tz-in 0.14s ease; }
+.tz-pick[hidden] { display: none; }
+@keyframes tz-in { from { opacity: 0; transform: translateY(4px); } }
+.tz-opt { height: 28px; min-width: 38px; padding: 0 9px; border-radius: 999px; font-size: 12px; font-weight: 600; color: rgb(255 255 255 / 0.8); font-variant-numeric: tabular-nums; transition: background 0.12s, color 0.12s; }
+.tz-opt:hover { background: rgb(255 255 255 / 0.1); color: #fff; }
+.tz-opt.on { background: #fff; color: #111; }
 .live-pill {
   display: inline-flex; align-items: center; gap: 6px; padding: 5px 11px; border-radius: 999px; font-size: 12px; font-weight: 600; white-space: nowrap;
   background: rgb(255 255 255 / 0.18); border: 1px solid rgb(255 255 255 / 0.25); transition: background 0.2s, border-color 0.2s;

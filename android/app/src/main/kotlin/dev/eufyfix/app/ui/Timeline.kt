@@ -61,7 +61,7 @@ val LIVE_RED = Color(0xFFFF3B30)
 
 /**
  * One day of a camera's recordings, touch-first: the white playhead stays fixed in the centre and the day
- * moves under it. Drag (with fling) to move through time, pinch to zoom (1 min .. 24 h) around the playhead,
+ * moves under it. Drag (with fling) to move through time, pinch to zoom (1 min .. 3 days) around the playhead,
  * tap a moment to jump to it. Nothing is seeked while a finger is down: one seek goes out when the timeline
  * comes to rest, so the HomeBase isn't asked to restart its feed on every drag movement. While playing, the
  * timeline follows the picture. Times are seconds since the day's midnight.

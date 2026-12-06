@@ -346,6 +346,7 @@ private fun PlayerStrip(
                 if (inlineTransport && !live) Modifier.weight(1f) else Modifier.padding(start = 6.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.End,
             ) {
+                if (live || inlineTransport) ZoomPill(ctl, Modifier.padding(end = 8.dp))
                 if (inlineTransport && speed) SpeedChip(ctl, Modifier.padding(end = 8.dp))
                 LivePill(ctl, st, nowMs)
             }
@@ -353,6 +354,7 @@ private fun PlayerStrip(
         val ownRow: @Composable () -> Unit = {
             // Transport centred on a row of its own (the speed at its end).
             Box(Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 2.dp)) {
+                ZoomPill(ctl, Modifier.align(Alignment.CenterStart))
                 Row(Modifier.align(Alignment.Center), verticalAlignment = Alignment.CenterVertically) { Transport(ctl, st, clipStyle, big = roomy) }
                 if (speed) SpeedChip(ctl, Modifier.align(Alignment.CenterEnd))
             }
@@ -797,7 +799,10 @@ private fun ThinTimeline(ctl: PlayerController, st: StreamPlayer.State, nowMs: L
         nowSec = nowSec,
         playheadSec = head,
         span = ctl.span,
-        onSpan = { ctl.span = it },
+        onSpan = {
+            ctl.zoomJob?.cancel() // a pinch takes over from a button's glide
+            ctl.span = it
+        },
         onSeek = { ctl.seekNear(it) },
         compact = true,
         live = live,
@@ -814,6 +819,108 @@ private fun ThinTimeline(ctl: PlayerController, st: StreamPlayer.State, nowMs: L
         scrubbable = ctl.timelineView || !live,
         snapToEvents = !ctl.timelineView,
     )
+}
+
+/** Timeline zoom levels: what - / + step through, and what tapping the span lists. */
+private val ZOOM_LEVELS = listOf(60f, 300f, 900f, 1800f, 3600f, 3 * 3600f, 6 * 3600f, 12 * 3600f, 86400f, 3 * 86400f)
+private val ZOOM_PICKS = listOf(900f, 3600f, 3 * 3600f, 6 * 3600f, 12 * 3600f, 86400f, 3 * 86400f)
+
+/** "15m", "3h", "1d"; between levels (after a pinch) "2.5h". */
+private fun spanLabel(span: Float): String {
+    fun fmt(v: Float, u: String) =
+        if (v >= 10f || kotlin.math.abs(v - kotlin.math.round(v)) < 0.05f) "${kotlin.math.round(v).toInt()}$u"
+        else String.format(java.util.Locale.US, "%.1f%s", v, u)
+    return when {
+        span < 3600f * 0.98f -> fmt(span / 60f, "m")
+        span < 86400f * 0.98f -> fmt(span / 3600f, "h")
+        else -> fmt(span / 86400f, "d")
+    }
+}
+
+/** The next level out (dir > 0) or in from [span]. */
+private fun zoomStep(span: Float, dir: Int): Float =
+    if (dir > 0) ZOOM_LEVELS.firstOrNull { it > span * 1.04f } ?: MAX_SPAN
+    else ZOOM_LEVELS.lastOrNull { it < span / 1.04f } ?: MIN_SPAN
+
+/** Above its anchor, centred on it but kept inside the window. */
+private object AboveAnchor : androidx.compose.ui.window.PopupPositionProvider {
+    override fun calculatePosition(
+        anchorBounds: androidx.compose.ui.unit.IntRect, windowSize: androidx.compose.ui.unit.IntSize,
+        layoutDirection: androidx.compose.ui.unit.LayoutDirection, popupContentSize: androidx.compose.ui.unit.IntSize,
+    ): androidx.compose.ui.unit.IntOffset {
+        val margin = 24
+        val x = (anchorBounds.center.x - popupContentSize.width / 2).coerceIn(margin, maxOf(margin, windowSize.width - popupContentSize.width - margin))
+        val y = (anchorBounds.top - popupContentSize.height - 20).coerceAtLeast(0)
+        return androidx.compose.ui.unit.IntOffset(x, y)
+    }
+}
+
+/**
+ * Timeline zoom, always in view: - / the span shown (tap it for the levels) / +. The buttons glide between levels;
+ * a pinch on the timeline still zooms freely (and the label follows).
+ */
+@Composable
+private fun ZoomPill(ctl: PlayerController, modifier: Modifier = Modifier) {
+    val scope = rememberCoroutineScope()
+    var picking by remember { mutableStateOf(false) }
+    fun zoomTo(to: Float) {
+        val dest = to.coerceIn(MIN_SPAN, MAX_SPAN)
+        ctl.zoomJob?.cancel()
+        ctl.zoomTarget = dest
+        val from = ctl.span
+        ctl.zoomJob = scope.launch {
+            androidx.compose.animation.core.animate(
+                kotlin.math.ln(from), kotlin.math.ln(dest),
+                animationSpec = androidx.compose.animation.core.tween(260, easing = androidx.compose.animation.core.FastOutSlowInEasing),
+            ) { v, _ -> ctl.span = kotlin.math.exp(v) }
+        }
+    }
+    // Presses during a glide step on from where it's heading.
+    fun step(dir: Int) {
+        picking = false
+        val from = if (ctl.zoomJob?.isActive == true) ctl.zoomTarget ?: ctl.span else ctl.span
+        zoomTo(zoomStep(from, dir))
+    }
+    val span = ctl.span
+    val shape = RoundedCornerShape(50)
+    Row(modifier.height(32.dp).clip(shape).background(Color(0x33FFFFFF)), verticalAlignment = Alignment.CenterVertically) {
+        ZoomStep(Ic.minus, "Zoom the timeline out", span < MAX_SPAN * 0.99f) { step(1) }
+        Box {
+            Text(
+                spanLabel(span), color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable { picking = !picking }.widthIn(min = 34.dp).padding(horizontal = 2.dp, vertical = 7.dp),
+            )
+            if (picking) androidx.compose.ui.window.Popup(
+                popupPositionProvider = AboveAnchor,
+                onDismissRequest = { picking = false },
+                properties = androidx.compose.ui.window.PopupProperties(focusable = true),
+            ) {
+                Row(
+                    Modifier.clip(shape).background(Color(0xF5181B22)).border(1.dp, Color(0x1AFFFFFF), shape).padding(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    ZOOM_PICKS.forEach { v ->
+                        val on = kotlin.math.abs(kotlin.math.ln(v / span)) < 0.04f
+                        Text(
+                            spanLabel(v), color = if (on) Color(0xFF111111) else Color(0xCCFFFFFF), fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                            modifier = Modifier.clip(shape).background(if (on) Color.White else Color.Transparent)
+                                .clickable { picking = false; zoomTo(v) }.widthIn(min = 40.dp).padding(horizontal = 9.dp, vertical = 8.dp),
+                        )
+                    }
+                }
+            }
+        }
+        ZoomStep(Ic.plus, "Zoom the timeline in", span > MIN_SPAN * 1.01f) { step(-1) }
+    }
+}
+
+@Composable
+private fun ZoomStep(icon: ImageVector, label: String, enabled: Boolean, onClick: () -> Unit) {
+    Box(Modifier.size(32.dp).clip(CircleShape).clickable(enabled = enabled, onClick = onClick), contentAlignment = Alignment.Center) {
+        Icon(icon, label, tint = Color.White.copy(alpha = if (enabled) 1f else 0.3f), modifier = Modifier.size(14.dp))
+    }
 }
 
 /** "Today", "Yesterday", "Thu, Dec 4": a day's name at a midnight on the timeline. */
