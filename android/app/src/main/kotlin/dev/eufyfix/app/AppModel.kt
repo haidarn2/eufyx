@@ -439,11 +439,10 @@ class AppModel(app: Application) : AndroidViewModel(app) {
                 powerPending -= sn
             }
             done(err)
-            if (err == null) {
-                // Re-read the list a little later (the HomeBase reports the change to the cloud in its own time).
-                delay(6_000)
-                runCatching { updateDevices(backend.devices(refresh = true)) }
-            }
+            // Re-read the list a little later (the HomeBase reports the change to the cloud in its own time); after a
+            // failure too, as the camera may have switched even though its answer didn't come through.
+            delay(if (err == null) 6_000 else 3_000)
+            runCatching { updateDevices(backend.devices(refresh = true)) }
         }
     }
 

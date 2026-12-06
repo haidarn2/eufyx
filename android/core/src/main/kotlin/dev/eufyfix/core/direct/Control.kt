@@ -107,8 +107,11 @@ internal object Control {
             val result = CompletableDeferred<Int>()
             val l: (P2PFrame) -> Unit = { f ->
                 // Diagnostics while a write waits: what the station says on this channel.
-                if (f.channel == channel || f.commandId == commandId) session.log("[control] waiting for $commandId ch$channel: got ${f.commandId} ch${f.channel} ${f.data.size} B${if (f.json != null) " json" else ""}")
-                if (f.commandId == commandId && f.channel == channel) session.resultCode(f)?.let { result.complete(it) }
+                if (f.commandId == commandId && f.channel == channel) {
+                    val code = session.resultCode(f)
+                    session.log("[control] $commandId ch$channel answered: ${f.data.size} B, sign ${f.signCode}, code ${code ?: "unread"}")
+                    code?.let { result.complete(it) }
+                }
             }
             session.frameListeners += l
             try {
