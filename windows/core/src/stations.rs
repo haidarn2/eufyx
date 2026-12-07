@@ -163,16 +163,18 @@ impl Stations {
         if let Some(s) = self.m.lock().unwrap().control.get(&addr.sn) { if s.is_connected() && s.path_answering() { return Ok(s.clone()); } }
         let lock = self.lock_for(&addr.sn);
         let _g = lock.lock().await;
-        {
+        let stale = {
             let mut m = self.m.lock().unwrap();
             // Many callers ask together; when the station can't be reached, fail them all with the same error.
             if let Some((at, e)) = m.last_failure.get(&addr.sn) { if at.elapsed() < FAILURE_REUSE { return Err(ControlErr::E(e.clone())); } }
-            if let Some(s) = m.control.get(&addr.sn).cloned() {
-                if s.is_connected() && s.path_answering() { return Ok(s); }
-                s.close(if s.is_connected() { "replaced: the station stopped answering the heartbeat" } else { "replaced: not connected" });
-                m.control.remove(&addr.sn);
+            match m.control.get(&addr.sn).cloned() {
+                Some(s) if s.is_connected() && s.path_answering() => return Ok(s),
+                Some(s) => { m.control.remove(&addr.sn); Some(s) }
+                None => None,
             }
-        }
+        };
+        // Closed outside the lock: the session's close listeners (above, and note_connected's) take it themselves.
+        if let Some(s) = stale { s.close(if s.is_connected() { "replaced: the station stopped answering the heartbeat" } else { "replaced: not connected" }); }
         let t0 = Instant::now();
         let gen = self.generation.load(Ordering::Relaxed);
         let s = self.new_session(addr, &format!("{}/ctl", tail4(&addr.sn))).map_err(ControlErr::E)?;

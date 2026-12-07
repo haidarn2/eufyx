@@ -71,9 +71,12 @@ impl StationDb {
                     let inflight = self.inflight.clone();
                     let k = key.to_string();
                     tokio::spawn(async move {
+                        // (Also if the read panics: its key left behind would fail every later read of the same thing.)
+                        struct Done(Arc<Mutex<HashMap<String, SharedRx>>>, String);
+                        impl Drop for Done { fn drop(&mut self) { if let Ok(mut m) = self.0.lock() { m.remove(&self.1); } } }
+                        let _done = Done(inflight, k);
                         let r = fut.await;
                         let _ = tx.send(Some(Arc::new(r) as Arc<dyn Any + Send + Sync>));
-                        inflight.lock().unwrap().remove(&k);
                     });
                     rx
                 }

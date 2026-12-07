@@ -74,12 +74,13 @@ const FAST_FALLBACK: Duration = Duration::from_millis(500);
 const LEVEL2_SEQ_BASE: u32 = 16909056;
 pub(crate) const STATION_TABLE_QUERY: [u8; 8] = [0xff, 0, 0, 0, 0x87, 0x03, 0, 0];
 
-fn debug_p2p() -> bool { std::env::var_os("EUFY_DEBUG_P2P").is_some() }
+/// (Read once: both are asked for every datagram received.)
+fn debug_p2p() -> bool { static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *V.get_or_init(|| std::env::var_os("EUFY_DEBUG_P2P").is_some()) }
 fn fast_enabled() -> bool { std::env::var_os("EUFY_NO_FAST_LAN").is_none() }
 /// Diagnostics: EUFY_NO_LAN=1 skips the LAN lookup (cloud lookup first; the station may still answer on the LAN);
 /// EUFY_FORCE_RELAY=1 also ignores LAN answers and doesn't punch, so only a eufy relay can connect.
 fn no_lan() -> bool { std::env::var_os("EUFY_NO_LAN").is_some() || force_relay() }
-fn force_relay() -> bool { std::env::var_os("EUFY_FORCE_RELAY").is_some() }
+fn force_relay() -> bool { static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *V.get_or_init(|| std::env::var_os("EUFY_FORCE_RELAY").is_some()) }
 
 fn is_lan(ip: &Ipv4Addr) -> bool { ip.is_private() || ip.is_link_local() }
 
@@ -1256,7 +1257,7 @@ fn on_gateway_info(s: &Arc<P2PSession>, data: &[u8], version: u8) {
         let s = s2;
         // The envelope carries an HMAC (bytes 97..129): with it, a key that doesn't fit (a kept one gone stale) is
         // noticed here rather than as a session whose every command is sealed with a wrong key.
-        let has_mac = gw.len() - 4 >= 129;
+        let has_mac = gw.len() >= 4 + 129;
         let derive = |ecc: Option<&str>, verify: bool| -> Option<[u8; 32]> {
             let secret = crypto::ec_private_from_hex(ecc?)?;
             if gw.len() < 4 + 97 { return None; }

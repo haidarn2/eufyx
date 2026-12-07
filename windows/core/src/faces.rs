@@ -32,7 +32,7 @@ fn pictures() -> &'static Mutex<HashMap<String, Arc<Vec<u8>>>> {
 /// eufy's name for an unfamiliar face ("Stranger12", any case), or no name at all.
 pub(crate) fn is_stranger_name(name: &str) -> bool {
     let n = name.trim();
-    n.is_empty() || (n.len() > 8 && n[..8].eq_ignore_ascii_case("stranger") && n[8..].chars().all(|c| c.is_ascii_digit()))
+    n.is_empty() || (n.len() > 8 && n.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("stranger")) && n[8..].chars().all(|c| c.is_ascii_digit()))
         || n.eq_ignore_ascii_case("stranger")
 }
 
@@ -203,6 +203,8 @@ mod tests {
         assert_eq!(people[2].last_seen.as_deref(), Some("2026-12-06 10:00:00"));
         assert!(!people[3].has_picture);
         assert!(is_stranger_name("STRANGER12") && is_stranger_name("") && !is_stranger_name("Strangers Inc"));
+        // (Byte 8 inside a character: these used to panic.)
+        assert!(!is_stranger_name("Sebasti\u{e1}n") && !is_stranger_name("\u{5f20}\u{4f1f}\u{660e}"));
         assert_eq!(file_time("/zx/aidata/ai_feature_picture/facepic/3/20260919183328_0_904_1758321208_123456_cor-1-2-3-4.jpg").as_deref(), Some("2026-09-19 18:33:28"));
         assert_eq!(file_time("/x/APPF_1700000000000_0_cor-1.jpg"), None);
         assert_eq!(people[1].seen_at, vec!["2026-11-03 10:00:00".to_string(), "2026-11-02 10:00:00".to_string()]);
