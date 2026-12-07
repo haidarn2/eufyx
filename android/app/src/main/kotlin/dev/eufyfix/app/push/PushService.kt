@@ -134,9 +134,11 @@ class PushService : Service() {
             .setAutoCancel(true)
             .setCategory(if (e.kind == "ring") Notification.CATEGORY_CALL else Notification.CATEGORY_EVENT)
             .setGroup("events")
-            .setContentIntent(openApp(this, sn, atSec, id, record = e.recordId))
+            // (Request codes that can't meet: two events a second apart have ids one apart, and the second's intent
+            // would replace the first's "Live".)
+            .setContentIntent(openApp(this, sn, atSec, id * 2, record = e.recordId))
         if (sn != null) b.addAction(
-            Notification.Action.Builder(null, "Live", openApp(this, sn, null, id + 1, live = true)).build(),
+            Notification.Action.Builder(null, "Live", openApp(this, sn, null, id * 2 + 1, live = true)).build(),
         )
         // The picture, when eufy sent one and it arrives quickly; otherwise the notification goes out without it.
         val pic = withTimeoutOrNull(6_000) { receiver?.picture(e, d) }

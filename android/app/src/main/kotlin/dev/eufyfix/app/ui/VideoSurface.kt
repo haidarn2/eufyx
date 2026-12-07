@@ -81,7 +81,9 @@ fun VideoSurface(
     val bandY = remember { Animatable(0f) }
     val bandZ = remember { Animatable(1f) }
     val scope = rememberCoroutineScope()
-    remember(lens, videoW, videoH) { zoom = 1f; tx = 0f; ty = 0f; 0 }
+    // Reset when the picture's shape changes, not its size: the S4 steps its resolution mid-stream (same shape), and
+    // that mustn't throw away the user's zoom.
+    remember(lens, if (videoW > 0 && videoH > 0) videoW * 100 / videoH else 0) { zoom = 1f; tx = 0f; ty = 0f; 0 }
     val twoFinger by rememberUpdatedState(onTwoFinger)
     val (edges, edgeMod) = rememberEdgeGuard()
     val tap by rememberUpdatedState(onTap)

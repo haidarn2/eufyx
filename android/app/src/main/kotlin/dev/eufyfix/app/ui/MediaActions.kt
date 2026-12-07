@@ -203,7 +203,11 @@ class MediaActions(private val ctl: PlayerController, context: Context) {
     }
 
     private fun clipDone(rec: Mp4Recorder, file: MediaSaver.PendingVideo, res: Mp4Recorder.Result, title: String) {
-        if (clipRecorder !== rec) return
+        if (clipRecorder !== rec) {
+            // Abandoned (the player closed): the half-written file goes, or it stays behind as a pending video.
+            kotlin.concurrent.thread(name = "clip-discard") { quiet { MediaSaver.discard(app, file) } }
+            return
+        }
         clipRecorder = null
         quiet { clipHandle?.close() }
         clipHandle = null

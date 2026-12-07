@@ -298,7 +298,10 @@ private const val QUEUE_MAX_BYTES = 48L * 1024 * 1024
         private fun sendPlay() {
             playDueAt = 0L
             lastFeedAt = System.currentTimeMillis()
-            playArgs?.let { control(session, channel, CMD_PLAY, it) }
+            // (Not thrown: from the tick it would drop the frames already taken off the queue. A play that didn't go
+            // out ends as a feed that never answers, and the player reopens on a fresh connection.)
+            try { playArgs?.let { control(session, channel, CMD_PLAY, it) } }
+            catch (e: Exception) { log("$tag play not sent: ${e.message}") }
         }
 
         private fun startFeed(fromTs: Long, seek: Boolean = false) {
