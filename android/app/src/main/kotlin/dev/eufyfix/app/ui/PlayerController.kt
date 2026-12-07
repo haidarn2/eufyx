@@ -535,6 +535,9 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     private var zoomSend: Job? = null
     /** [ptzZoom] was set this session (not just the value saved last time; the camera may have moved since). */
     private var zoomKnown = false
+    /** The last [goToPreset] was taken by the camera (false while it's under way, or after it failed). */
+    var presetMoved = false
+        private set
 
     /** Shown at once; sent once the taps pause (150 ms), so quick taps make one move. */
     fun zoomPtz(level: Int) {
@@ -554,11 +557,13 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     fun goToPreset(preset: Int?): Job? {
         if (ptzLocked()) return null
         zoomSend?.cancel()
+        presetMoved = false
         return scope.launch {
             try {
                 val z = model.backend.goToPreset(sn, preset, if (zoomKnown) ptzZoom else null).coerceIn(1, 8)
                 ptzZoom = z
                 zoomKnown = true
+                presetMoved = true
                 model.settings.setPtzZoom(sn, z)
             } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { message = "PTZ: ${e.message}" }
         }
@@ -776,17 +781,19 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     }
 
     private fun findLatestDay() = scope.launch {
+        val from = day
         for (i in 1..14) {
             val d = dev.eufyfix.core.api.HomeTime.today().minusDays(i.toLong())
             val ev = runCatching { model.backend.events(sn, d.toString()) }.getOrNull() ?: continue
-            if (tab != "playback") return@launch
+            // (Another day picked meanwhile: the search is no longer wanted.)
+            if (tab != "playback" || day != from) return@launch
             if (ev.isNotEmpty()) {
                 setDay(d, auto = "latest")
                 message = "Nothing recorded today. Showing ${dayLabel(d)}, the most recent day with recordings."
                 return@launch
             }
         }
-        message = "Nothing recorded in the last two weeks."
+        if (tab == "playback" && day == from) message = "Nothing recorded in the last two weeks."
     }
 
     /** Seconds since midnight of the picture on screen, for the playhead and clock. */
@@ -819,6 +826,9 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         if (canLive) pendingFrom()?.let { if (sec >= it) return goLive(band = true) }
         val ms = (dayStartSec() + sec.coerceAtLeast(0)) * 1000L
         message = null
+        // Paused by the user and now seeking to play: the stream is told to carry on too (as the web app does), or it
+        // would show the one frame and stay paused under a button that says it's playing.
+        val unpause = paused && !hold
         paused = hold
         val st = player.state.value
         val streaming = st.phase == StreamPlayer.Phase.PLAYING || st.phase == StreamPlayer.Phase.CONNECTING
@@ -836,6 +846,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         if (onScreen == "cont" && streaming) {
             if (pending != null) cancelSwitch() // e.g. on its way to live: stay in this stream
             mode = "cont"
+            if (unpause) player.resume()
             player.seek(ms, hold)
             return
         }

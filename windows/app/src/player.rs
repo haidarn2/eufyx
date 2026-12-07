@@ -633,7 +633,10 @@ impl Controller {
 
     /// A preset (None: home): the camera moves there and takes the zoom it was saved with; the zoom rail follows.
     /// False when moves are on hold.
-    pub fn go_to_preset(&mut self, preset: Option<i32>) -> bool {
+    pub fn go_to_preset(&mut self, preset: Option<i32>) -> bool { self.go_to_preset_then(preset, None) }
+
+    /// The same; `done` hears whether the camera took the move (for a step that must only follow a move that went).
+    pub fn go_to_preset_then(&mut self, preset: Option<i32>, done: Option<tokio::sync::oneshot::Sender<bool>>) -> bool {
         if self.moves_locked() {
             return false;
         }
@@ -641,7 +644,11 @@ impl Controller {
         let (b, sn, tx) = (self.backend.clone(), self.sn.clone(), self.tx.clone());
         let current = self.zoom_known.then_some(self.ptz_zoom);
         rt::spawn(async move {
-            match b.go_to_preset(&sn, preset, current).await {
+            let r = b.go_to_preset(&sn, preset, current).await;
+            if let Some(d) = done {
+                let _ = d.send(r.is_ok());
+            }
+            match r {
                 Ok(z) => tx.send(PMsg::PresetZoom(z)),
                 Err(e) => tx.send(PMsg::Flash(format!("PTZ: {e}"))),
             }
@@ -965,6 +972,9 @@ impl Controller {
         }
         let ms = (self.day_start_sec() + sec.max(0) as i64) * 1000;
         self.message = None;
+        // Paused by the user and now seeking to play: the stream is told to carry on too (as the web app does), or it
+        // would show the one frame and stay paused under a button that says it's playing.
+        let unpause = self.paused && !hold;
         self.paused = hold;
         let st = self.state();
         let streaming = matches!(st.phase, Phase::Playing | Phase::Connecting);
@@ -982,6 +992,9 @@ impl Controller {
                 self.cancel_switch();
             }
             self.mode = Some("cont");
+            if unpause {
+                self.player.resume();
+            }
             self.player.seek(ms, hold);
             return;
         }

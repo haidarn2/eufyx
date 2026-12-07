@@ -391,12 +391,18 @@ impl PtzMore {
 
     /// The camera takes "home" from the preset it's parked on: go there, let it settle, then set it.
     fn make_home(&mut self, ctl: &mut Controller, id: i32) {
-        if !ctl.go_to_preset(Some(id)) {
+        let (moved_tx, moved) = tokio::sync::oneshot::channel();
+        if !ctl.go_to_preset_then(Some(id), Some(moved_tx)) {
             return;
         }
         self.say(format!("Moving to preset {} to make it home…", id + 1));
         let (b, sn, tx) = (self.backend.clone(), self.sn.clone(), self.tx.clone());
         rt::spawn(async move {
+            // Only once the camera took the move: set after a move that failed, home would be wherever it stands.
+            if moved.await != Ok(true) {
+                tx.send(MMsg::Note(format!("Couldn't move to preset {}: home is unchanged.", id + 1)));
+                return;
+            }
             rt::sleep_ms(4000).await;
             match b.ptz(&sn, PtzOp::SetHomePreset(id)).await {
                 Ok(()) => tx.send(MMsg::Note(format!("Preset {} is now home.", id + 1))),

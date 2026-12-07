@@ -218,7 +218,14 @@ class PtzExtras(private val ctl: PlayerController, context: Context, private val
         scope.launch {
             try {
                 say("Moving to preset ${p.id + 1} to make it home…")
-                ctl.goToPreset(p.id)?.join()
+                val move = ctl.goToPreset(p.id)
+                move?.join()
+                // Only once the camera took the move: set after a move that failed (or with the player closed), home
+                // would be wherever it stands.
+                if (move == null || move.isCancelled || !ctl.presetMoved) {
+                    say("Couldn't move to preset ${p.id + 1}: home is unchanged.")
+                    return@launch
+                }
                 delay(4_000)
                 backend.ptz(sn, PtzOp.SetHomePreset(p.id))
                 say("Preset ${p.id + 1} is now home.")
