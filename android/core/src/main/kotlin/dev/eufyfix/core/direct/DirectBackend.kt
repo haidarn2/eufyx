@@ -407,7 +407,7 @@ class DirectBackend(
 
     override suspend fun ptz(sn: String, op: PtzOp) = io { Control.ptz(this, sn, op) }
 
-    override suspend fun goToPreset(sn: String, preset: Int?): Int = io { Control.goToPreset(this, sn, preset) }
+    override suspend fun goToPreset(sn: String, preset: Int?, current: Int?): Int = io { Control.goToPreset(this, sn, preset, current) }
 
     override suspend fun ptzPresets(sn: String): List<dev.eufyfix.core.api.PtzPreset> = io { Control.presetList(this, sn) }
 

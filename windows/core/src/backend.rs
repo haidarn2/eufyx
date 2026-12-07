@@ -25,6 +25,10 @@ use crate::station_db::StationDb;
 use crate::stations::{StationAddr, Stations};
 use crate::{continuous, control, device_settings, event_playback, home_time, json as j, station_db, station_info, wire, Log};
 
+/// A camera's notices being watched ([`Backend::watch_notices`]); dropping it ends the watch.
+pub struct NoticeWatch { stop: Arc<AtomicBool> }
+impl Drop for NoticeWatch { fn drop(&mut self) { self.stop.store(true, Ordering::Relaxed); } }
+
 struct PowerOverride { on: bool, cloud_at_write: Option<PropValue>, at: Instant }
 struct NameOverride { name: String, at: Instant }
 
@@ -367,11 +371,12 @@ impl Backend {
         self.run(async move { Ok(control::presets(&c, &sn).await?.into_iter().map(|v| v.to_string()).collect()) }).await
     }
 
-    /// Move to preset `preset` (None: home) at the zoom it was saved with; returns that zoom (1–8). (Addition to the
+    /// Move to preset `preset` (None: home) at the zoom it was saved with; returns that zoom (1–8). `current`: the
+    /// zoom the camera last reported (the zoom is sent, before the move, only when it differs). (Addition to the
     /// contract.)
-    pub async fn go_to_preset(&self, sn: &str, preset: Option<i32>) -> Result<i32> {
+    pub async fn go_to_preset(&self, sn: &str, preset: Option<i32>, current: Option<i32>) -> Result<i32> {
         let (c, sn) = (self.core.clone(), sn.to_string());
-        self.run(async move { control::go_to_preset(&c, &sn, preset).await }).await
+        self.run(async move { control::go_to_preset(&c, &sn, preset, current).await }).await
     }
 
     /// The camera's saved presets, parsed (read-only query). (Addition to the contract.)
@@ -390,6 +395,43 @@ impl Backend {
     pub async fn ptz_settings(&self, sn: &str) -> Result<PtzSettings> {
         let (c, sn) = (self.core.clone(), sn.to_string());
         self.run(async move { Ok(control::ptz_settings_of(&c.info(&sn).await?.params)) }).await
+    }
+
+    /// Watch a camera's JSON notices (`{cmd, payload}` frames on its channel, e.g. 6203 the zoom it's at) on every
+    /// open session to its HomeBase, sessions opened later included; `cb(command_id, cmd, payload)` runs on a
+    /// network thread, so it must be quick. A notice arriving on two sessions is passed on once. Read-only; it lasts
+    /// while the returned watch is held. (Addition to the contract.)
+    pub fn watch_notices(&self, sn: &str, cb: Arc<dyn Fn(u16, i32, &serde_json::Value) + Send + Sync>) -> NoticeWatch {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (c, sn, st) = (self.core.clone(), sn.to_string(), stop.clone());
+        self.core.rt.spawn(async move {
+            let Ok(ch) = c.camera_channel(&sn).await else { return };
+            let station = c.station_of(&sn);
+            let last: Arc<Mutex<(String, Instant)>> = Arc::new(Mutex::new((String::new(), Instant::now())));
+            let mut held: Vec<(std::sync::Weak<P2PSession>, crate::p2p::ListenerGuard)> = Vec::new();
+            while !st.load(Ordering::Relaxed) {
+                held.retain(|(w, _)| w.upgrade().is_some_and(|s| !s.is_closed()));
+                for s in c.stations.sessions_of(&station) {
+                    if held.iter().any(|(w, _)| w.upgrade().is_some_and(|x| Arc::ptr_eq(&x, &s))) { continue; }
+                    let (cb, last, st2) = (cb.clone(), last.clone(), st.clone());
+                    let g = s.add_frame_listener(Arc::new(move |f: &crate::p2p::P2PFrame| {
+                        if f.channel != ch || st2.load(Ordering::Relaxed) { return; }
+                        let Some(cmd) = j::i(f.j("cmd")) else { return };
+                        let payload = f.j("payload").cloned().unwrap_or(serde_json::Value::Null);
+                        let key = format!("{}|{cmd}|{payload}", f.command_id);
+                        {
+                            let mut l = last.lock().unwrap();
+                            if l.0 == key && l.1.elapsed() < Duration::from_millis(500) { return; }
+                            *l = (key, Instant::now());
+                        }
+                        cb(f.command_id, cmd as i32, &payload);
+                    }));
+                    held.push((Arc::downgrade(&s), g));
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        });
+        NoticeWatch { stop }
     }
 
     /// Calibrate the pan/tilt motors (the camera sweeps for up to a minute). Only on the user's confirmed request.

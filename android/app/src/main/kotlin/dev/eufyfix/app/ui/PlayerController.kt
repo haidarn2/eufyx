@@ -533,12 +533,15 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     var ptzZoom by mutableStateOf(model.settings.ptzZoom(sn).coerceIn(1, 8))
         private set
     private var zoomSend: Job? = null
+    /** [ptzZoom] was set this session (not just the value saved last time; the camera may have moved since). */
+    private var zoomKnown = false
 
     /** Shown at once; sent once the taps pause (150 ms), so quick taps make one move. */
     fun zoomPtz(level: Int) {
         val z = level.coerceIn(1, 8)
         if (z == ptzZoom) return
         ptzZoom = z
+        zoomKnown = true
         model.settings.setPtzZoom(sn, z)
         zoomSend?.cancel()
         zoomSend = scope.launch {
@@ -553,8 +556,9 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         zoomSend?.cancel()
         return scope.launch {
             try {
-                val z = model.backend.goToPreset(sn, preset).coerceIn(1, 8)
+                val z = model.backend.goToPreset(sn, preset, if (zoomKnown) ptzZoom else null).coerceIn(1, 8)
                 ptzZoom = z
+                zoomKnown = true
                 model.settings.setPtzZoom(sn, z)
             } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { message = "PTZ: ${e.message}" }
         }

@@ -1894,6 +1894,8 @@ class PtzPanel {
     this.presets = [];
     // The camera doesn't report its zoom: remember the last level set here, so reopening the player shows it.
     this.zoomValue = Number(prefs.get(`ptz-zoom:${this.sn}`, 1)) || 1;
+    /** zoomValue was set this session (not just the value saved last time; the camera may have moved since). */
+    this.zoomKnown = false;
     this.lockUntil = 0;
     this.state = null;
     this.bindZoom();
@@ -2017,11 +2019,17 @@ class PtzPanel {
     const p = this.presets.find((x) => x.id === id);
     if (this.presets.length && !p?.enable) return this.msg(`Preset ${id + 1} is empty. Press and hold it to save this view there.`);
     clearTimeout(this.zoomTimer);
-    const moved = await this.act({ op: "preset", verb: "preview", id }, `Moving to preset ${id + 1}…`).then(() => true, () => false);
-    // The preview only turns the lens; the zoom stays where it was. Set the one the preset was saved with.
+    // The preview only turns the lens; the zoom stays where it was. Set the one the preset was saved with, first and
+    // only when it changes: a zoom command sent while the lens turns stops the turn.
     const z = Math.max(1, Math.min(8, Number(p?.zoom) || 1));
-    if (moved) await this.act({ op: "zoom", value: z }).catch(() => {});
+    if (Date.now() < this.lockUntil) return this.act({ op: "preset", verb: "preview", id }).catch(() => {}); // says why
+    if (!this.zoomKnown || this.zoomValue !== z) {
+      await this.act({ op: "zoom", value: z }).catch(() => {});
+      await new Promise((r) => setTimeout(r, 300));
+    }
+    await this.act({ op: "preset", verb: "preview", id }, `Moving to preset ${id + 1}…`).catch(() => {});
     this.zoomValue = z;
+    this.zoomKnown = true;
     prefs.set(`ptz-zoom:${this.sn}`, z);
     this.syncZoom();
   }
@@ -2054,6 +2062,7 @@ class PtzPanel {
   setZoom(v) {
     v = Math.max(1, Math.min(8, Math.round(v)));
     this.zoomValue = v;
+    this.zoomKnown = true;
     prefs.set(`ptz-zoom:${this.sn}`, v);
     this.syncZoom();
     clearTimeout(this.zoomTimer);

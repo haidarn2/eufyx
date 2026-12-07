@@ -62,6 +62,8 @@ enum PMsg {
     PresetSaved { slot: i32, ok: bool },
     /// A preset was reached at this zoom (its saved one).
     PresetZoom(i32),
+    /// A notice from the camera (`{cmd, payload}` on its channel).
+    Notice { id: u16, cmd: i32, payload: String },
     NightVisionFailed { prev: Option<i64>, err: String },
 }
 
@@ -143,6 +145,8 @@ pub struct Controller {
     pub crosshair: String,
     pub aim_sent: u32,
     pub ptz_zoom: i32,
+    /// `ptz_zoom` is what the camera reported (6203) or we set since, not just the last value saved here.
+    zoom_known: bool,
     zoom_send: Option<(i32, Instant)>,
     /// Preset slots being saved / just saved: slot → (0 saving, 1 saved, 2 failed, since).
     pub preset_state: std::collections::HashMap<i32, (u8, Instant)>,
@@ -150,6 +154,8 @@ pub struct Controller {
     aim_sec: Option<i32>,
     /// PTZ moves refused until then, and why ("still storing the preset", "calibrating"): as the web app does.
     move_lock: Option<(Instant, &'static str)>,
+    /// A PTZ camera's notices (the zoom it reports) while the player is open.
+    _notices: Option<eufy_core::NoticeWatch>,
 }
 
 fn ranges_of_day(rg: Vec<eufy_core::Range>, from: i64) -> Vec<(i32, i32)> {
@@ -179,6 +185,14 @@ impl Controller {
         let device = m.device(sn).cloned();
         let nv = device.as_ref().and_then(|d| d.props.get("nightVision")).and_then(PropValue::as_i64);
         let now = Instant::now();
+        // The PTZ lens's zoom as the camera reports it (6203): it can change without us (a preset, return-to-home,
+        // the eufy app), so the rail follows the camera rather than what was last set here.
+        let notices = device.as_ref().filter(|d| d.has_ptz()).map(|_| {
+            let tx = tx.clone();
+            m.backend.watch_notices(sn, Arc::new(move |id, cmd, p: &serde_json::Value| {
+                tx.send(PMsg::Notice { id, cmd, payload: p.to_string() });
+            }))
+        });
         Controller {
             sn: sn.to_string(),
             player,
@@ -243,10 +257,12 @@ impl Controller {
             crosshair: m.settings.crosshair(),
             aim_sent: 0,
             ptz_zoom: m.settings.ptz_zoom(sn).clamp(1, 8),
+            zoom_known: false,
             zoom_send: None,
             preset_state: Default::default(),
             aim_sec: None,
             move_lock: None,
+            _notices: notices,
         }
     }
 
@@ -611,8 +627,9 @@ impl Controller {
         }
         self.zoom_send = None;
         let (b, sn, tx) = (self.backend.clone(), self.sn.clone(), self.tx.clone());
+        let current = self.zoom_known.then_some(self.ptz_zoom);
         rt::spawn(async move {
-            match b.go_to_preset(&sn, preset).await {
+            match b.go_to_preset(&sn, preset, current).await {
                 Ok(z) => tx.send(PMsg::PresetZoom(z)),
                 Err(e) => tx.send(PMsg::Message(format!("PTZ: {e}"))),
             }
@@ -1222,8 +1239,26 @@ impl Controller {
                     self.waiting_for_event = false;
                     self.message = Some(s)
                 }
+                PMsg::Notice { id, cmd, payload } => {
+                    m.log(&format!("[notice] {} {id} cmd {cmd} {}", eufy_core::mask(Some(&self.sn)), payload.chars().take(300).collect::<String>()));
+                    if cmd == 6203 {
+                        let v: serde_json::Value = serde_json::from_str(&payload).unwrap_or_default();
+                        let z = v.get("dstZoom").and_then(|z| z.as_f64().or_else(|| z.as_str().and_then(|s| s.parse().ok())));
+                        if let Some(z) = z.filter(|z| *z >= 1.0) {
+                            let z = (z.round() as i32).clamp(1, 8);
+                            if self.zoom_send.is_none() {
+                                self.zoom_known = true;
+                            }
+                            if self.zoom_send.is_none() && z != self.ptz_zoom {
+                                self.ptz_zoom = z;
+                                m.settings.set_ptz_zoom(&self.sn, z);
+                            }
+                        }
+                    }
+                }
                 PMsg::PresetZoom(z) => {
                     self.ptz_zoom = z.clamp(1, 8);
+                    self.zoom_known = true;
                     m.settings.set_ptz_zoom(&self.sn, self.ptz_zoom);
                 }
                 PMsg::PresetSaved { slot, ok } => {

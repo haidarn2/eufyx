@@ -296,7 +296,7 @@ internal object Control {
      * preview (6035) only turns the lens, the zoom stays where it was, so a preset saved at 1× still showed 3× after
      * zooming in. Never 6032 "goto" (overwrites the slot on the S4).
      */
-    suspend fun goToPreset(b: DirectBackend, sn: String, preset: Int?): Int {
+    suspend fun goToPreset(b: DirectBackend, sn: String, preset: Int?, current: Int? = null): Int {
         val dev = b.info(sn).device
         if (!dev.hasPtz) throw UnsupportedOperationException("$sn has no pan/tilt")
         require(preset == null || preset in 0..15) { "preset must be 0–15" }
@@ -305,8 +305,12 @@ internal object Control {
         val point = if (preset == null) enabled.firstOrNull { flag(it, "isdefault") } ?: enabled.firstOrNull() else points.firstOrNull { idOf(it) == preset }
         val id = preset ?: point?.let(::idOf) ?: throw IllegalStateException("no home preset saved")
         val zoom = (point?.get("zoom").int ?: 1).coerceIn(1, 8)
+        // The zoom first, and only when it changes: a zoom command sent while the lens turns stops the turn.
+        if (current != zoom) {
+            setPayload(b, sn, PTZ_ZOOM, linkedMapOf("x" to 0, "y" to 0, "w" to 0, "h" to 0, "offset" to false, "orgZoom" to 0, "dstZoom" to zoom))
+            kotlinx.coroutines.delay(300)
+        }
         control1700(b, sn, PTZ_PRESET_PREVIEW, mapOf("value" to id))
-        setPayload(b, sn, PTZ_ZOOM, linkedMapOf("x" to 0, "y" to 0, "w" to 0, "h" to 0, "offset" to false, "orgZoom" to 0, "dstZoom" to zoom))
         return zoom
     }
 

@@ -33,7 +33,7 @@
 //!     pub async fn ptz(&self, sn: &str, op: PtzOp) -> Result<()>;
 //!     pub async fn ptz_presets(&self, sn: &str) -> Result<Vec<String>>;          // raw 6034 points
 //!     pub async fn ptz_preset_list(&self, sn: &str) -> Result<Vec<PtzPreset>>;
-//!     pub async fn go_to_preset(&self, sn: &str, preset: Option<i32>) -> Result<i32>; // preview 6035 + saved zoom
+//!     pub async fn go_to_preset(&self, sn: &str, preset: Option<i32>, current: Option<i32>) -> Result<i32>; // saved zoom (if not current) + preview 6035
 //!     pub async fn preset_picture(&self, sn: &str, preset: i32) -> Result<Option<Picture>>; // 6097 read
 //!     pub async fn ptz_settings(&self, sn: &str) -> Result<PtzSettings>;          // from the camera's params
 //!     pub async fn calibrate_ptz(&self, sn: &str) -> Result<Calibration>;         // 6251, up to 70 s
@@ -95,7 +95,7 @@ mod wire;
 
 pub use api::*;
 pub use auth::Auth;
-pub use backend::Backend;
+pub use backend::{Backend, NoticeWatch};
 pub use device_specs::{CameraSetting, CameraSettings, SettingKind, SettingOption, Snooze};
 pub use bytes::mask;
 pub use session::{EufySession, FileSessionStore, MemorySessionStore};
