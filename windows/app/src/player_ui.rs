@@ -1016,10 +1016,10 @@ impl PlayerScreen {
 
     /// The day's clips as rows (a 24/7 camera's events newest first), `current` highlighted and kept in view.
     fn clip_list(&mut self, ui: &mut Ui, m: &mut Model, current: Option<String>, newest_first: bool) {
-        let mut events = self.ctl.events.clone();
-        if newest_first {
-            events.reverse();
-        }
+        // (Rows are read in place, in either order: no copy of the day's events each frame.)
+        let events: &[RecordedEvent] = &self.ctl.events;
+        let n = events.len();
+        let at = |k: usize| if newest_first { &events[n - 1 - k] } else { &events[k] };
         if events.is_empty() {
             let r = ui.max_rect();
             if self.ctl.loading {
@@ -1032,17 +1032,21 @@ impl PlayerScreen {
             return;
         }
         let id = Id::unique("clip-list-scrolled");
-        let last: Option<String> = ui.data(|d| d.get_temp(id)).flatten();
+        let last: Option<Option<String>> = ui.data(|d| d.get_temp(id));
         let mut scroll = egui::ScrollArea::vertical().id_salt("clip-list").auto_shrink(false);
-        if last != current {
-            let i = current.as_ref().and_then(|c| events.iter().position(|e| &e.id == c)).unwrap_or(if newest_first { 0 } else { events.len().saturating_sub(1) });
+        // Bring the current event into view when it changes; when the playhead merely leaves an event (24/7 footage
+        // between two) the list stays where it is, or it would jump to the top under the user's hand.
+        if last.is_none() || (current.is_some() && last.as_ref() != Some(&current)) {
+            let i = current.as_ref().and_then(|c| (0..n).position(|k| &at(k).id == c)).unwrap_or(if newest_first { 0 } else { n.saturating_sub(1) });
             scroll = scroll.vertical_scroll_offset((i.saturating_sub(1)) as f32 * 90.0);
+        }
+        if last.as_ref() != Some(&current) {
             ui.data_mut(|d| d.insert_temp(id, current.clone()));
         }
         let mut play = None;
         scroll.show(ui, |ui| {
             ui.add_space(6.0);
-            for e in &events {
+            for e in (0..n).map(at) {
                 let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 90.0), Sense::hover());
                 let rr = Rect::from_min_max(Pos2::new(r.left() + 6.0, r.top() + 1.0), Pos2::new(r.right() - 6.0, r.bottom() - 1.0));
                 if ui.is_rect_visible(rr) && crate::events::event_row(ui, m, e, None, rr, current.as_deref() == Some(e.id.as_str())) {

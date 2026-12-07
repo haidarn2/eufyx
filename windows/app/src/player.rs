@@ -62,6 +62,8 @@ enum PMsg {
     PresetSaved { slot: i32, ok: bool },
     /// A preset was reached at this zoom (its saved one).
     PresetZoom(i32),
+    /// A message that goes away by itself (a PTZ error).
+    Flash(String),
     /// A notice from the camera (`{cmd, payload}` on its channel).
     Notice { id: u16, cmd: i32, payload: String },
     NightVisionFailed { prev: Option<i64>, err: String },
@@ -154,6 +156,8 @@ pub struct Controller {
     aim_sec: Option<i32>,
     /// PTZ moves refused until then, and why ("still storing the preset", "calibrating"): as the web app does.
     move_lock: Option<(Instant, &'static str)>,
+    /// The message that clears itself, and when (see `flash`).
+    flash: Option<(String, Instant)>,
     /// A PTZ camera's notices (the zoom it reports) while the player is open.
     _notices: Option<eufy_core::NoticeWatch>,
 }
@@ -262,6 +266,7 @@ impl Controller {
             preset_state: Default::default(),
             aim_sec: None,
             move_lock: None,
+            flash: None,
             _notices: notices,
         }
     }
@@ -277,7 +282,7 @@ impl Controller {
         match self.move_lock {
             Some((until, why)) if Instant::now() < until => {
                 let left = until.saturating_duration_since(Instant::now()).as_secs() + 1;
-                self.message = Some(format!("Hold still: the camera is {why} ({left} s)…"));
+                self.flash(format!("Hold still: the camera is {why} ({left} s)…"), 3);
                 true
             }
             _ => false,
@@ -333,6 +338,13 @@ impl Controller {
         }
         let at = st.seeking_to.map(|s| ((s / 1000) - self.day_start_sec()) as i32).or_else(|| self.head_sec(st))?;
         Some((self.now_sec(now_ms) - at).max(0))
+    }
+
+    /// Show a message about something passing (a refused move, a PTZ error) that clears itself: over live nothing
+    /// else would take it down until the stream changed.
+    fn flash(&mut self, s: String, secs: u64) {
+        self.flash = Some((s.clone(), Instant::now() + Duration::from_secs(secs)));
+        self.message = Some(s);
     }
 
     pub fn show_hint(&mut self, s: impl Into<String>) {
@@ -602,7 +614,7 @@ impl Controller {
         rt::spawn(async move {
             let r = b.ptz(&sn, PtzOp::SavePreset(i)).await;
             if let Err(e) = &r {
-                tx.send(PMsg::Message(format!("Couldn't save preset {}: {e}", i + 1)));
+                tx.send(PMsg::Flash(format!("Couldn't save preset {}: {e}", i + 1)));
             }
             tx.send(PMsg::PresetSaved { slot: i, ok: r.is_ok() });
         });
@@ -631,7 +643,7 @@ impl Controller {
         rt::spawn(async move {
             match b.go_to_preset(&sn, preset, current).await {
                 Ok(z) => tx.send(PMsg::PresetZoom(z)),
-                Err(e) => tx.send(PMsg::Message(format!("PTZ: {e}"))),
+                Err(e) => tx.send(PMsg::Flash(format!("PTZ: {e}"))),
             }
         });
         true
@@ -645,7 +657,7 @@ impl Controller {
         let (b, sn, tx) = (self.backend.clone(), self.sn.clone(), self.tx.clone());
         rt::spawn(async move {
             if let Err(e) = b.ptz(&sn, op).await {
-                tx.send(PMsg::Message(format!("PTZ: {e}")));
+                tx.send(PMsg::Flash(format!("PTZ: {e}")));
             }
         });
     }
@@ -795,10 +807,14 @@ impl Controller {
         }
         self.events = events.clone().unwrap_or_default();
         self.loading = false;
-        if both_failed {
+        if both_failed || (events.is_err() && matches!(self.autoplay, Some(Autoplay::Event(_)))) {
+            // A failed read isn't "nothing recorded" or "that event is gone": say so and stop here (no hunt through
+            // other days over a link that isn't answering; picking the day again reads it again).
+            self.autoplay = None;
             if self.tab == "playback" {
                 self.message = Some(format!("Couldn't load this day: {}", events.err().unwrap_or_default()));
             }
+            return;
         } else if self.events.is_empty() && self.ranges.is_empty() && self.autoplay.is_none() && self.tab == "playback" {
             self.message = Some("Nothing recorded on this day.".into());
         }
@@ -825,7 +841,7 @@ impl Controller {
                 if let Some(e) = self.events.last().cloned() {
                     self.play_event(e)
                 } else if let Some(r) = self.ranges.last().copied() {
-                    self.seek_to(r.1 - 60, false)
+                    self.seek_to(r.0.max(r.1 - 60), false)
                 }
             }
             Autoplay::At(at) => {
@@ -1239,6 +1255,7 @@ impl Controller {
                     self.waiting_for_event = false;
                     self.message = Some(s)
                 }
+                PMsg::Flash(s) => self.flash(s, 6),
                 PMsg::Notice { id, cmd, payload } => {
                     m.log(&format!("[notice] {} {id} cmd {cmd} {}", eufy_core::mask(Some(&self.sn)), payload.chars().take(300).collect::<String>()));
                     if cmd == 6203 {
@@ -1266,16 +1283,23 @@ impl Controller {
                     if ok {
                         // The S4 applies a save a few seconds late: moving before then saves the new position.
                         self.lock_moves(10, "still storing the preset");
-                        self.message = Some(format!("Saved as preset {}. Hold still for a few seconds while the camera stores it.", slot + 1));
+                        self.flash(format!("Saved as preset {}. Hold still for a few seconds while the camera stores it.", slot + 1), 10);
                     }
                 }
                 PMsg::NightVisionFailed { prev, err } => {
                     self.night_vision = prev;
-                    self.message = Some(format!("Couldn't change night vision: {err}"));
+                    self.flash(format!("Couldn't change night vision: {err}"), 6);
                 }
             }
         }
         self.preset_state.retain(|_, (s, t)| *s == 0 || t.elapsed() < Duration::from_millis(2500));
+        if self.flash.as_ref().is_some_and(|(_, until)| now >= *until) {
+            // (Only if it's still the one showing.)
+            let (text, _) = self.flash.take().unwrap();
+            if self.message.as_deref() == Some(text.as_str()) {
+                self.message = None;
+            }
+        }
         if self.hint_until.map(|t| now >= t).unwrap_or(false) {
             self.hint = None;
             self.hint_until = None;

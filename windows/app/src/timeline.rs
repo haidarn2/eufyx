@@ -301,7 +301,11 @@ impl Timeline {
                     let r = Rect::from_min_max(Pos2::new(x0, band_top), Pos2::new(x1, band_bottom));
                     p.rect_filled(r, 0, alpha(ACCENT, 0.10));
                     let hp = p.with_clip_rect(r.intersect(p.clip_rect()));
+                    // (From the first stripe that can show: zoomed in, the stretch starts far off to the left.)
                     let mut gx = xp - band_h;
+                    if gx < x0 - band_h {
+                        gx += ((x0 - band_h - gx) / 6.0).floor() * 6.0;
+                    }
                     while gx < x1 {
                         hp.line_segment([Pos2::new(gx, band_bottom), Pos2::new(gx + band_h, band_top)], Stroke::new(1.5, alpha(ACCENT, 0.42)));
                         gx += 6.0;
