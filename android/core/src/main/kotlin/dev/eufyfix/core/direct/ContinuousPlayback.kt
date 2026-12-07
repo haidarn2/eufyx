@@ -286,6 +286,7 @@ private const val QUEUE_MAX_BYTES = 48L * 1024 * 1024
             if (!feedPaused || args == null) return
             feedPaused = false
             resumeSentAt = System.currentTimeMillis()
+            lastFrameAt = resumeSentAt // (the idle-end clock: the pause wasn't idleness)
             statResumes++
             try { control(session, channel, CMD_PLAY, LinkedHashMap(args).apply { put("cmd", 2) }) }
             catch (e: Exception) { log("$tag resume not sent: ${e.message}") }

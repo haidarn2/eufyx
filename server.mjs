@@ -31,6 +31,13 @@ const PTZ_STATE_FILE = path.join(ROOT, ".eufy-ptz-state.json"); // last tracking
 const HOST = process.env.HOST || "127.0.0.1";
 const PORT = Number(process.env.PORT || 8080);
 const logger = new ConsoleLogger(process.env.EUFY_LOG || "warn");
+/** A serial for a log line: its model prefix and last two characters (and nothing a request could smuggle in). */
+const maskSn = (sn) => {
+  const s = String(sn ?? "").replace(/[^0-9A-Za-z]/g, "");
+  return s.length > 7 ? `${s.slice(0, 5)}…${s.slice(-2)}` : "…";
+};
+/** A request path for a log line, serials masked. */
+const maskPath = (p) => String(p).replace(/[0-9A-Za-z]{12,}/g, maskSn);
 // Event recordings played back from the HomeBase, cached as MP4 here (camera footage: keep it local).
 const playback = new Playback(() => requireClient(), path.join(ROOT, ".playback-cache"), console, {
   stationOf: async (sn) => (await deviceRecord(sn)).stationSn,
@@ -188,11 +195,12 @@ async function device(sn) {
   // getDevice re-reads the cloud param list when the last read is a few seconds old (~700 ms), which
   // put a cloud round trip in front of every PTZ click. The held Device keeps receiving live updates,
   // so serve it and refresh in the background at most once a minute.
+  requireClient(); // (a Device held from before a sign-out or an expired session is no longer ours to command)
   const held = deviceRefs.get(sn);
   if (held) {
     if (Date.now() - (deviceFetchedAt.get(sn) ?? 0) > 60_000) {
       deviceFetchedAt.set(sn, Date.now());
-      fetchDevice(sn).catch((e) => logger.warn(`[eufy] refresh ${sn}:`, errMsg(e)));
+      fetchDevice(sn).catch((e) => logger.warn(`[eufy] refresh ${maskSn(sn)}:`, errMsg(e)));
     }
     return held;
   }
@@ -550,7 +558,11 @@ async function streamLive(ws, sn, { rawInit = false, keepAudio = false, lens = "
   if (ws.readyState !== ws.OPEN) return; // closed while the device was fetched: don't start a stream for nobody
   const cam = dev.camera?.();
   if (!cam?.recordFragments) throw new Error("this device has no live stream");
-  applyLens(await deviceRecord(sn), lens);
+  const record = await deviceRecord(sn);
+  // (Again: the record can take a cloud round trip, and a socket closed meanwhile has already had its close event,
+  // so the stream started below would never be stopped and would keep a battery camera awake for nobody.)
+  if (ws.readyState !== ws.OPEN) return;
+  applyLens(record, lens);
 
   const rec = cam.recordFragments({ fragmentSeconds: 0.5 });
   let closed = false;
@@ -617,6 +629,7 @@ async function streamFrames(ws, sn, { lens = "both" } = {}) {
   const cam = dev.camera?.();
   if (!cam?.live) throw new Error("this device has no live stream");
   const rec = await deviceRecord(sn);
+  if (ws.readyState !== ws.OPEN) return; // closed during that too (its close event is gone: nothing would stop the stream)
   const lensCam = isLensCamera(rec);
   applyLens(rec, lens);
   // Both lenses on the S4: the start brings whichever single lens the camera was last left on, and the 6202 that
@@ -1038,7 +1051,7 @@ const server = http.createServer(async (req, res) => {
       broadcast({ type: "auth", auth: publicAuth() });
     }
     const status = e.status ?? 500;
-    if (status >= 500) logger.error(`[http] ${req.method} ${p}:`, errMsg(e));
+    if (status >= 500) logger.error(`[http] ${req.method} ${maskPath(p)}:`, errMsg(e));
     if (!res.headersSent) json(res, status, { error: errMsg(e), name: e?.name });
     else res.end();
   }
@@ -1064,6 +1077,8 @@ server.on("upgrade", (req, socket, head) => {
     return;
   }
   wss.handleUpgrade(req, socket, head, (ws) => {
+    // (A bad or oversized frame from the page closes its socket; without a listener it's an uncaught exception.)
+    ws.on("error", () => {});
     if (url.pathname === "/ws/events") {
       eventSockets.add(ws);
       ws.on("close", () => eventSockets.delete(ws));
@@ -1090,7 +1105,7 @@ server.on("upgrade", (req, socket, head) => {
         await streamContinuous({ client: requireClient(), rec, channel, beginSec: t, ws, message: frameMessage, send, log: console, speed: Number(url.searchParams.get("speed")) || 1, audio: url.searchParams.get("audio") === "1", takeEarly });
       };
       run().catch((e) => {
-        logger.warn(`[24/7 ${sn}]`, errMsg(e));
+        logger.warn(`[24/7 ${maskSn(sn)}]`, errMsg(e));
         send(ws, { type: "error", error: errMsg(e) });
         ws.close();
       });
@@ -1107,7 +1122,7 @@ server.on("upgrade", (req, socket, head) => {
             lens,
           });
     run.catch((e) => {
-      logger.warn(`[live ${sn}]`, errMsg(e));
+      logger.warn(`[live ${maskSn(sn)}]`, errMsg(e));
       send(ws, { type: "error", error: errMsg(e), name: e?.name, stage: e?.stage, reason: e?.reason });
       ws.close();
     });
