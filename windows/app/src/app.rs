@@ -240,8 +240,15 @@ impl App {
         let signed_in = matches!(self.model.auth_state, Some(AuthState::SignedIn { .. }));
         if !signed_in {
             if let Some(st) = self.model.auth_state.clone() {
-                if matches!(self.screen, Screen::Player(..)) {
-                    self.go(Nav::Back);
+                // Signed out (or the session expired): every page of the old session goes, straight to the home
+                // screen (not "back": from a player that could reopen the grid's streams on the signed-out backend).
+                if !matches!(self.screen, Screen::Home) {
+                    match std::mem::replace(&mut self.screen, Screen::Home) {
+                        Screen::Player(mut p, _) => p.ctl.close(&mut self.model),
+                        Screen::Grid(mut g) => g.close(&mut self.model),
+                        _ => {}
+                    }
+                    (self.homebase, self.camera, self.lock, self.people) = (None, None, None, None);
                 }
                 self.signin.show(root, &mut self.model, &st);
                 return;
@@ -266,6 +273,10 @@ impl App {
         let esc = root.input(|i| i.key_pressed(Key::Escape)) && !root.ctx().egui_wants_keyboard_input() && !self.edits.dialog_open();
         let f5 = root.input(|i| i.key_pressed(Key::F5));
         let mut nav: Option<Nav>;
+        // Only the Events tab keeps today's events fresh (not a player or page opened from it).
+        if !matches!(self.screen, Screen::Home) {
+            self.model.events_watched = false;
+        }
         match &mut self.screen {
             Screen::Player(p, _) => {
                 nav = p.show(root, &mut self.model);

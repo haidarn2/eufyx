@@ -70,7 +70,8 @@ pub enum Msg {
     Picture { epoch: u64, sn: String, outcome: PicOutcome },
     CachedPicture { sn: String, pic: CardPicture },
     EventsDay { gen: u64, day: NaiveDate, res: Result<Vec<RecordedEvent>, String> },
-    EventPic { key: String, tex: Option<TextureHandle>, bytes: usize },
+    /// `failed`: the read failed (not "the event has no picture"): worth another try later.
+    EventPic { key: String, tex: Option<TextureHandle>, bytes: usize, failed: bool },
     Continuous { sn: String, has: bool },
     PowerDone { sn: String, err: Option<String> },
     RenameDone { sn: String, err: Option<String> },
@@ -115,6 +116,8 @@ pub struct Model {
     event_pic_inflight: HashSet<String>,
     event_pic_seen: HashMap<String, Instant>,
     event_pic_missing: HashSet<String>,
+    /// Pictures whose read failed (the HomeBase wasn't reachable): asked again after the next device refresh.
+    event_pic_failed: HashSet<String>,
     use_counter: u64,
     picture_failed: HashSet<String>,
     pub cache: Cache,
@@ -184,6 +187,7 @@ impl Model {
             event_pic_inflight: HashSet::new(),
             event_pic_seen: HashMap::new(),
             event_pic_missing: HashSet::new(),
+            event_pic_failed: HashSet::new(),
             use_counter: 0,
             picture_failed: HashSet::new(),
             cache: Cache::new(),
@@ -311,6 +315,8 @@ impl Model {
         self.clear_events();
         self.event_pics.clear();
         self.event_pics_bytes = 0;
+        self.event_pic_missing.clear();
+        self.event_pic_failed.clear();
         self.home_at = 0;
         self.home = HomeState::default();
     }
@@ -398,8 +404,19 @@ impl Model {
         }
         let cams = self.home.cameras.clone();
         self.probe_continuous(&cams);
-        if self.events_waiting || self.events_watched {
-            self.events_waiting = false;
+        // A failed picture read is tried again with each fresh list.
+        self.event_pic_failed.clear();
+        if std::mem::take(&mut self.events_waiting) {
+            // The days put off until the cameras were known (still marked loading, so load_events would skip them).
+            let gen = self.events.generation;
+            let days: Vec<NaiveDate> = self.events.days.iter().filter(|d| d.loading).map(|d| d.day).collect();
+            if days.is_empty() {
+                self.load_events(None);
+            }
+            for d in days {
+                self.fetch_events_day(gen, d);
+            }
+        } else if self.events_watched {
             self.load_events(None);
         }
         // Connect to the HomeBase ahead of the first click.
@@ -640,6 +657,7 @@ impl Model {
             let res = if !any_ok && failed.is_some() { Err(failed.unwrap()) } else { Ok(ok) };
             tx.send(Msg::EventsDay { gen, day: d, res });
         }));
+        self.events_jobs.retain(Job::active);
         self.events_jobs.push(job);
     }
 
@@ -685,7 +703,7 @@ impl Model {
             p.used = self.use_counter;
             return Some(p.tex.id());
         }
-        if self.event_pic_inflight.contains(&key) || self.event_pic_missing.contains(&key) {
+        if self.event_pic_inflight.contains(&key) || self.event_pic_missing.contains(&key) || self.event_pic_failed.contains(&key) {
             return None;
         }
         let now = Instant::now();
@@ -700,11 +718,16 @@ impl Model {
             let k2 = key.clone();
             let c2 = c.clone();
             let mut jpeg = rt::blocking(move || c2.event_picture(&k2)).await.flatten();
+            let mut failed = false;
             if jpeg.is_none() {
-                if let Ok(Some(p)) = b.event_picture(&sn, &id).await {
-                    let (c3, k3, bytes) = (c.clone(), key.clone(), p.jpeg.clone());
-                    rt::blocking(move || c3.save_event_picture(&k3, &bytes)).await;
-                    jpeg = Some(p.jpeg);
+                match b.event_picture(&sn, &id).await {
+                    Ok(Some(p)) => {
+                        let (c3, k3, bytes) = (c.clone(), key.clone(), p.jpeg.clone());
+                        rt::blocking(move || c3.save_event_picture(&k3, &bytes)).await;
+                        jpeg = Some(p.jpeg);
+                    }
+                    Ok(None) => {}
+                    Err(_) => failed = true,
                 }
             }
             let img = match jpeg {
@@ -713,7 +736,7 @@ impl Model {
             };
             let bytes = img.as_ref().map(|i| i.width() * i.height() * 4).unwrap_or(0);
             let tex = img.map(|i| ctx.load_texture(format!("ev-{key}"), i, egui::TextureOptions::LINEAR));
-            tx.send(Msg::EventPic { key, tex, bytes });
+            tx.send(Msg::EventPic { key, tex, bytes, failed });
         });
         None
     }
@@ -793,7 +816,7 @@ impl Model {
                     self.home.pictures.entry(sn).or_insert(pic);
                 }
                 Msg::EventsDay { gen, day, res } => self.on_events_day(gen, day, res),
-                Msg::EventPic { key, tex, bytes } => {
+                Msg::EventPic { key, tex, bytes, failed } => {
                     self.event_pic_inflight.remove(&key);
                     match tex {
                         Some(tex) => {
@@ -807,6 +830,9 @@ impl Model {
                                     self.event_pics_bytes -= p.bytes;
                                 }
                             }
+                        }
+                        None if failed => {
+                            self.event_pic_failed.insert(key);
                         }
                         None => {
                             self.event_pic_missing.insert(key);
