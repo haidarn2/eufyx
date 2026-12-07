@@ -489,6 +489,7 @@ export class Player {
       const span = await fetchDay(shiftDay(d, -1));
       if (this.day === d && !this.closed) this.prevDay = span;
     }
+    if (this.day !== d || this.closed) return; // another day meanwhile: its own load reads its neighbours
     if (!this.nextDay && d < todayIso()) {
       const span = await fetchDay(shiftDay(d, 1));
       if (this.day === d && !this.closed) this.nextDay = span;
@@ -953,6 +954,8 @@ export class Player {
     };
     document.addEventListener("visibilitychange", vis);
     this.disposers.push(() => document.removeEventListener("visibilitychange", vis));
+    // Opened in a tab that's already hidden (restored in the background): no event will come to say so.
+    if (document.hidden) this.bgTimer = setTimeout(() => this.onBackground(), 20_000);
   }
 
   async catchUp() {
@@ -1544,6 +1547,9 @@ export class Player {
     const hasPicture = !!this.onScreen;
     const phase = this.tab === "live" ? this.livePhase() : this.mode === "cont" ? this.frames?.phase : null;
     const err = this.tab === "live" ? (this.liveMode === "low-latency" ? this.frames.error : this.mse.error) : this.frames?.error;
+    // Live failed while switching to it (from playback): the switch is over, or the "Going live" pill would stay
+    // for good over the old picture, the error and its "Try again" never shown and LIVE doing nothing.
+    if (this.pending === "live" && this.tab === "live" && (phase === "error" || phase === "ended")) this.pending = null;
     if ((this.pending === "live" || this.pending === "clip") && hasPicture) {
       key = `pill|${this.pending}`;
       node = () => h("div.status-pill", spinner("sm"), h("span", this.pending === "live" ? "Going live" : "Opening the clip"));
@@ -2055,6 +2061,7 @@ class PtzPanel {
     if (this.p.closed) return;
     try {
       this.presets = (await api(`/api/devices/${enc(this.sn)}/ptz`)).presets ?? [];
+      this.presetBust = Date.now(); // the pictures may have changed (a save, a delete): read them again
       this.render();
     } catch {}
   }
@@ -2254,7 +2261,8 @@ class PtzPanel {
     }
     const saved = this.presets.filter((x) => x.enable);
     if (saved.length) {
-      const bust = Date.now();
+      // (Not a new stamp per render: each picture is a read from the camera, and the panel re-renders on any click.)
+      const bust = (this.presetBust ??= Date.now());
       const gal = h("div.preset-gallery");
       for (const pr of saved) {
         const del = h("button.mini", { type: "button", title: "Delete preset", "aria-label": `Delete preset ${pr.id + 1}`, html: icon("trash") });

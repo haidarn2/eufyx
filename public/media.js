@@ -488,6 +488,7 @@ export class FramePlayer {
     if (!this.audioCtx) return;
     if (codecId === 1) return this.playPcm(Float32Array.from(data, (b) => ALAW[b]), 8000);
     if (codecId !== 0) return; // aac-eld: not handled
+    if (this.audioDecoder?.state === "closed") this.audioDecoder = null; // it closes on an error: make another
     if (!this.audioDecoder) {
       this.audioDecoder = new AudioDecoder({
         output: (ad) => {

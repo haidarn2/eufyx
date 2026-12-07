@@ -8,7 +8,15 @@ let depth = history.state?.d ?? 0;
 export function route() {
   const raw = location.hash.replace(/^#/, "") || "/cameras";
   const [path, query = ""] = raw.split("?");
-  return { path, parts: path.split("/").filter(Boolean).map(decodeURIComponent), params: new URLSearchParams(query) };
+  // (A hand-edited hash with a stray "%" must not throw out of the navigation handlers.)
+  const decode = (s) => {
+    try {
+      return decodeURIComponent(s);
+    } catch {
+      return s;
+    }
+  };
+  return { path, parts: path.split("/").filter(Boolean).map(decode), params: new URLSearchParams(query) };
 }
 
 /** Go to `path` ("/events?sn=…"), as a new history entry (or replacing this one). */
