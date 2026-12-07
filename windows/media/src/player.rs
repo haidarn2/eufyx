@@ -247,8 +247,9 @@ impl StreamPlayer {
     /// Bumps with every new frame (compare to know whether to redraw).
     pub fn frame_serial(&self) -> u64 { self.inner.frame_serial.load(Ordering::Acquire) }
 
-    /// Called (on the decoder thread) whenever a new frame is due: request a redraw from here (e.g. post a message
-    /// or set an event), don't draw.
+    /// Called (on the decoder thread) whenever a new frame is due, and (on a stream thread) when the stream fails,
+    /// ends or a handover is given up, so a UI that only draws on demand still shows it: request a redraw from here
+    /// (e.g. post a message or set an event), don't draw.
     pub fn set_frame_callback(&self, f: Option<Box<dyn Fn() + Send + Sync>>) {
         *self.inner.on_frame.lock().unwrap() = f.map(|f| Arc::from(f) as FrameCallback);
     }
@@ -304,9 +305,12 @@ impl StreamPlayer {
                 Ok(h) => c.handle = Some(h),
                 Err(e) => {
                     let msg = panic_message(e);
-                    let mut s = i.core.lock().unwrap();
-                    let (w, h) = (s.width, s.height);
-                    *s = Core { phase: Phase::Error, error: Some(msg), width: w, height: h, ..Default::default() };
+                    {
+                        let mut s = i.core.lock().unwrap();
+                        let (w, h) = (s.width, s.height);
+                        *s = Core { phase: Phase::Error, error: Some(msg), width: w, height: h, ..Default::default() };
+                    }
+                    i.wake();
                 }
             }
         });
@@ -354,9 +358,12 @@ impl StreamPlayer {
                     i.drop_pending(&feed);
                     let active_ended = i.feeds.lock().unwrap().active.as_ref().is_some_and(|a| a.ended.load(Ordering::Relaxed));
                     if active_ended {
-                        let mut s = i.core.lock().unwrap();
-                        s.phase = Phase::Error;
-                        s.error = Some("the replacement stream didn't open".into());
+                        {
+                            let mut s = i.core.lock().unwrap();
+                            s.phase = Phase::Error;
+                            s.error = Some("the replacement stream didn't open".into());
+                        }
+                        i.wake();
                     }
                     if let Some(cb) = feed.on_result.lock().unwrap().take() { cb(false); }
                 }
@@ -440,6 +447,12 @@ impl Inner {
         }
     }
 
+    /// Tell the owner the state changed with no new frame to show for it (see `set_frame_callback`). Not under a lock.
+    fn wake(&self) {
+        let cb = self.on_frame.lock().unwrap().clone();
+        if let Some(cb) = cb { cb(); }
+    }
+
     fn speed(&self) -> f64 { f64::from_bits(self.speed.load(Ordering::Relaxed)) }
     fn set_speed_value(&self, v: f64) { self.speed.store(v.to_bits(), Ordering::Relaxed) }
 
@@ -459,9 +472,12 @@ impl Inner {
                 feeds.pending = None;
             }
         }
-        let mut c = self.core.lock().unwrap();
-        c.handing_over = false;
-        if f.seeking_to.lock().unwrap().is_some() { c.seeking_to = None; }
+        {
+            let mut c = self.core.lock().unwrap();
+            c.handing_over = false;
+            if f.seeking_to.lock().unwrap().is_some() { c.seeking_to = None; }
+        }
+        self.wake();
     }
 
     /// The replacement's first keyframe (network thread): make it the active stream.
@@ -557,15 +573,18 @@ impl Inner {
     }
 
     fn ended(&self, error: Option<String>) {
-        let mut c = self.core.lock().unwrap();
-        c.seeking_to = None;
-        match error {
-            Some(e) => {
-                c.phase = Phase::Error;
-                c.error = Some(e);
+        {
+            let mut c = self.core.lock().unwrap();
+            c.seeking_to = None;
+            match error {
+                Some(e) => {
+                    c.phase = Phase::Error;
+                    c.error = Some(e);
+                }
+                None => c.phase = Phase::Ended,
             }
-            None => c.phase = Phase::Ended,
         }
+        self.wake();
     }
 
     /// A picture went on screen (decoder thread).
@@ -624,17 +643,20 @@ impl DecoderListener for DecListener {
         let ts = frame.timestamp_ms;
         *i.latest.lock().unwrap() = Some(frame);
         i.frame_serial.fetch_add(1, Ordering::Release);
-        let cb = i.on_frame.lock().unwrap().clone();
-        if let Some(cb) = cb { cb(); }
+        // (The state first: the redraw this asks for should see the phase and position this frame brings.)
         i.on_rendered(ts);
+        i.wake();
     }
 
     fn on_error(&self, message: &str) {
         if let Some(i) = self.0.upgrade() {
-            let mut c = i.core.lock().unwrap();
-            c.phase = Phase::Error;
-            c.error = Some(message.to_string());
-            c.seeking_to = None;
+            {
+                let mut c = i.core.lock().unwrap();
+                c.phase = Phase::Error;
+                c.error = Some(message.to_string());
+                c.seeking_to = None;
+            }
+            i.wake();
         }
     }
 }

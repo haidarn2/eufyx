@@ -54,6 +54,8 @@ use winit::window::{Fullscreen, Window, WindowId};
 #[derive(Debug, Clone, Copy)]
 pub enum UserEvent {
     Repaint,
+    /// A frame is wanted by this time (egui's delayed repaints: a timer, a tooltip, the text cursor).
+    RepaintAt(Instant),
 }
 
 /// How long the window may be minimised before streams and HomeBase sessions are dropped (as on Android).
@@ -154,8 +156,13 @@ impl ApplicationHandler<UserEvent> for App {
         let egui_ctx = egui::Context::default();
         theme::apply(&egui_ctx);
         let proxy = self.proxy.clone();
-        egui_ctx.set_request_repaint_callback(move |_| {
-            let _ = proxy.send_event(UserEvent::Repaint);
+        // egui calls this for delayed requests too (`request_repaint_after`): only a zero delay is a frame now, or
+        // every page with a timer on it would redraw at the display's rate.
+        egui_ctx.set_request_repaint_callback(move |info| {
+            let ev = if info.delay.is_zero() { Some(UserEvent::Repaint) } else { Instant::now().checked_add(info.delay).map(UserEvent::RepaintAt) };
+            if let Some(ev) = ev {
+                let _ = proxy.send_event(ev);
+            }
         });
         let egui_state = egui_winit::State::new(egui_ctx.clone(), egui::ViewportId::ROOT, &window, Some(window.scale_factor() as f32), None, None);
         let p2 = self.proxy.clone();
@@ -172,6 +179,12 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Repaint => {
                 if let Some(r) = &self.running {
                     r.window.request_redraw();
+                }
+            }
+            // (about_to_wait, which runs after this, sets the wake-up.)
+            UserEvent::RepaintAt(at) => {
+                if let Some(r) = self.running.as_mut() {
+                    r.repaint_at = Some(r.repaint_at.map_or(at, |t| t.min(at)));
                 }
             }
         }
