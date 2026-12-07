@@ -154,6 +154,9 @@ pub struct EventsUi {
 }
 
 impl EventsUi {
+    /// The camera menu or the calendar is up: Esc is theirs (not also "back to the cameras").
+    pub fn popup_open(&self) -> bool { self.camera_menu.is_some() || self.calendar.is_some() }
+
     /// Returns an event to play.
     pub fn show(&mut self, ui: &mut Ui, m: &mut Model, f5: bool) -> Option<RecordedEvent> {
         let mut play = None;

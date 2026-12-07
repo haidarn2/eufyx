@@ -33,6 +33,12 @@ enum Done {
     Delete { res: Vec<(String, Result<DeleteOutcome, String>)>, asked: usize },
 }
 
+/// An edit as it now stands in the lists (the Events tab's are changed here; a player's own list takes these).
+pub enum Change {
+    Favorite { sn: String, id: String, on: bool },
+    Removed { sn: String, ids: Vec<String> },
+}
+
 pub struct EventEdits {
     tx: Tx<Done>,
     rx: std::sync::mpsc::Receiver<Done>,
@@ -42,6 +48,8 @@ pub struct EventEdits {
     note: Option<(String, Color32, Instant)>,
     /// Bumped when a delete removed events (the Events tab clears its selection).
     pub deleted_gen: u64,
+    /// The edits made since the app last took them (see [`Change`]).
+    pub changes: Vec<Change>,
 }
 
 fn key(e: &RecordedEvent) -> String { format!("{}{}", e.sn, e.id) }
@@ -49,13 +57,14 @@ fn key(e: &RecordedEvent) -> String { format!("{}{}", e.sn, e.id) }
 impl EventEdits {
     pub fn new(ctx: &egui::Context) -> EventEdits {
         let (tx, rx) = rt::channel(ctx);
-        EventEdits { tx, rx, confirm: None, deleting: false, in_flight: HashMap::new(), note: None, deleted_gen: 0 }
+        EventEdits { tx, rx, confirm: None, deleting: false, in_flight: HashMap::new(), note: None, deleted_gen: 0, changes: Vec::new() }
     }
 
     pub fn dialog_open(&self) -> bool { self.confirm.is_some() }
     pub fn deleting(&self) -> bool { self.deleting }
 
-    fn set_favorite_in_model(m: &mut Model, sn: &str, id: &str, on: bool) {
+    fn set_favorite_in_model(&mut self, m: &mut Model, sn: &str, id: &str, on: bool) {
+        self.changes.push(Change::Favorite { sn: sn.to_string(), id: id.to_string(), on });
         for d in m.events.days.iter_mut() {
             if let Some(list) = d.events.as_mut() {
                 for e in list.iter_mut().filter(|e| e.sn == sn && e.id == id) {
@@ -84,13 +93,13 @@ impl EventEdits {
                     self.in_flight.remove(&format!("{sn}{id}"));
                     match res {
                         Ok(now) => {
-                            Self::set_favorite_in_model(m, &sn, &id, now);
+                            self.set_favorite_in_model(m, &sn, &id, now);
                             if now != wanted {
                                 self.note = Some(("The HomeBase didn't keep the change".into(), WARN, Instant::now()));
                             }
                         }
                         Err(e) => {
-                            Self::set_favorite_in_model(m, &sn, &id, !wanted);
+                            self.set_favorite_in_model(m, &sn, &id, !wanted);
                             m.log(&format!("[app] favourite failed: {e}"));
                             self.note = Some((format!("Couldn't change the favourite: {e}"), BAD, Instant::now()));
                         }
@@ -104,6 +113,7 @@ impl EventEdits {
                         match r {
                             Ok(o) => {
                                 removed += o.removed.len();
+                                self.changes.push(Change::Removed { sn: sn.clone(), ids: o.removed.to_vec() });
                                 for d in m.events.days.iter_mut() {
                                     if let Some(list) = d.events.as_mut() {
                                         list.retain(|e| !(e.sn == sn && o.removed.contains(&e.id)));
@@ -161,7 +171,7 @@ impl EventEdits {
             return;
         }
         self.in_flight.insert(k, on);
-        Self::set_favorite_in_model(m, &e.sn, &e.id, on);
+        self.set_favorite_in_model(m, &e.sn, &e.id, on);
         let (b, tx) = (m.backend.clone(), self.tx.clone());
         rt::spawn(async move {
             let res = b.set_favorite(&e.sn, &e.id, on).await.map_err(|x| x.to_string());

@@ -301,8 +301,9 @@ impl App {
                 }
             }
             Screen::Grid(g) => {
+                let popup = g.picker_open();
                 nav = g.show(root, &mut self.model);
-                if esc && nav.is_none() {
+                if esc && nav.is_none() && !popup {
                     nav = Some(Nav::Back);
                 }
             }
@@ -323,14 +324,22 @@ impl App {
                 }
             }
             Screen::Home => {
+                let popup = self.tab == Tab::Events && self.events.popup_open();
                 nav = self.tabs(root, f5);
-                if esc && nav.is_none() && self.tab != Tab::Cameras {
+                if esc && nav.is_none() && !popup && self.tab != Tab::Cameras {
                     self.tab = Tab::Cameras;
                 }
             }
         }
         // Favourites and deletes asked for by an event row (the Events tab or the player's list).
         self.edits.show(root, &mut self.model);
+        // (A player keeps its own list of the day's events: the star and the row there follow too.)
+        let changes = std::mem::take(&mut self.edits.changes);
+        if let Screen::Player(p, _) = &mut self.screen {
+            for c in &changes {
+                p.ctl.apply_edit(c);
+            }
+        }
         if let Some(n) = nav {
             self.go(n);
             root.ctx().request_repaint();

@@ -633,6 +633,20 @@ impl Controller {
 
     /// A preset (None: home): the camera moves there and takes the zoom it was saved with; the zoom rail follows.
     /// False when moves are on hold.
+    /// A favourite or a delete made from an event row: the same in this player's own list.
+    pub fn apply_edit(&mut self, c: &crate::event_edit::Change) {
+        use crate::event_edit::Change;
+        match c {
+            Change::Favorite { sn, id, on } if *sn == self.sn => {
+                for e in self.events.iter_mut().chain(self.clip.iter_mut()).filter(|e| e.id == *id) {
+                    e.favorite = *on;
+                }
+            }
+            Change::Removed { sn, ids } if *sn == self.sn => self.events.retain(|e| !ids.contains(&e.id)),
+            _ => {}
+        }
+    }
+
     pub fn go_to_preset(&mut self, preset: Option<i32>) -> bool { self.go_to_preset_then(preset, None) }
 
     /// The same; `done` hears whether the camera took the move (for a step that must only follow a move that went).

@@ -60,6 +60,9 @@ fn chosen(m: &Model) -> Vec<Device> {
 }
 
 impl GridScreen {
+    /// The camera picker is up: Esc closes it (not also the grid).
+    pub fn picker_open(&self) -> bool { self.picker.is_some() }
+
     pub fn new(m: &mut Model, media: &Media) -> GridScreen {
         let mut g = GridScreen { tiles: Vec::new(), gpu: media.gpu.clone(), renderer: media.renderer.clone(), repaint: media.repaint.clone(), picker: None, paused: false };
         g.rebuild(m);
