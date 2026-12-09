@@ -17,6 +17,12 @@ import java.util.concurrent.TimeUnit
  * modulus ("Android") on the next start. It is re-sent every 3 s until video flows, then only after 6 s of
  * silence. Stop: 1350/1004. Frames are delivered on the session's receive thread.
  *
+ * A camera that is its own station (no HomeBase: [ownSession]) takes the SDK's own-session start instead
+ * (`startLiveMedia` / `startLiveJson`, index.js ~18100–18245): outer 1700 `{commandType: 1000, data: {…, encryptkey}}`
+ * level-2 sealed (frame type 10), where `encryptkey` is our RSA modulus that each keyframe's media key comes wrapped
+ * in; held with a bare 1139 every 3 s once it flows; stopped with the 4-byte channel under 1004. Built from the SDK
+ * alone, untested on hardware (no such camera here).
+ *
  * Dual-lens S4 (`lens` non-null; research/probes-2.md §1): the camera remembers the last lens a start asked for and
  * gives it to starts that don't say, so every start says. One lens or picture-in-picture are start fields
  * ([lensFields]); both lenses stacked need the plain start followed by `1350/6202 {camera_id:0, channel_id,
@@ -32,6 +38,8 @@ internal class LiveStream(
     private val log: (String) -> Unit,
     /** What a dual-lens camera should send; null for every other camera (today's start, untouched). */
     private val lens: Lens? = null,
+    /** The camera is its own station (no HomeBase): the own-session start, keepalive and stop. */
+    private val ownSession: Boolean = false,
     /**
      * A recording file on the station to play instead of live (APP_CMD_RECORD_VIEW, 1350/1025 `{key, filepath,
      * ClientOS, channel}`: the eufy plugin's event-clip open for a HomeBase 3 before 4.2.0.0). Same key exchange and
@@ -65,6 +73,26 @@ internal class LiveStream(
         const val BOTH_WAIT_MS = 2_000L
         /** How long PTZ / picture-in-picture wait out recording keyframes before showing whatever comes. */
         const val PIP_WAIT_MS = 3_000L
+
+        /** The own-session start's frame type (SDK `START_LIVE_FRAME_TYPE_L2`). */
+        const val OWN_START_FRAME_TYPE = 10
+
+        /**
+         * The own-session START_LIVE body (SDK `startLiveJson`, every field byte-verified there against the eufy
+         * app's own start): `encryptkey` is the RSA modulus the camera wraps each keyframe's media key with.
+         */
+        fun ownSessionStart(channel: Int, accountId: String, encryptKey: String, nowMs: Long): String = jsonString(linkedMapOf(
+            "commandType" to Cmd.START_LIVE,
+            "data" to linkedMapOf(
+                "cmd" to Cmd.START_LIVE, "account_id" to accountId, "accountId" to accountId, "mValueStrSub" to accountId,
+                "mChannel" to channel, "mValue3" to 0, "mValue5" to 0, "msg_id" to 1, "camera_type" to 0, "entrytype" to 0,
+                "extValue" to Cmd.START_LIVE, "ivalue" to 1, "restore" to 0, "streamtype" to 2, "video_type" to 12,
+                "timestamp" to nowMs, "transaction" to nowMs.toString(), "encryptkey" to encryptKey,
+            ),
+        ))
+
+        /** The own-session stop body: the channel as a little-endian uint32. */
+        fun ownSessionStop(channel: Int): ByteArray = byteArrayOf(channel.toByte(), (channel shr 8).toByte(), (channel shr 16).toByte(), (channel shr 24).toByte())
     }
 
     /** BOTH: the 6202 is due at the next video unit (after each start). */
@@ -82,7 +110,8 @@ internal class LiveStream(
     private val ecc = Crypto.generateEc()
     private val decoder = VideoFrameDecoder(ecc.privateKey)
     private var rsa: Crypto.RsaPair? = null
-    private var startKey = "ecc"
+    // An own-session camera wraps its media keys in the RSA modulus of the start (it is never offered a P-256 key).
+    private var startKey = if (ownSession) "rsa" else "ecc"
     private var keyAnswered = false
     private var unitOpenedBy = "plain"
     // Live pieces seen on a HomeBase 3 are whole units up to ~330 KB; accept both known split sizes to be safe.
@@ -142,6 +171,10 @@ internal class LiveStream(
             flowing = false
             awaitingSince = now
             sendStart()
+        } else if (ownSession && now - lastStartAt >= 3000) {
+            // An own-session stream needs its keepalive (the SDK measured one go quiet at 13.6 s without it).
+            lastStartAt = now
+            session.sendCommand(Cmd.STREAM_KEEPALIVE, channel)
         }
         if (!session.isConnected) finish(IllegalStateException("P2P session lost"))
     }
@@ -155,6 +188,13 @@ internal class LiveStream(
         } else {
             val r = rsa ?: Crypto.generateRsa1024().also { rsa = it }
             key = r.modulusHex; clientOs = "Android"
+        }
+        if (ownSession && recordPath == null) {
+            val body = ownSessionStart(channel, session.adminUserId, key, System.currentTimeMillis())
+            if (!session.sendRawLevel2(body.toByteArray(), channel, Cmd.CONTROL_PAYLOAD, signCode = 8, streamId = OWN_START_FRAME_TYPE)) {
+                log("[live ch$channel] own-session start not sent (no level-2 key)")
+            }
+            return
         }
         if (recordPath != null) {
             val ok = session.sendMediaPayloadLevel2(RECORD_VIEW_CMD, channel, linkedMapOf("key" to key, "filepath" to recordPath, "ClientOS" to clientOs, "channel" to channel))
@@ -345,7 +385,10 @@ internal class LiveStream(
         session.frameListeners -= frameListener
         session.videoGapListeners -= gapListener
         try {
-            if (session.isConnected) session.sendMediaPayloadLevel2(Cmd.STOP_REALTIME_MEDIA, channel, emptyMap<String, Any>())
+            if (session.isConnected) {
+                if (ownSession) session.sendRawLevel2(ownSessionStop(channel), channel, Cmd.STOP_REALTIME_MEDIA, signCode = 8)
+                else session.sendMediaPayloadLevel2(Cmd.STOP_REALTIME_MEDIA, channel, emptyMap<String, Any>())
+            }
         } catch (_: Exception) {}
         log("[live ch$channel] stopped: ${videoUnits} video${if (gatedUnits > 0) " (+$gatedUnits held back for the lens asked for)" else ""}, ${audioFrames} audio, first frame ${firstFrameMs} ms${error?.let { ", error: ${it.message}" } ?: ""}")
         if (notify) try { sink.onEnd(error) } catch (_: Exception) {}

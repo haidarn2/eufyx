@@ -233,9 +233,10 @@ class DirectBackend(
     internal suspend fun controlSession(sn: String): P2PSession =
         stations.openControlSession(info(sn).stationSn) ?: stations.controlSession(stationAddr(sn))
 
+    /** The camera's channel on its station: its HomeBase's, or (a camera that is its own station) its own, 0 when unstated. */
     internal suspend fun cameraChannel(sn: String): Int {
         val i = info(sn)
-        if (!i.attached) throw UnsupportedOperationException("${sn.takeLast(4)} is not attached to a HomeBase (only HomeBase cameras are supported)")
+        if (!i.attached) return i.channel ?: 0
         return i.channel ?: throw IllegalStateException("no channel for ${sn.takeLast(4)}")
     }
 
@@ -344,13 +345,16 @@ class DirectBackend(
                 if (i.device.props["enabled"] == false) throw IllegalStateException("the camera is switched off")
                 val channel = cameraChannel(sn)
                 val t0 = System.currentTimeMillis()
-                val session = stations.mediaSession(stationAddr(sn), "${sn.takeLast(4)}/live")
-                log("[live ${sn.takeLast(4)}] media session ready in ${System.currentTimeMillis() - t0} ms")
-                if (handle.closed) { session.close("live closed before it started"); return@launch }
+                // A camera that is its own station streams over its one session, as the SDK does (no second session,
+                // no spare: a battery camera would stay awake for it); a HomeBase camera gets a session of its own.
+                val own = !i.attached
+                val session = if (own) controlSession(sn) else stations.mediaSession(stationAddr(sn), "${sn.takeLast(4)}/live")
+                log("[live ${sn.takeLast(4)}] ${if (own) "own" else "media"} session ready in ${System.currentTimeMillis() - t0} ms")
+                if (handle.closed) { if (!own) session.close("live closed before it started"); return@launch }
                 // Only the dual-lens S4 takes lens fields (and needs them: it remembers the last choice).
-                val ls = LiveStream(session, channel, sink, handle.wantAudio, log, if (LiveStream.isDualLens(i.model)) lens else null) {
+                val ls = LiveStream(session, channel, sink, handle.wantAudio, log, if (LiveStream.isDualLens(i.model)) lens else null, ownSession = own) {
                     // Let the stop be acknowledged before the session ends.
-                    scope.launch { delay(400); session.close("live stream ended") }
+                    if (!own) scope.launch { delay(400); session.close("live stream ended") }
                 }
                 handle.stream = ls
                 ls.start()

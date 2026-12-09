@@ -270,7 +270,9 @@ internal object Control {
      * `error_info == -503` is "done". Up to a minute. Only on the user's confirmed request.
      */
     suspend fun calibrate(b: DirectBackend, sn: String): Calibration {
-        if (!b.info(sn).device.hasPtz) throw UnsupportedOperationException("${sn.takeLast(4)} has no pan/tilt")
+        val dev = b.info(sn).device
+        if (!dev.hasPtz) throw UnsupportedOperationException("${sn.takeLast(4)} has no pan/tilt")
+        if (!dev.dualLens) throw UnsupportedOperationException("calibration is only offered on the eufyCam S4")
         val ch = b.cameraChannel(sn)
         val s = b.controlSession(sn)
         if (!s.hasLevel2Key && !s.awaitLevel2(8_000)) throw IllegalStateException("the HomeBase session isn't ready (no level-2 key)")
@@ -314,9 +316,17 @@ internal object Control {
         return zoom
     }
 
+    /**
+     * The pan/tilt operations built from eufy's S4 plugin and measured on the S4 alone: refused for other cameras
+     * rather than sent to firmware that may read the same ids differently.
+     */
+    fun s4Only(op: PtzOp) = op is PtzOp.Aim || op is PtzOp.Tracking || op is PtzOp.Linkage || op is PtzOp.AutoCruise ||
+        op == PtzOp.CruiseOnce || op == PtzOp.LookAround || op is PtzOp.DefaultAngle || op is PtzOp.DefaultAngleIdle
+
     suspend fun ptz(b: DirectBackend, sn: String, op: PtzOp) {
         val dev = b.info(sn).device
         if (!dev.hasPtz) throw UnsupportedOperationException("${sn.takeLast(4)} has no pan/tilt")
+        if (s4Only(op) && !dev.dualLens) throw UnsupportedOperationException("that is only offered on the eufyCam S4")
         when (op) {
             is PtzOp.Move -> {
                 val dir = ROTATE[op.direction] ?: throw IllegalArgumentException("direction must be left/right/up/down")

@@ -13,6 +13,12 @@
 //! with the sticky lens behind it); then nothing until a stacked keyframe (or 2 s), so the picture doesn't flip from one
 //! lens to two and back. The PTZ lens and picture-in-picture likewise wait (≤ 3 s) past a leading recording keyframe. Frame sizes come from each
 //! keyframe's own SPS.
+//!
+//! A camera that is its own station (no HomeBase: `own_session`) takes the SDK's own-session start instead
+//! (`startLiveMedia` / `startLiveJson`, index.js ~18100–18245): outer 1700 `{commandType: 1000, data: {…, encryptkey}}`
+//! level-2 sealed (frame type 10), where `encryptkey` is our RSA modulus that each keyframe's media key comes wrapped in;
+//! held with a bare 1139 every 3 s once it flows; stopped with the 4-byte channel under 1004. Built from the SDK alone,
+//! untested on hardware (no such camera here).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -50,6 +56,24 @@ pub(crate) fn start_payload(os: &str, account_id: &str, key: &str, lens: Option<
     let mut p = j::json!({"ClientOS": os, "accountId": account_id, "camera_type": 0, "entrytype": 0, "key": key, "streamtype": 2});
     if let (Some(l), serde_json::Value::Object(m)) = (lens, &mut p) { m.extend(lens_fields(l)); }
     p
+}
+
+/// The own-session start's frame type (SDK `START_LIVE_FRAME_TYPE_L2`).
+const OWN_START_FRAME_TYPE: u8 = 10;
+/// SDK `CMD_START_LIVE`: the own-session start's inner command.
+const START_LIVE: i32 = 1000;
+/// SDK `CMD_STREAM_KEEPALIVE`: holds an own-session stream.
+const STREAM_KEEPALIVE: u16 = 1139;
+
+/// The own-session START_LIVE body (SDK `startLiveJson`, every field byte-verified there against the eufy app's own
+/// start): `encryptkey` is the RSA modulus the camera wraps each keyframe's media key with.
+pub(crate) fn own_session_start(channel: u8, account_id: &str, encrypt_key: &str, now_ms: i64) -> String {
+    j::json!({"commandType": START_LIVE, "data": {
+        "cmd": START_LIVE, "account_id": account_id, "accountId": account_id, "mValueStrSub": account_id,
+        "mChannel": channel, "mValue3": 0, "mValue5": 0, "msg_id": 1, "camera_type": 0, "entrytype": 0,
+        "extValue": START_LIVE, "ivalue": 1, "restore": 0, "streamtype": 2, "video_type": 12,
+        "timestamp": now_ms, "transaction": now_ms.to_string(), "encryptkey": encrypt_key,
+    }}).to_string()
 }
 
 /// Both lenses stacked (wide over PTZ): a frame clearly taller than wide.
@@ -110,6 +134,8 @@ pub(crate) struct LiveStream {
     pub audio: AtomicBool,
     /// S4 only (None: any other camera, today's start).
     lens: Option<Lens>,
+    /// The camera is its own station (no HomeBase): the own-session start, keepalive and stop.
+    own_session: bool,
     log: Log,
     on_stopped: Box<dyn Fn() + Send + Sync>,
     ecc_public_hex: String,
@@ -124,12 +150,12 @@ enum Out { Video(VideoCodec, bool, i64, u32, u32, Vec<u8>), Audio(i64, Vec<u8>, 
 
 impl LiveStream {
     #[allow(clippy::too_many_arguments)]
-    pub fn start(session: Arc<P2PSession>, channel: u8, sink: Arc<dyn MediaSink>, audio: bool, lens: Option<Lens>, log: Log, rt: tokio::runtime::Handle, on_stopped: Box<dyn Fn() + Send + Sync>) -> Arc<LiveStream> {
+    pub fn start(session: Arc<P2PSession>, channel: u8, sink: Arc<dyn MediaSink>, audio: bool, lens: Option<Lens>, own_session: bool, log: Log, rt: tokio::runtime::Handle, on_stopped: Box<dyn Fn() + Send + Sync>) -> Arc<LiveStream> {
         let ecc = EcPair::generate();
         let ecc_public_hex = crate::bytes::hex(&ecc.public_uncompressed()[1..65]);
         let now = Instant::now();
         let ls = Arc::new(LiveStream {
-            session: session.clone(), channel, sink, audio: AtomicBool::new(audio), lens, log, on_stopped, ecc_public_hex,
+            session: session.clone(), channel, sink, audio: AtomicBool::new(audio), lens, own_session, log, on_stopped, ecc_public_hex,
             stopped: AtomicBool::new(false), started: now, rt: rt.clone(),
             st: Mutex::new(State {
                 decoder: VideoFrameDecoder::new(ecc.secret),
@@ -152,7 +178,19 @@ impl LiveStream {
             l.finish(Some(format!("P2P session ended: {reason}")), true);
         }));
         ls.st.lock().unwrap().guards = vec![g1, g2, g3];
-        ls.send_start();
+        if own_session {
+            // An own-session camera wraps its media keys in the start's RSA modulus (it is never offered a P-256
+            // key): make one off this thread, then start.
+            { let mut st = ls.st.lock().unwrap(); st.start_rsa = true; st.rsa_generating = true; }
+            let me = ls.clone();
+            rt.spawn_blocking(move || {
+                let r = crypto::generate_rsa1024().map(Arc::new);
+                me.st.lock().unwrap().rsa = r;
+                if !me.stopped.load(Ordering::Acquire) { me.send_start(); }
+            });
+        } else {
+            ls.send_start();
+        }
         let w = Arc::downgrade(&ls);
         rt.spawn(async move {
             let mut iv = tokio::time::interval(Duration::from_secs(1));
@@ -171,6 +209,7 @@ impl LiveStream {
         let now = Instant::now();
         let mut end = None;
         let mut start = false;
+        let mut keepalive = false;
         {
             let mut st = self.st.lock().unwrap();
             if !st.flowing {
@@ -181,8 +220,13 @@ impl LiveStream {
                 st.flowing = false;
                 st.awaiting_since = now;
                 start = true;
+            } else if self.own_session && now.duration_since(st.last_start_at) >= Duration::from_secs(3) {
+                // An own-session stream needs its keepalive (the SDK measured one go quiet at 13.6 s without it).
+                st.last_start_at = now;
+                keepalive = true;
             }
         }
+        if keepalive { self.session.send_command(STREAM_KEEPALIVE, self.channel); }
         if start { self.send_start(); }
         if !self.session.is_connected() { end = Some("P2P session lost".into()); }
         if let Some(e) = end { self.finish(Some(e), true); }
@@ -203,6 +247,13 @@ impl LiveStream {
             if matches!(self.lens, Some(Lens::Ptz | Lens::PipWide | Lens::PipPtz)) { st.shape_gate = Some((Instant::now() + ONE_WAIT, false)); }
             ko
         };
+        if self.own_session {
+            let body = own_session_start(self.channel, &self.session.admin_user_id, &key, now_ms());
+            if !self.session.send_raw_level2(body.as_bytes(), self.channel, cmd::CONTROL_PAYLOAD, 8, OWN_START_FRAME_TYPE) {
+                (self.log)(&format!("[live ch{}] own-session start not sent (no level-2 key)", self.channel));
+            }
+            return;
+        }
         let payload = start_payload(os, &self.session.admin_user_id, &key, self.lens);
         if !self.session.send_media_payload_level2(cmd::START_REALTIME_MEDIA, self.channel, payload) {
             (self.log)(&format!("[live ch{}] start not sent (no level-2 key)", self.channel));
@@ -375,7 +426,10 @@ impl LiveStream {
             st.guards.clear();
             (st.video_units, st.audio_frames, st.first_frame_ms)
         };
-        if self.session.is_connected() { self.session.send_media_payload_level2(cmd::STOP_REALTIME_MEDIA, self.channel, j::json!({})); }
+        if self.session.is_connected() {
+            if self.own_session { self.session.send_raw_level2(&(self.channel as u32).to_le_bytes(), self.channel, cmd::STOP_REALTIME_MEDIA as u16, 8, 0); }
+            else { self.session.send_media_payload_level2(cmd::STOP_REALTIME_MEDIA, self.channel, j::json!({})); }
+        }
         (self.log)(&format!("[live ch{}] stopped: {units} video, {audio} audio, first frame {:?} ms{}", self.channel, first, error.as_ref().map(|e| format!(", error: {e}")).unwrap_or_default()));
         if notify { self.sink.on_end(error); }
         (self.on_stopped)();
@@ -388,6 +442,15 @@ impl LiveStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn own_session_start_body() {
+        // SDK startLiveJson's level-2 body, field for field and in its order.
+        let b = own_session_start(0, "acct", "C0FFEE", 1_700_000_000_123);
+        assert_eq!(b, concat!(r#"{"commandType":1000,"data":{"cmd":1000,"account_id":"acct","accountId":"acct","mValueStrSub":"acct","#,
+            r#""mChannel":0,"mValue3":0,"mValue5":0,"msg_id":1,"camera_type":0,"entrytype":0,"extValue":1000,"ivalue":1,"restore":0,"#,
+            r#""streamtype":2,"video_type":12,"timestamp":1700000000123,"transaction":"1700000000123","encryptkey":"C0FFEE"}}"#));
+    }
 
     #[test]
     fn lens_start_payloads() {

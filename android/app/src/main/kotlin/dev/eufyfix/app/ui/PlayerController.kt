@@ -62,7 +62,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     var lens by mutableStateOf(model.settings.lensView(sn))
         private set
     /** A dual-lens camera (the S4): live takes the lens choice at the stream (see Lens). */
-    val dualLens: Boolean get() = device?.model?.startsWith("T8172") == true
+    val dualLens: Boolean get() = device?.dualLens == true
     var muted by mutableStateOf(model.settings.muted)
         private set
     var message by mutableStateOf<String?>(null)

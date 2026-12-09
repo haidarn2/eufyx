@@ -177,6 +177,13 @@ Command line: `--tray` starts hidden in the tray (what "Start with Windows" uses
 
 ## Notes
 
+- Models: the HomeBase 3, eufyCam S4, eufyCam 3, eufyCam Professional and the Smart Lock C220 are tested. About 60
+  more eufy cameras, doorbells and HomeBases are supported from the SDK's tables but untested (the list and what
+  each gets are in [`android/README.md`](../android/README.md), Status), and a camera model in no table still gets
+  live view and events. Pan/tilt cameras other than the S4 get the pad, zoom, turn speed and presets; aiming,
+  tracking, linkage, calibration, cruise, the default angle and the lens picker are the S4's. Cameras without a
+  HomeBase stream with the SDK's own-session start (untested).
+
 - The protocol notes live in [`android/core/PROTOCOL.md`](../android/core/PROTOCOL.md) and
   [`research/`](../research/); module docs in each `.rs` file say which Kotlin file it ports.
 - eufy keeps one push registration per sign-in, so the Windows app registers under its own sign-in. Sign in to

@@ -30,6 +30,12 @@ data class Device(
             else -> CameraState.ON
         }
     val hasPtz: Boolean get() = "ptz" in capabilities
+    /**
+     * The eufyCam S4 (T8172): two lenses in one picture, and the pan/tilt extras built and measured on it alone
+     * (go-anywhere aim, tracking, linkage, calibration, cruise, default angle). Other pan/tilt cameras get the pad,
+     * zoom, turn speed and presets.
+     */
+    val dualLens: Boolean get() = model.startsWith("T8172")
     /** The HomeBase's time-zone rule (POSIX TZ), when the cloud record has one. */
     val timeZone: String? get() = props["timeZone"] as? String
     /** The camera can be switched on/off from the app (`setProperty(sn, "enabled", Boolean)`). */

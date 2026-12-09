@@ -25,7 +25,7 @@ class PropertiesTest {
         val hb = Properties.resolve("T8030", mapOf(1224 to "1", 1176 to "192.168.1.250"))
         assertEquals(1, hb["armingMode"])
         assertEquals("192.168.1.250", hb["ipAddress"])
-        assertEquals("station", Properties.codecOf("t8030"))
+        assertEquals("station", Properties.specsFor("t8030")?.codec)
         assertEquals(88, Properties.resolve("T9999", mapOf(1101 to "88"))["battery"]) // dictionary names still apply
     }
 

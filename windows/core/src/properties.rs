@@ -64,9 +64,6 @@ pub(crate) fn dictionary(id: i32) -> Option<&'static ParamDef> {
     DICTIONARY.binary_search_by_key(&id, |(k, _)| *k).ok().map(|i| &DICTIONARY[i].1)
 }
 
-/// "camera" | "station" | "lock" | … for a model; None when the model is unknown to the tables.
-pub(crate) fn codec_of(model: &str) -> Option<&'static str> { specs_for(model).map(|s| s.codec) }
-
 pub(crate) fn resolve(model: &str, params: &BTreeMap<i32, String>) -> BTreeMap<String, PropValue> {
     let specs = specs_for(model);
     let by = specs.map(|s| s.by_param());
@@ -169,9 +166,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn untested_models_from_the_sdk() {
+        // Pan/tilt where the SDK grants it, the S4's dual lens nowhere else.
+        for m in ["T8416", "T8410", "T8411", "T8417", "T8423", "T8425", "T8170", "T8171"] {
+            assert!(specs_for(m).unwrap().capabilities.contains(&"ptz"), "{m}");
+        }
+        for m in ["T8161", "T8162", "T8400", "T8424", "T8210", "T8214"] {
+            let s = specs_for(m).unwrap();
+            assert_eq!(s.codec, "camera", "{m}");
+            assert!(s.capabilities.contains(&"video") && !s.capabilities.contains(&"ptz"), "{m}");
+        }
+        assert_eq!(specs_for("T8010").map(|s| s.codec), Some("station"));
+        // An indoor camera reports "camera off" as 1035 (a disable bit) or 2001 (an enable bit).
+        let p: BTreeMap<i32, String> = [(1035, "0".to_string())].into_iter().collect();
+        assert_eq!(resolve("T8416", &p).get("enabled"), Some(&PropValue::Bool(true)));
+        let p: BTreeMap<i32, String> = [(2001, "0".to_string())].into_iter().collect();
+        assert_eq!(resolve("T8416", &p).get("enabled"), Some(&PropValue::Bool(false)));
+    }
+
+    #[test]
     fn tables_load() {
         assert!(specs_for("t8172").is_some());
-        assert_eq!(codec_of("T8030"), Some("station"));
+        assert_eq!(specs_for("T8030").map(|s| s.codec), Some("station"));
         assert_eq!(dictionary(1101).unwrap().name, "battery");
         let mut p = BTreeMap::new();
         p.insert(1101, "87".to_string());

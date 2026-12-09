@@ -641,7 +641,7 @@ const MODEL_NAMES: &[(&str, &str)] = &[
     ("T8124R", "SoloCam S230"), ("T8126", "eufy 4G LTE Cam E10"), ("T8130", "SoloCam E20"), ("T8131", "SoloCam E40"),
     ("T8134", "SoloCam C20"), ("T8140", "eufyCam 2 Pro"), ("T8142", "eufyCam 2C Pro"), ("T8144", "eufyCam E40"),
     ("T814X", "eufyCam C37"), ("T8150", "4G Starlight Camera"), ("T8151", "4G Starlight Camera"), ("T8160", "eufyCam 3"),
-    ("T8161", "eufyCam 3C"), ("T8162", "eufyCam S3 Pro"), ("T8165", "eufyCam C39"), ("T8170E", "SoloCam S340"),
+    ("T8161", "eufyCam 3C"), ("T8162", "eufyCam S3 Pro"), ("T8165", "eufyCam C39"), ("T8170", "SoloCam S340"), ("T8170E", "SoloCam S340"),
     ("T8171", "eufy SoloCam E30"), ("T8172", "eufyCam S4"), ("T8173", "SoloCam E42"), ("T8174", "eufyCam E52"),
     ("T817L", "eufyCam C31"), ("T8180", "SoloCam E50"), ("T8191", "SoloCam E60"), ("T81A0", "Solar Wall Light Cam S120"),
     ("T8200", "Video Doorbell 2K"), ("T8200X", "Video Doorbell 2K"), ("T8201", "Video Doorbell 1080p"), ("T8201X", "Video Doorbell 1080p"),

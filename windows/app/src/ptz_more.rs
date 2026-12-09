@@ -1,7 +1,8 @@
 //! The PTZ pad's "more" panel (the web player's `PtzPanel.renderMore`): turn speed, auto-tracking and bullet→PTZ
 //! linkage, calibration, cruise (auto-cruise, play the route once, a 360° look), the return to a default angle, and the
-//! saved views with their pictures (go there, make one home, delete one). Everything here only ever runs on the
-//! user's click; deleting a preset and calibrating ask first.
+//! saved views with their pictures (go there, make one home, delete one). Tracking, linkage, calibration, cruise and
+//! the default angle are the S4's alone; other pan/tilt cameras get turn speed and the saved views. Everything here
+//! only ever runs on the user's click; deleting a preset and calibrating ask first.
 //!
 //! Values shown: what the camera reports in its params, else what was last set from here, else eufy's default (the
 //! S4 reports none of these, so mostly the last value set here).
@@ -380,17 +381,53 @@ impl PtzMore {
 
     fn body(&mut self, ui: &mut Ui, m: &mut Model, ctl: &mut Controller) {
         ui.spacing_mut().item_spacing.y = 4.0;
-        let rep = self.reported;
-        let b = |v: Option<bool>| v.map(|x| x as i64);
-
         // Turn speed.
         Self::caption(ui, Icon::Gauge, "Turn speed");
-        let (speed, _) = self.value(m, "speed", rep.speed.map(|v| v as i64), None);
+        let (speed, _) = self.value(m, "speed", self.reported.speed.map(|v| v as i64), None);
         if let Some(v) = segmented(ui, &SPEEDS, &speed.map(|v| v.to_string()).unwrap_or_default(), Id::unique("ptz-speed")) {
             let n: i64 = v.parse().unwrap_or(3);
             let label = SPEEDS.iter().find(|s| s.0 == v).map(|s| s.1).unwrap_or("");
             self.write(PtzOp::TurnSpeed(n as i32), Some(("speed", n)), format!("Turn speed: {label}."));
         }
+
+        // The S4's own controls (tracking, linkage, calibration, cruise, default angle): built and measured on it alone.
+        if ctl.dual_lens() { self.s4_extras(ui, m, ctl); }
+
+        // Saved views.
+        Self::caption(ui, Icon::Bookmark, "Saved views");
+        match (&self.presets, &self.presets_error) {
+            (None, Some(e)) => {
+                ui.add(egui::Label::new(egui::RichText::new(format!("Couldn't list the presets: {e}")).font(font(12.5)).color(BAD)).wrap());
+            }
+            (None, None) => {
+                let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::hover());
+                spinner(ui, Pos2::new(r.left() + 10.0, r.center().y), 6.0, MUTED, 2.0);
+            }
+            (Some(list), _) => {
+                let saved: Vec<PtzPreset> = list.iter().filter(|p| p.enabled).copied().collect();
+                if saved.is_empty() {
+                    ui.add(egui::Label::new(egui::RichText::new("No saved views yet: hold a preset on the pad to save one.").font(font(12.5)).color(MUTED)).wrap());
+                }
+                let gap = 8.0;
+                let cw = (ui.available_width() - gap) / 2.0;
+                let ch = cw * 9.0 / 16.0 + 30.0;
+                for row in saved.chunks(2) {
+                    let (rr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ch), Sense::hover());
+                    for (k, p) in row.iter().enumerate() {
+                        let r = Rect::from_min_size(Pos2::new(rr.left() + k as f32 * (cw + gap), rr.top()), Vec2::new(cw, ch));
+                        self.preset_card(ui, ctl, p, r);
+                    }
+                    ui.add_space(gap - 4.0);
+                }
+            }
+        }
+    }
+
+    /// Tracking, bullet→PTZ linkage, calibration, cruise and the return to a default angle: the S4's (eufy's T8172
+    /// plugin); other pan/tilt cameras get the pad, zoom, turn speed and saved views only.
+    fn s4_extras(&mut self, ui: &mut Ui, m: &mut Model, ctl: &mut Controller) {
+        let rep = self.reported;
+        let b = |v: Option<bool>| v.map(|x| x as i64);
 
         // Tracking.
         Self::caption(ui, Icon::Track, "Tracking");
@@ -443,35 +480,6 @@ impl PtzMore {
             let n: i64 = v.parse().unwrap_or(60);
             let label = IDLE.iter().find(|s| s.0 == v).map(|s| s.1).unwrap_or("");
             self.write(PtzOp::DefaultAngleIdle(n as i32), Some(("idle", n)), format!("Returns after {label} idle."));
-        }
-
-        // Saved views.
-        Self::caption(ui, Icon::Bookmark, "Saved views");
-        match (&self.presets, &self.presets_error) {
-            (None, Some(e)) => {
-                ui.add(egui::Label::new(egui::RichText::new(format!("Couldn't list the presets: {e}")).font(font(12.5)).color(BAD)).wrap());
-            }
-            (None, None) => {
-                let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::hover());
-                spinner(ui, Pos2::new(r.left() + 10.0, r.center().y), 6.0, MUTED, 2.0);
-            }
-            (Some(list), _) => {
-                let saved: Vec<PtzPreset> = list.iter().filter(|p| p.enabled).copied().collect();
-                if saved.is_empty() {
-                    ui.add(egui::Label::new(egui::RichText::new("No saved views yet: hold a preset on the pad to save one.").font(font(12.5)).color(MUTED)).wrap());
-                }
-                let gap = 8.0;
-                let cw = (ui.available_width() - gap) / 2.0;
-                let ch = cw * 9.0 / 16.0 + 30.0;
-                for row in saved.chunks(2) {
-                    let (rr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ch), Sense::hover());
-                    for (k, p) in row.iter().enumerate() {
-                        let r = Rect::from_min_size(Pos2::new(rr.left() + k as f32 * (cw + gap), rr.top()), Vec2::new(cw, ch));
-                        self.preset_card(ui, ctl, p, r);
-                    }
-                    ui.add_space(gap - 4.0);
-                }
-            }
         }
     }
 

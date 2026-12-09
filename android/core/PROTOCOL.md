@@ -30,9 +30,19 @@ not run (writes/moves are not executed by rule).
 - **Devices** (`DeviceRegistry.getDevices` ~30383, `record` 30632): `house/get_house_list`, `house/get_devs_list` per
   house (+ `{}`), then each device's `devicemanage/get_device_param_list` overlaid on the list's params. **HW**,
   ~1.1 s for 10 devices.
-- **Properties**: `ParamTables.kt` is generated from the SDK itself (`tools/gen-props.mjs` → `tools/gen-kt.cjs`):
-  the SECURITY_PARAMS dictionary plus, per model on this account (T8172, T8160, T8600, T8030, T8506), the capability
-  property specs the SDK's resolver produces (name, param, type, inversion, read aliases, withheld params). Value
+- **Properties**: `ParamTables.kt` and the Windows core's `param_tables.rs` are generated from the SDK itself: the
+  SECURITY_PARAMS dictionary plus, per model, the capability property specs the SDK's resolver produces (name, param,
+  type, inversion, read aliases, withheld params). For the models on this account (T8172, T8160, T8600, T8030, T8506)
+  from their real records (`tools/gen-props.mjs <session.json> <out.json>`, kept in `tools/observed-models.json` so
+  the tables regenerate without a session); for ~60 other cameras, doorbells and HomeBases from a made-up record each
+  (`tools/gen-catalog.mjs <out.json>`: model code, eufy DeviceType where the SDK ties it to the model, HomeBase or
+  standalone, and the params that prove battery / spotlight / pan-tilt). Both tables at once:
+  `node android/core/tools/gen-kt.cjs <ParamTables.kt> <param_tables.rs> android/core/tools/observed-models.json
+  <catalog.json>` (real records first; the rest are marked "untested" in the output). A made-up record has no thing
+  description, so its models get fewer settings specs than a real one; unknown params are still named from the
+  dictionary. A model in no table still gets its family's capabilities (`DeviceMapper.fallbackCapabilities`, SDK
+  `codecFromModel` + `codecBaseline`: a camera has live view, snapshots and events; pan/tilt when it reports preset
+  params). **untested** beyond the five models here. Value
   rules follow `Device.applyParams` (14961) + `coerce` + server.mjs `primitiveProps`; special decoders ported:
   nightVision, charging, powerSource, locked, radar switch. **x-check**: identical to `/api/devices` for all 10
   devices except live-changing values (RSSI, counters) and `rotationSpeed` (only reported over P2P).
@@ -92,6 +102,14 @@ not run (writes/moves are not executed by rule).
   point X‖Y hex, streamtype:2}`; if a plaintext keyframe answers, the next start offers a 1024-bit RSA modulus
   ("Android") instead (`attachedStartKey`/`settleAttachedKey` 18822). Re-sent every 3 s until video, then after 6 s
   of silence (`LiveStream.start`/`armStallWatch` ~20440). Stop: 1350 / 1004.
+- **Own-session start** (a camera that is its own station, no HomeBase; `startLiveMedia`/`startLiveJson` 18121–18245,
+  `stopLiveMedia` 18512): over the camera's one session (no media session or spare), outer 1700 with
+  `{commandType:1000, data:{cmd:1000, account_id, accountId, mValueStrSub, mChannel, mValue3:0, mValue5:0, msg_id:1,
+  camera_type:0, entrytype:0, extValue:1000, ivalue:1, restore:0, streamtype:2, video_type:12, timestamp,
+  transaction, encryptkey: our RSA modulus}}`, level-2, signCode 8, frame type 10; each keyframe's media key comes
+  RSA-wrapped. A bare 1139 every 3 s while it flows; stop: the channel as a 4-byte LE body under 1004, level-2. The
+  level-1, in-the-clear and refused-level-2 variants are not ported (the session needs a level-2 key). **untested**
+  (no standalone camera here).
 - **S4 lens** (research/probes-2.md §1): the S4 remembers the last lens a start asked for, so every S4 start says
   (`EufyBackend.live(…, lens)`, `LiveStream.lensFields`): wide `camera_type:0, stitch_mode:1, chn_list:[{sensor:0,
   cameraType:0}]`; PTZ `camera_type:1, stitch_mode:1, chn_list:[{sensor:1,cameraType:1}]`; PiP wide main

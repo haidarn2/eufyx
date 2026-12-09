@@ -83,7 +83,7 @@ private class GridChoice(context: Context) {
 }
 
 /** The S4 (T8172): two lenses, both in one stacked frame. */
-private fun isDual(d: Device) = d.model.startsWith("T8172")
+private fun isDual(d: Device) = d.dualLens
 
 private fun ordered(model: AppModel, cams: List<Device>): List<Device> {
     val order = model.settings.cameraOrder
@@ -325,7 +325,7 @@ fun GridScreen(model: AppModel, onOpen: (sn: String) -> Unit, onClose: () -> Uni
                 val d = cams.first { it.sn == sn }
                 val part = GridOrder.partOf(k)
                 aspects[k] ?: state.pictures[sn]?.image?.let { if (part != null && LensView.stacked(it.width, it.height)) it.width * 2f / it.height else it.width.toFloat() / it.height }
-                    ?: if (d.hasPtz && part == null) 1280f / 1440f else 16f / 9f
+                    ?: if (isDual(d) && part == null) 1280f / 1440f else 16f / 9f
             }
             // In the big block: the PTZ tiles, unless the user moved others there.
             val ptz = big?.let { b -> keys.map { it in b } } ?: keys.map { k -> GridOrder.partOf(k)?.let { it == "ptz" } ?: cams.first { it.sn == GridOrder.snOf(k) }.hasPtz }

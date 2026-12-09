@@ -204,7 +204,8 @@ fun PlayerScreen(
             Box(Modifier.weight(1f).fillMaxHeight()) {
                 Box(if (below) Modifier.padding(top = headerH).fillMaxWidth().height(videoH) else Modifier.fillMaxSize()) {
                     // Aiming needs the wide lens on screen (stacked, wide alone, or the main picture of PiP): LensView.
-                    val canAim = live && ctl.device?.hasPtz == true && (ctl.dualLens || LensView.stacked(vw, vh)) && LensView.wideVisible(ctl.lens, vw, vh)
+                    // (Go-anywhere is the S4's: its aim table is measured on it.)
+                    val canAim = live && ctl.device?.hasPtz == true && ctl.dualLens && LensView.wideVisible(ctl.lens, vw, vh)
                     fun aimableAt(p: androidx.compose.ui.geometry.Offset, r: androidx.compose.ui.geometry.Rect) =
                         r.contains(p) && LensView.aimable(ctl.lens, vw, vh, (p.x - r.left) / r.width, (p.y - r.top) / r.height)
                     // Double-tap either side to skip 10 s: in 24/7 playback (live has nothing ahead, clips can't seek).
@@ -329,7 +330,8 @@ fun PlayerScreen(
                     val gapRight = with(density) { pr?.let { (boxW.toPx() - it.right).coerceAtLeast(0f).toDp() } ?: 0.dp }
                     val lift = if (below) panelH else if (side) 0.dp else stripH
                     // The PTZ lens's zoom rides above the joystick (or the pad), map-style, whenever that lens is in view.
-                    val zoomable = (ctl.dualLens || LensView.stacked(vw, vh)) && LensView.ptzVisible(ctl.lens, vw, vh)
+                    // (A one-lens pan/tilt camera's picture is all PTZ lens.)
+                    val zoomable = if (ctl.dualLens || LensView.stacked(vw, vh)) LensView.ptzVisible(ctl.lens, vw, vh) else ctl.device?.hasPtz == true && vw > 0
                     Column(
                         Modifier.align(Alignment.BottomEnd).padding(bottom = lift).clearOfCutout()
                             .padding(end = gapRight + 10.dp, bottom = 4.dp).fadeUnderCrosshair(),
@@ -971,7 +973,7 @@ private fun MoreMenu(
                 if (!ctl.timelineView) MenuRow("When a clip ends", Ic.repeat) {
                     Segmented(listOf("next" to "Next", "loop" to "Loop", "stop" to "Stop"), ctl.clipEnd, small = true) { ctl.chooseClipEnd(it); onAny() }
                 }
-                if (ctl.tab == "live" && dual && ctl.device?.hasPtz == true && LensView.wideVisible(ctl.lens, st.width, st.height)) MenuRow("Aim crosshair", Ic.target) {
+                if (ctl.tab == "live" && ctl.dualLens && ctl.device?.hasPtz == true && LensView.wideVisible(ctl.lens, st.width, st.height)) MenuRow("Aim crosshair", Ic.target) {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         for (s in CrosshairStyle.entries) CrosshairSwatch(s, ctl.crosshair == s) { ctl.chooseCrosshair(s); onAny() }
                     }

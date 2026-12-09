@@ -155,9 +155,10 @@ impl Core {
         self.stations.control_session(&addr).await
     }
 
+    /// The camera's channel on its station: its HomeBase's, or (a camera that is its own station) its own, 0 when unstated.
     pub async fn camera_channel(self: &Arc<Self>, sn: &str) -> Result<u8> {
         let i = self.info(sn).await?;
-        if !i.attached() { return Err(Error::Other(format!("{} is not attached to a HomeBase (only HomeBase cameras are supported)", i.device.name))); }
+        if !i.attached() { return Ok(i.channel.unwrap_or(0) as u8); }
         i.channel.map(|c| c as u8).ok_or_else(|| Error::Other(format!("no channel for {}", i.device.name)))
     }
 
@@ -270,20 +271,26 @@ impl Backend {
                 if i.device.props.get("enabled").and_then(|v| v.as_bool()) == Some(false) { return Err(Error::Other("the camera is switched off".into())); }
                 let channel = c.camera_channel(&sn).await?;
                 let t0 = Instant::now();
-                let addr = c.station_addr(&sn).await?;
-                let session = c.stations.media_session(&addr, &format!("{}/live", tail4(&sn))).await?;
-                (c.log)(&format!("[live {}] media session ready in {} ms", tail4(&sn), t0.elapsed().as_millis()));
-                if h2.closed.load(Ordering::Acquire) { session.close("live closed before it started"); return Ok(()); }
+                // A camera that is its own station streams over its one session, as the SDK does (no second session,
+                // no spare: a battery camera would stay awake for it); a HomeBase camera gets a session of its own.
+                let own = !i.attached();
+                let session = if own { c.control_session(&sn).await? } else {
+                    let addr = c.station_addr(&sn).await?;
+                    c.stations.media_session(&addr, &format!("{}/live", tail4(&sn))).await?
+                };
+                (c.log)(&format!("[live {}] {} session ready in {} ms", tail4(&sn), if own { "own" } else { "media" }, t0.elapsed().as_millis()));
+                if h2.closed.load(Ordering::Acquire) { if !own { session.close("live closed before it started"); } return Ok(()); }
                 let (rt, s2) = (c.rt.clone(), session.clone());
-                // Let the stop be acknowledged before the session ends.
+                // Let the stop be acknowledged before the session ends (a camera's own session stays: it is its control).
                 let on_stopped: Box<dyn Fn() + Send + Sync> = Box::new(move || {
+                    if own { return; }
                     let s = s2.clone();
                     rt.spawn(async move { tokio::time::sleep(Duration::from_millis(400)).await; s.close("live stream ended"); });
                 });
                 // Only the S4 takes lens fields (and needs them: its lens choice is sticky, so a plain start gets
                 // whatever lens was asked for last, by anyone).
                 let lens = crate::live::is_dual_lens_model(&i.device.model).then_some(lens);
-                let ls = LiveStream::start(session, channel, sink.clone(), h2.want_audio.load(Ordering::Relaxed), lens, c.log.clone(), c.rt.clone(), on_stopped);
+                let ls = LiveStream::start(session, channel, sink.clone(), h2.want_audio.load(Ordering::Relaxed), lens, own, c.log.clone(), c.rt.clone(), on_stopped);
                 *h2.stream.lock().unwrap() = Some(ls.clone());
                 if h2.closed.load(Ordering::Acquire) { ls.stop(); }
                 Ok(())
