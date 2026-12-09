@@ -1,6 +1,6 @@
 {
   "name": "eufy-fix",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "A self-hosted web app for eufy cameras, built on @mega-yfue/eufy-sdk",
   "type": "module",

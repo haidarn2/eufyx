@@ -14,6 +14,10 @@ use crate::model::Model;
 use crate::rt::{self, Tx};
 use crate::theme::*;
 
+/// Favourites are hidden for now: the HomeBase doesn't take eufy's favourite command from here (it answers with zeros
+/// and stalls its event list for a minute; CLAUDE.md). Set true again once that works.
+pub const FAVOURITES: bool = false;
+
 #[derive(Clone)]
 pub enum Request {
     Favorite(RecordedEvent, bool),

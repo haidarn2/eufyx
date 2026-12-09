@@ -290,7 +290,7 @@ fun EventsScreen(model: AppModel, onPlay: (RecordedEvent) -> Unit, onPeople: () 
                     }
                 }
             }
-            item(key = "fav") { FilterChip("Favourites", selected = favOnly, vector = IcLock.star, vectorTint = EventActions.star) { filter { favOnly = !favOnly } } }
+            if (EventActions.FAVOURITES) item(key = "fav") { FilterChip("Favourites", selected = favOnly, vector = IcLock.star, vectorTint = EventActions.star) { filter { favOnly = !favOnly } } }
             item(key = "all") { FilterChip("All", selected = type == null) { filter { type = null } } }
             for (t in listOf("person", "vehicle", "pet", "motion")) item(key = t) {
                 FilterChip(EVENT_LABEL[t] ?: t, selected = type == t, icon = t) { filter { type = if (type == t) null else t } }
@@ -330,7 +330,7 @@ fun EventsScreen(model: AppModel, onPlay: (RecordedEvent) -> Unit, onPeople: () 
                                 checked = if (selecting) k in selected else null,
                                 onLongClick = { selecting = true; selected[k] = r.e },
                                 onDownload = if (selecting) null else ({ dev.eufyfix.app.media.ClipDownloads.request(model, listOf(r.e)) { names[it] ?: "camera" } }),
-                                onStar = if (selecting) null else ({
+                                onStar = if (selecting || !EventActions.FAVOURITES) null else ({
                                     scope.launch {
                                         EventActions.toggleFavorite(model, r.e)?.let { err -> android.widget.Toast.makeText(context, "Couldn't change it: $err", android.widget.Toast.LENGTH_SHORT).show() }
                                     }
@@ -608,7 +608,7 @@ internal fun EventRow(
                 if (e.favorite) IcLock.starFilled else IcLock.star, if (e.favorite) "Remove from favourites" else "Add to favourites",
                 tint = if (e.favorite) EventActions.star else C.muted, modifier = Modifier.size(20.dp),
             )
-        } else if (e.favorite) Icon(IcLock.starFilled, "Favourite", tint = EventActions.star, modifier = Modifier.padding(horizontal = 8.dp).size(16.dp))
+        } else if (e.favorite && EventActions.FAVOURITES) Icon(IcLock.starFilled, "Favourite", tint = EventActions.star, modifier = Modifier.padding(horizontal = 8.dp).size(16.dp))
     }
 }
 

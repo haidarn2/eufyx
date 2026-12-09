@@ -43,7 +43,7 @@ moves under it. Its right end today is live; everything left of it is the record
   shows a button to leave for a moment; F or Esc leaves too.
 - Snapshot (JPEG in `Pictures\eufyX`), record live (MP4 in `Videos\eufyX`, no re-encoding), save an event clip as
   MP4.
-- Favourite or delete events from the player's list (deletes ask first; 24/7 footage is never deleted).
+- Delete events from the player's list (deletes ask first; 24/7 footage is never deleted).
 
 **S4 and other PTZ cameras.**
 - Pan/tilt pad (the arrow keys work while it's open), zoom rail, presets (click to go, hold to save).
@@ -58,8 +58,8 @@ block, and the arrangement that shows the most picture wins. Pick which cameras 
 player.
 
 **Events tab.** Every camera's events, newest first, as one feed across days. Filter by camera and by what was
-detected. Favourite or delete events. Click one to play it. Each event has a download button, and "Choose events"
-downloads a selection: each clip is read from the HomeBase again and saved as an MP4 in `VideoseufyX`
+detected. Delete events (favourites are hidden until the HomeBase takes them: `event_edit::FAVOURITES`). Click one to play it. Each event has a download button, and "Choose events"
+downloads a selection: each clip is read from the HomeBase again and saved as an MP4 in `Videos\eufyX`
 ("<camera> event <date time>.mp4"), one at a time, carrying on in the background; a note says when they're saved
 (click it to show the file).
 
@@ -114,8 +114,8 @@ was uploaded after this one was written, so a build made here is never "updated"
 
 ## Install and run
 
-Download `eufyx-0.1.0-windows-x64.zip` from the
-[v0.1.0 release](https://github.com/haidarn2/eufyx/releases/tag/v0.1.0), unzip it anywhere and run `eufyx.exe`.
+Download `eufyx-0.2.0-windows-x64.zip` from the
+[v0.2.0 release](https://github.com/haidarn2/eufyx/releases/tag/v0.2.0), unzip it anywhere and run `eufyx.exe`.
 Sign in with your eufy account (email, password, country; then a captcha or an emailed code if eufy asks). If
 SmartScreen warns about an unrecognised app, choose More info → Run anyway.
 

@@ -783,7 +783,7 @@ dependencies = [
 
 [[package]]
 name = "eufy-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -809,7 +809,7 @@ dependencies = [
 
 [[package]]
 name = "eufy-media"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eufy-core",
  "fdk-aac",
@@ -819,7 +819,7 @@ dependencies = [
 
 [[package]]
 name = "eufyx"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "egui",

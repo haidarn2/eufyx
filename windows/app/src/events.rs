@@ -344,25 +344,27 @@ impl EventsUi {
             }
         }
         // Second row: favourites, and the person being followed.
-        let (fr2, _) = ui.allocate_exact_size(Vec2::new(full, 40.0), Sense::hover());
-        let mut fc2 = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(Pos2::new(x0 + 16.0, fr2.top() + 3.0), Vec2::new(col - 32.0, 34.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
-        fc2.spacing_mut().item_spacing.x = 8.0;
-        if chip(&mut fc2, "Favourites", self.favourites, Some((if self.favourites { Icon::StarFill } else { Icon::Star }, WARN)), false, Id::unique("ev-fav")).clicked() {
-            self.favourites = !self.favourites;
-            filter_changed = true;
-        }
-        if let Some((_, label)) = self.person.clone() {
-            if chip(&mut fc2, &format!("{label}  ×"), true, Some((Icon::Person, PERSON)), false, Id::unique("ev-person")).on_hover_text("Show everyone").clicked() {
-                self.person = None;
-                self.person_seen.clear();
+        if crate::event_edit::FAVOURITES || self.person.is_some() {
+            let (fr2, _) = ui.allocate_exact_size(Vec2::new(full, 40.0), Sense::hover());
+            let mut fc2 = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(Pos2::new(x0 + 16.0, fr2.top() + 3.0), Vec2::new(col - 32.0, 34.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+            fc2.spacing_mut().item_spacing.x = 8.0;
+            if crate::event_edit::FAVOURITES && chip(&mut fc2, "Favourites", self.favourites, Some((if self.favourites { Icon::StarFill } else { Icon::Star }, WARN)), false, Id::unique("ev-fav")).clicked() {
+                self.favourites = !self.favourites;
                 filter_changed = true;
             }
-            // The days their face was seen (newest first): a jump to each.
-            let mut days: Vec<NaiveDate> = self.person_seen.iter().map(|t| t.date()).collect();
-            days.dedup();
-            for d in days.into_iter().take(5) {
-                if small_chip(&mut fc2, &short_date(d), d == top_day, Id::unique(("ev-seen", d))) {
-                    goto = Some(d);
+            if let Some((_, label)) = self.person.clone() {
+                if chip(&mut fc2, &format!("{label}  ×"), true, Some((Icon::Person, PERSON)), false, Id::unique("ev-person")).on_hover_text("Show everyone").clicked() {
+                    self.person = None;
+                    self.person_seen.clear();
+                    filter_changed = true;
+                }
+                // The days their face was seen (newest first): a jump to each.
+                let mut days: Vec<NaiveDate> = self.person_seen.iter().map(|t| t.date()).collect();
+                days.dedup();
+                for d in days.into_iter().take(5) {
+                    if small_chip(&mut fc2, &short_date(d), d == top_day, Id::unique(("ev-seen", d))) {
+                        goto = Some(d);
+                    }
                 }
             }
         }
@@ -611,13 +613,16 @@ pub fn event_row(ui: &mut Ui, m: &mut Model, e: &RecordedEvent, camera: Option<&
     }
     text(ui, Pos2::new(tx, y), Align2::LEFT_CENTER, clock12(e.start_sec, false), font(12.0), if selected { TEXT } else { MUTED });
     // The star (favourite), download, and on the clip being played, delete.
-    let star = Pos2::new(r.right() - 58.0, r.center().y);
-    let sr = icon_button(ui, star, 34.0, if e.favorite { Icon::StarFill } else { Icon::Star }, 18.0, if e.favorite { WARN } else { MUTED }, Id::unique(("ev-star", &e.sn, &e.id)), true)
-        .on_hover_text(if e.favorite { "Remove from favourites" } else { "Add to favourites" });
-    if sr.clicked() {
-        crate::event_edit::request(ui.ctx(), crate::event_edit::Request::Favorite(e.clone(), !e.favorite));
+    let mut other = false;
+    if crate::event_edit::FAVOURITES {
+        let star = Pos2::new(r.right() - 58.0, r.center().y);
+        let sr = icon_button(ui, star, 34.0, if e.favorite { Icon::StarFill } else { Icon::Star }, 18.0, if e.favorite { WARN } else { MUTED }, Id::unique(("ev-star", &e.sn, &e.id)), true)
+            .on_hover_text(if e.favorite { "Remove from favourites" } else { "Add to favourites" });
+        if sr.clicked() {
+            crate::event_edit::request(ui.ctx(), crate::event_edit::Request::Favorite(e.clone(), !e.favorite));
+        }
+        other = sr.clicked();
     }
-    let mut other = sr.clicked();
     let dl = Pos2::new(r.right() - 22.0, r.center().y);
     if crate::downloads::busy(ui.ctx(), e) {
         let id = Id::unique(("ev-dl", &e.sn, &e.id));
@@ -637,7 +642,7 @@ pub fn event_row(ui: &mut Ui, m: &mut Model, e: &RecordedEvent, camera: Option<&
         }
     }
     if selected {
-        let tr = icon_button(ui, Pos2::new(r.right() - 94.0, r.center().y), 34.0, Icon::Trash, 17.0, MUTED, Id::unique(("ev-trash", &e.sn, &e.id)), true).on_hover_text("Delete this event");
+        let tr = icon_button(ui, Pos2::new(r.right() - if crate::event_edit::FAVOURITES { 94.0 } else { 58.0 }, r.center().y), 34.0, Icon::Trash, 17.0, MUTED, Id::unique(("ev-trash", &e.sn, &e.id)), true).on_hover_text("Delete this event");
         if tr.clicked() {
             crate::event_edit::request(ui.ctx(), crate::event_edit::Request::Delete(vec![e.clone()]));
             other = true;

@@ -23,13 +23,13 @@ feed across days.
 ## Downloads
 
 From [GitHub Releases](https://github.com/haidarn2/eufyx/releases), release
-[`v0.1.0`](https://github.com/haidarn2/eufyx/releases/tag/v0.1.0):
+[`v0.2.0`](https://github.com/haidarn2/eufyx/releases/tag/v0.2.0):
 
 | File | For |
 | --- | --- |
-| `eufyx-0.1.0-android.apk` | Android 10 or newer |
-| `eufyx-0.1.0-windows-x64.zip` | Windows 10 / 11, 64-bit |
-| `eufyx-0.1.0-web.zip` | The web app (needs Node; see below) |
+| `eufyx-0.2.0-android.apk` | Android 10 or newer |
+| `eufyx-0.2.0-windows-x64.zip` | Windows 10 / 11, 64-bit |
+| `eufyx-0.2.0-web.zip` | The web app (needs Node; see below) |
 
 ## Install and run
 

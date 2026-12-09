@@ -33,6 +33,12 @@ import kotlinx.coroutines.launch
 
 /** Event favourites and deletes, shared by the events list and the player. */
 object EventActions {
+    /**
+     * Favourites are hidden for now: the HomeBase doesn't take eufy's favourite command from here (it answers with
+     * zeros and stalls its event list for a minute; CLAUDE.md). Set true again once that works.
+     */
+    const val FAVOURITES = false
+
     /** Favourite colour (the star). */
     val star = Color(0xFFF5C451)
 
@@ -103,7 +109,7 @@ fun PlayerEventMenuItems(model: AppModel, ctl: PlayerController, ev: RecordedEve
     val context = LocalContext.current
     // The player's own list may hold an older copy: the feed's flag wins when it has the event.
     val fav = model.events.value.days.firstNotNullOfOrNull { d -> d.events?.firstOrNull { it.sn == ev.sn && it.id == ev.id } }?.favorite ?: ev.favorite
-    EventMenuRow(if (fav) IcLock.starFilled else IcLock.star, if (fav) "Remove from favourites" else "Add to favourites", if (fav) EventActions.star else C.text) {
+    if (EventActions.FAVOURITES) EventMenuRow(if (fav) IcLock.starFilled else IcLock.star, if (fav) "Remove from favourites" else "Add to favourites", if (fav) EventActions.star else C.text) {
         close()
         scope.launch {
             val err = EventActions.toggleFavorite(model, ev.copy(favorite = fav))

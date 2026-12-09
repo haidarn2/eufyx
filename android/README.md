@@ -26,8 +26,8 @@ notification registration and settings), so it is left as is for now.
   The lens (wide, PTZ, both, picture-in-picture) is chosen at the stream.
 - **Live grid**: up to 8 cameras at once, placed by a best-fit layout (`ui/GridLayout.kt`): each tile keeps its
   picture shape, PTZ cameras get their own block, and the arrangement showing the most picture wins.
-- **Events**: every camera's events as one feed across days, with camera, detection, person and favourite filters;
-  favourite and delete events; download one event's clip (the button on its row) or a selection (Download), into
+- **Events**: every camera's events as one feed across days, with camera, detection and person filters;
+  delete events (favourites are hidden until the HomeBase takes them: `EventActions.FAVOURITES`); download one event's clip (the button on its row) or a selection (Download), into
   Movies/eufyX, one at a time and carrying on while you move around the app.
 - **Keep it**: save a snapshot (Pictures/eufyX), record live, save and share an event clip (Movies/eufyX, MP4, no
   re-encoding).
@@ -50,8 +50,8 @@ notification registration and settings), so it is left as is for now.
 
 ## Install
 
-Download `eufyx-0.1.0-android.apk` from the
-[v0.1.0 release](https://github.com/haidarn2/eufyx/releases/tag/v0.1.0) and open it on the phone (allow installs
+Download `eufyx-0.2.0-android.apk` from the
+[v0.2.0 release](https://github.com/haidarn2/eufyx/releases/tag/v0.2.0) and open it on the phone (allow installs
 from that source when Android asks). Android 10 (API 29) or newer. Notifications need Google Play services.
 
 After that the app updates itself: when it starts (at most twice a day) it looks for a new release on GitHub and says
