@@ -29,6 +29,10 @@ pub struct SignIn {
     email_invalid: bool,
     country: String,
     country_source: Option<&'static str>,
+    /// The guess from this connection's IP, asked at start (only when no country was used before), until it answers.
+    ip_guess: Option<std::sync::mpsc::Receiver<Option<String>>>,
+    /// Chosen in the picker: no guess replaces it.
+    picked: bool,
     picker: Option<(u64, String)>,
     captcha: Option<(bool, Option<TextureHandle>)>,
     code_method: Option<String>,
@@ -72,12 +76,14 @@ impl SignIn {
     pub fn new(m: &Model) -> SignIn {
         let saved = m.settings.sign_in_country().map(|c| c.to_uppercase()).filter(|c| countries::is_valid(c));
         let detected = countries::detected();
+        // Tiers: the last one used, else (when it answers) this connection's country, else Windows' region setting.
+        let ip_guess = saved.is_none().then(|| ask_ip_country(&m.ctx));
         let (country, source) = match (saved, detected) {
             (Some(s), _) => (s, Some("Last used")),
             (None, Some(d)) => (d, Some("Detected")),
             _ => ("US".to_string(), None),
         };
-        SignIn { step: Step::Splash, email: String::new(), password: String::new(), answer: String::new(), code: String::new(), show_password: false, email_invalid: false, country, country_source: source, picker: None, captcha: None, code_method: None, focus_next: Some("email") }
+        SignIn { step: Step::Splash, email: String::new(), password: String::new(), answer: String::new(), code: String::new(), show_password: false, email_invalid: false, country, country_source: source, ip_guess, picked: false, picker: None, captcha: None, code_method: None, focus_next: Some("email") }
     }
 
     fn track(&mut self, ui: &Ui, st: &AuthState) {
@@ -112,6 +118,7 @@ impl SignIn {
     }
 
     pub fn show(&mut self, ui: &mut Ui, m: &mut Model, st: &AuthState) {
+        self.guess_country(ui);
         self.track(ui, st);
         let working = matches!(st, AuthState::Working);
         let failure = if let AuthState::Failed(e) = st { Some(friendly_error(e, self.step)) } else { None };
@@ -235,20 +242,25 @@ impl SignIn {
         let resp = click_enabled(ui, r, Id::unique("country-field"), !working);
         ui.painter().rect_filled(r, 12, if resp.hovered() { white(0x06) } else { Color32::TRANSPARENT });
         ui.painter().rect_stroke(r, 12, Stroke::new(1.0, Color32::from_rgb(0x2E, 0x34, 0x40)), StrokeKind::Inside);
-        icons::paint_at(ui.painter(), Icon::Globe, Pos2::new(r.left() + 24.0, r.center().y), 20.0, MUTED);
-        text(ui, Pos2::new(r.left() + 46.0, r.center().y - 10.0), Align2::LEFT_CENTER, "Country / region", font(12.0), MUTED);
-        let name = countries::name(&self.country).unwrap_or("?");
-        text_clipped(ui, Pos2::new(r.left() + 46.0, r.center().y + 10.0), Align2::LEFT_CENTER, name, font(15.5), if working { MUTED } else { TEXT }, r.width() - 190.0);
+        let fr = Rect::from_center_size(Pos2::new(r.left() + 26.0, r.center().y), Vec2::new(24.0, 18.0));
+        if !crate::flags::paint(ui, &self.country, fr) {
+            icons::paint_at(ui.painter(), Icon::Globe, fr.center(), 20.0, MUTED);
+        }
+        text(ui, Pos2::new(r.left() + 48.0, r.center().y - 10.0), Align2::LEFT_CENTER, "Country / Region", font(12.0), MUTED);
         let mut x = r.right() - 30.0;
         icons::paint_at(ui.painter(), Icon::Down, Pos2::new(x + 8.0, r.center().y), 18.0, MUTED);
         x -= 6.0;
         let cr = text(ui, Pos2::new(x, r.center().y), Align2::RIGHT_CENTER, &self.country, bold(13.0), MUTED);
+        let mut name_right = cr.left() - 10.0;
         if let Some(tag) = self.country_source {
             let tw = text_width(ui, tag, bold(11.0)) + 14.0;
             let tr = Rect::from_min_size(Pos2::new(cr.left() - 10.0 - tw, r.center().y - 10.0), Vec2::new(tw, 20.0));
             ui.painter().rect_filled(tr, 6, alpha(ACCENT, 0.14));
             text(ui, tr.center(), Align2::CENTER_CENTER, tag, bold(11.0), ACCENT);
+            name_right = tr.left() - 10.0;
         }
+        let name = countries::name(&self.country).unwrap_or("?");
+        text_clipped(ui, Pos2::new(r.left() + 48.0, r.center().y + 10.0), Align2::LEFT_CENTER, name, font(15.5), if working { MUTED } else { TEXT }, name_right - r.left() - 48.0);
         if resp.clicked() {
             self.picker = Some((ui.ctx().cumulative_pass_nr(), String::new()));
         }
@@ -350,6 +362,23 @@ impl SignIn {
         m.restart_sign_in();
     }
 
+    /// Takes the IP services' answer when it comes, unless the user has picked a country meanwhile.
+    fn guess_country(&mut self, _ui: &Ui) {
+        let Some(rx) = &self.ip_guess else { return };
+        match rx.try_recv() {
+            Ok(found) => {
+                self.ip_guess = None;
+                let auto = !self.picked && self.country_source != Some("Last used");
+                if let (Some(c), true) = (found.filter(|c| countries::is_valid(c)), auto) {
+                    self.country = c;
+                    self.country_source = Some("Detected");
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.ip_guess = None,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
     fn country_picker(&mut self, ui: &mut Ui) {
         let Some((opened, mut q)) = self.picker.take() else { return };
         let screen = ui.ctx().content_rect();
@@ -358,7 +387,7 @@ impl SignIn {
         let (_, close) = popup(ui, Id::unique("country-picker"), screen.center(), Align2::CENTER_CENTER, 440.0f32.min(screen.width() - 60.0), opened, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
             let (hr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::hover());
-            text(ui, Pos2::new(hr.left() + 4.0, hr.center().y), Align2::LEFT_CENTER, "Country / region", bold(18.0), TEXT);
+            text(ui, Pos2::new(hr.left() + 4.0, hr.center().y), Align2::LEFT_CENTER, "Country / Region", bold(18.0), TEXT);
             let te = ui.add(egui::TextEdit::singleline(&mut q).hint_text("Search by name or code").desired_width(f32::INFINITY).margin(egui::Margin::symmetric(10, 8)));
             if ui.ctx().cumulative_pass_nr() <= opened + 1 {
                 te.request_focus();
@@ -381,7 +410,8 @@ impl SignIn {
                     if sel || resp.hovered() {
                         ui.painter().rect_filled(r, 8, if sel { alpha(ACCENT, 0.10) } else { white(0x0A) });
                     }
-                    text_clipped(ui, Pos2::new(r.left() + 10.0, r.center().y), Align2::LEFT_CENTER, name, font(15.0), TEXT, r.width() - 90.0);
+                    crate::flags::paint(ui, code, Rect::from_center_size(Pos2::new(r.left() + 22.0, r.center().y), Vec2::new(24.0, 18.0)));
+                    text_clipped(ui, Pos2::new(r.left() + 44.0, r.center().y), Align2::LEFT_CENTER, name, font(15.0), TEXT, r.width() - 124.0);
                     text(ui, Pos2::new(r.right() - 40.0, r.center().y), Align2::RIGHT_CENTER, code, font(13.0), MUTED);
                     if sel {
                         icons::paint_at(ui.painter(), Icon::Check, Pos2::new(r.right() - 18.0, r.center().y), 18.0, ACCENT);
@@ -395,10 +425,22 @@ impl SignIn {
         if let Some(c) = picked {
             self.country = c;
             self.country_source = None;
+            self.picked = true;
         } else if !close {
             self.picker = Some((opened, q));
         }
     }
+}
+
+/// Asks the IP services in the background; the answer arrives on the channel (and repaints).
+fn ask_ip_country(ctx: &egui::Context) -> std::sync::mpsc::Receiver<Option<String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let ctx = ctx.clone();
+    crate::rt::rt().spawn(async move {
+        let _ = tx.send(eufy_core::geo::country_from_ip().await);
+        ctx.request_repaint();
+    });
+    rx
 }
 
 fn step_title(ui: &mut Ui, title: &str, back: bool) -> bool {

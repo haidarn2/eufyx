@@ -511,7 +511,7 @@ private fun CountryField(country: Country, source: CountrySource?, enabled: Bool
         Text(country.flag, fontSize = 24.sp)
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
-            Text("Country / region", color = C.muted, fontSize = 12.sp)
+            Text("Country / Region", color = C.muted, fontSize = 12.sp)
             Text(
                 country.name, color = if (enabled) C.text else C.muted, fontSize = 15.5.sp,
                 maxLines = 1, overflow = TextOverflow.Ellipsis,
@@ -557,7 +557,7 @@ private fun CountryPicker(selected: String, suggested: List<String>, onPick: (St
                     .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { /* keep taps inside */ },
             ) {
                 Row(Modifier.padding(start = 20.dp, end = 8.dp, top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("Country / region", color = C.text, fontSize = 18.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f).semantics { heading() })
+                    Text("Country / Region", color = C.text, fontSize = 18.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f).semantics { heading() })
                     IconButton(onClick = onDismiss) { Icon(Ic.close, "Close", tint = C.muted, modifier = Modifier.size(20.dp)) }
                 }
                 OutlinedTextField(

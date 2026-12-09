@@ -64,6 +64,7 @@
 //! ```
 
 pub mod api;
+pub mod geo;
 pub mod home_time;
 pub mod session;
 mod auth;

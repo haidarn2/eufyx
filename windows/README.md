@@ -13,6 +13,14 @@ draws with, so a frame never leaves the GPU. When nothing changes on screen, the
 
 ## Features
 
+**Sign-in.** Email, password and Country / Region. The country is guessed from this connection: three public
+services (Cloudflare's trace, country.is, ipinfo.io) are asked at once when the app opens and the first answer wins
+(~100 ms), else Windows' region setting; the last country used skips the lookup. Flags come from a sprite built into
+the exe (`assets/flags.png`, from flag-icons, MIT), because Windows' emoji font has no flags.
+
+**Window.** The title bar and border are coloured like the app (DWM caption, border and text colours) with
+Windows 11's rounded corners, so the frame and the app read as one surface.
+
 **Cameras tab (home).** A card per camera: the latest event picture, state, signal, battery, a power switch, a
 motion-detection switch, a snooze bell for its notifications, and Live · Playback · Events. Drag a card to reorder
 (the order is saved). Locks, HomeBases and other devices are listed below the cameras. The home screen as last seen

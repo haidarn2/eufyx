@@ -362,21 +362,44 @@ pub fn event_color(t: &str) -> Color32 {
 /// The event icons' tint (motion a little lighter than its timeline colour).
 pub fn event_tint(t: &str) -> Color32 { if t == "person" || t == "vehicle" || t == "pet" { event_color(t) } else { Color32::from_rgb(0xA9, 0xB1, 0xC0) } }
 
-/// The app mark: a gradient rounded square with the home icon.
+/// The app mark: a rounded square filled with the diagonal blue gradient (light top left, deep bottom right, as the
+/// web and Android marks), with the home icon. One mesh for the whole shape, so the gradient follows the rounded
+/// corners, and a feathered rim one pixel wide for a smooth edge.
 pub fn brand_mark(ui: &Ui, rect: Rect) {
-    let r = (rect.width() * 0.3) as u8;
-    let top = Color32::from_rgb(0x5B, 0x9B, 0xFF);
-    let bottom = Color32::from_rgb(0x3A, 0x6F, 0xE0);
-    // A vertical gradient as a mesh, clipped by a rounded fill underneath.
-    ui.painter().rect_filled(rect, r, bottom);
+    let light = Color32::from_rgb(0x5B, 0x9B, 0xFF);
+    let deep = Color32::from_rgb(0x3A, 0x6F, 0xE0);
+    let lerp = |t: f32| {
+        let m = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+        Color32::from_rgb(m(light.r(), deep.r()), m(light.g(), deep.g()), m(light.b(), deep.b()))
+    };
+    let shade = |p: Pos2| lerp((((p.x - rect.left()) / rect.width() + (p.y - rect.top()) / rect.height()) * 0.5).clamp(0.0, 1.0));
+    let rad = rect.width().min(rect.height()) * 0.28;
+    let half_aa = 0.5 / ui.ctx().pixels_per_point();
+    // The outline: a quarter circle per corner (clockwise from the bottom right), each point with its outward normal.
+    const N: usize = 12;
+    let mut rim: Vec<(Pos2, Vec2)> = Vec::with_capacity(4 * (N + 1));
+    for (c, a0) in [(rect.right_bottom() + Vec2::new(-rad, -rad), 0.0f32), (rect.left_bottom() + Vec2::new(rad, -rad), 90.0), (rect.left_top() + Vec2::new(rad, rad), 180.0), (rect.right_top() + Vec2::new(-rad, rad), 270.0)] {
+        for i in 0..=N {
+            let a = (a0 + 90.0 * i as f32 / N as f32).to_radians();
+            let n = Vec2::new(a.cos(), a.sin());
+            rim.push((c + n * rad, n));
+        }
+    }
     let mut mesh = egui::Mesh::default();
-    let inset = rect.shrink(rect.width() * 0.08);
-    mesh.colored_vertex(inset.left_top(), top);
-    mesh.colored_vertex(inset.right_top(), top);
-    mesh.colored_vertex(inset.left_bottom(), bottom);
-    mesh.colored_vertex(inset.right_bottom(), bottom);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(1, 3, 2);
+    mesh.colored_vertex(rect.center(), shade(rect.center()));
+    for &(p, n) in &rim {
+        let inner = p - n * half_aa;
+        mesh.colored_vertex(inner, shade(inner));
+        mesh.colored_vertex(p + n * half_aa, Color32::TRANSPARENT);
+    }
+    let k = rim.len() as u32;
+    for i in 0..k {
+        let j = (i + 1) % k;
+        let (a, ao, b, bo) = (1 + 2 * i, 2 + 2 * i, 1 + 2 * j, 2 + 2 * j);
+        mesh.add_triangle(0, a, b);
+        mesh.add_triangle(a, ao, b);
+        mesh.add_triangle(b, ao, bo);
+    }
     ui.painter().add(mesh);
     icons::paint_at(ui.painter(), Icon::Home, rect.center(), rect.width() * 0.58, Color32::WHITE);
 }

@@ -23,6 +23,7 @@ import { videoOnlyInit, videoOnlyFragment } from "./lib/fmp4-video-only.mjs";
 import { Playback } from "./lib/playback.mjs";
 import { streamContinuous, continuousRanges } from "./lib/continuous.mjs";
 import { streamUnderWay } from "./lib/underway.mjs";
+import { countryFromIp } from "./lib/geo.mjs";
 import { installLensHook, applyLens, lensOf, isLensCamera, LENSES } from "./lib/lens.mjs";
 
 const ROOT = import.meta.dirname;
@@ -1095,7 +1096,11 @@ const server = http.createServer(async (req, res) => {
     p = url.pathname;
     if (!sameOrigin(req)) throw httpError(403, "cross-origin request refused");
 
-    if (p === "/api/auth" && req.method === "GET") return json(res, 200, publicAuth());
+    if (p === "/api/auth" && req.method === "GET") {
+      if (auth?.status !== "ok") countryFromIp(); // the sign-in page will want it: start asking now
+      return json(res, 200, publicAuth());
+    }
+    if (p === "/api/geo" && req.method === "GET") return json(res, 200, { country: await countryFromIp() });
     if (p === "/api/auth/login" && req.method === "POST") return json(res, 200, await startLogin(await readJson(req)));
     if (p === "/api/auth/captcha" && req.method === "POST") {
       const { answer } = await readJson(req);

@@ -32,6 +32,10 @@ names it answers to.
 
 ## What the page does
 
+- **Sign-in**: email, password and Country / Region. The country is guessed from this connection: the server asks
+  Cloudflare's trace, country.is and ipinfo.io at once (`GET /api/geo`, first answer wins, kept for the run; started
+  as soon as the page finds it's signed out), else the browser's language; the last one used skips it. Flags are a
+  sprite (`public/img/flags.png`, from flag-icons, MIT): Windows has no flag emoji.
 - **Cameras**: a card per camera (latest event picture, on/off switch, Live · Playback · Events, signal and power),
   then the other devices (HomeBases first). Both groups can be rearranged by dragging; the order is saved in this
   browser.
@@ -235,6 +239,7 @@ thumbnail.
 | Endpoint | |
 | --- | --- |
 | `GET /api/auth` | login state (`logged-out`, `captcha`, `2fa`, `ok`, `error`) |
+| `GET /api/geo` | `{country}`: this connection's country (ISO code, or null), for the sign-in page's guess |
 | `POST /api/auth/login` `{email,password,country}` | start login |
 | `POST /api/auth/captcha` `{answer}` · `POST /api/auth/2fa` `{code}` | continue login |
 | `POST /api/auth/logout` | sign out |

@@ -21,7 +21,16 @@ const ALIASES = {
 };
 
 const fold = (s) => s.normalize("NFD").replace(/\p{Mn}+/gu, "").toLowerCase();
-const flag = (cc) => String.fromCodePoint(...[...cc].map((c) => 0x1f1e6 + c.charCodeAt(0) - 65));
+/** Flags come from a sprite (img/flags.png, rendered from flag-icons, MIT): Windows' emoji font has no flags, so
+ * flag emoji show there as two letters. 16 per row; each cell 26×20 at display size, the 24×18 flag at (1, 1). */
+const FLAGS = "AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY HK HM HN HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM JO JP KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS XK YE YT ZA ZM ZW".split(" ");
+function flagEl(cc) {
+  const el = h("span.flag");
+  const i = FLAGS.indexOf(cc);
+  if (i < 0) el.classList.add("none");
+  else el.style.backgroundPosition = `-${(i % 16) * 26 + 1}px -${Math.floor(i / 16) * 20 + 1}px`;
+  return el;
+}
 
 let countryList = null;
 function countries() {
@@ -34,7 +43,7 @@ function countries() {
   } catch {
     names = english = { of: (c) => c };
   }
-  countryList = CODES.map((code) => ({ code, name: names.of(code) ?? code, en: english.of(code) ?? code, flag: flag(code) })).sort((a, b) => a.name.localeCompare(b.name, navigator.language, { sensitivity: "base" }));
+  countryList = CODES.map((code) => ({ code, name: names.of(code) ?? code, en: english.of(code) ?? code })).sort((a, b) => a.name.localeCompare(b.name, navigator.language, { sensitivity: "base" }));
   return countryList;
 }
 
@@ -55,29 +64,34 @@ function search(q) {
   return ranked.sort((a, b) => a[0] - b[0]).map(([, c]) => c);
 }
 
-/** The best guess at the user's country: the last one used, else the browser's language region, else the US. */
+/**
+ * The first guess at the user's country, with where it came from: the last one used, else the browser's language
+ * region, else the US. The sign-in view then asks the server for this connection's country, which beats the language.
+ */
 function detectCountry() {
   const last = prefs.get("country", null);
-  if (last && CODES.includes(last)) return last;
+  if (last && CODES.includes(last)) return { code: last, source: "Last used" };
   for (const tag of navigator.languages ?? [navigator.language]) {
     try {
       const loc = new Intl.Locale(tag);
-      if (loc.region && CODES.includes(loc.region)) return loc.region;
+      if (loc.region && CODES.includes(loc.region)) return { code: loc.region, source: "Detected" };
     } catch {}
   }
   try {
     const r = new Intl.Locale(navigator.language).maximize().region;
-    if (r && CODES.includes(r)) return r;
+    if (r && CODES.includes(r)) return { code: r, source: "Detected" };
   } catch {}
-  return "US";
+  return { code: "US", source: null };
 }
 
 /** A searchable country picker (a button that opens a list with a search box). */
-function countryPicker(initial) {
+function countryPicker(initial, initialSource = null) {
   let value = initial;
+  let touched = false; // picked by hand: no guess replaces it
   const label = h("span.cp-name");
-  const flagEl = h("span.cp-flag");
-  const btn = h("button.cp-btn.text-input", { type: "button", "aria-haspopup": "listbox", "aria-expanded": "false" }, flagEl, label, h("span.cp-chev", { html: icon("down") }));
+  const flagSlot = h("span.cp-flag");
+  const source = h("span.cp-src", { hidden: !initialSource }, initialSource ?? "");
+  const btn = h("button.cp-btn.text-input", { type: "button", "aria-haspopup": "listbox", "aria-expanded": "false" }, flagSlot, label, source, h("span.cp-chev", { html: icon("down") }));
   const input = h("input.text-input.cp-search", { type: "search", placeholder: "Search by name or code", "aria-label": "Search countries", autocomplete: "off" });
   const list = h("div.cp-list", { role: "listbox", tabindex: "-1" });
   const pop = h("div.cp-pop", { hidden: true }, input, list);
@@ -87,14 +101,14 @@ function countryPicker(initial) {
 
   const sync = () => {
     const c = countries().find((x) => x.code === value);
-    flagEl.textContent = c?.flag ?? "";
+    flagSlot.replaceChildren(flagEl(value));
     label.textContent = c ? c.name : value;
   };
   const renderList = () => {
     shown = search(input.value).slice(0, 300);
     active = Math.max(0, shown.findIndex((c) => c.code === value));
     if (input.value) active = 0;
-    list.replaceChildren(...shown.map((c, i) => h("div.cp-opt", { role: "option", id: `cp-${c.code}`, class: `${i === active ? "active" : ""} ${c.code === value ? "sel" : ""}`, "aria-selected": String(c.code === value), dataset: { i } }, h("span.cp-flag", c.flag), h("span", c.name), h("span.cp-code", c.code))));
+    list.replaceChildren(...shown.map((c, i) => h("div.cp-opt", { role: "option", id: `cp-${c.code}`, class: `${i === active ? "active" : ""} ${c.code === value ? "sel" : ""}`, "aria-selected": String(c.code === value), dataset: { i } }, h("span.cp-flag", flagEl(c.code)), h("span", c.name), h("span.cp-code", c.code))));
     if (!shown.length) list.append(h("div.cp-none", "No country matches"));
     list.querySelector(".active")?.scrollIntoView({ block: "nearest" });
   };
@@ -115,6 +129,8 @@ function countryPicker(initial) {
   const away = (e) => !el.contains(e.target) && close(false);
   const pick = (c) => {
     value = c.code;
+    touched = true;
+    source.hidden = true;
     sync();
     close();
   };
@@ -139,9 +155,20 @@ function countryPicker(initial) {
     if (o) pick(shown[Number(o.dataset.i)]);
   });
   sync();
-  return { el, get value() {
-    return value;
-  } };
+  return {
+    el,
+    get value() {
+      return value;
+    },
+    /** A better guess arrived (ignored once the user has picked one). */
+    guess(code, from) {
+      if (touched || !CODES.includes(code)) return;
+      value = code;
+      source.textContent = from;
+      source.hidden = false;
+      sync();
+    },
+  };
 }
 
 export function signInView() {
@@ -155,12 +182,16 @@ export function signInView() {
     eye.innerHTML = icon(show ? "eyeOff" : "eye");
     eye.title = eye.ariaLabel = show ? "Hide password" : "Show password";
   });
-  const country = countryPicker(detectCountry());
+  const first = detectCountry();
+  const country = countryPicker(first.code, first.source);
+  if (first.source !== "Last used") {
+    api("/api/geo").then(({ country: c }) => c && country.guess(c, "Detected")).catch(() => {});
+  }
   const submit = h("button.btn.primary.wide", { type: "submit" }, "Sign in");
   const loginForm = h("form.auth-form",
     h("label.field", h("span", "Email"), email),
     h("label.field", h("span", "Password"), h("span.pw-wrap", password, eye)),
-    h("div.field", h("span", "Country / region"), country.el),
+    h("div.field", h("span", "Country / Region"), country.el),
     submit,
   );
 

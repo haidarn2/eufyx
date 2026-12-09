@@ -16,6 +16,7 @@ mod dialog;
 mod event_edit;
 mod events;
 mod files;
+mod flags;
 mod fps_log;
 mod gfx;
 mod grid;
@@ -45,6 +46,7 @@ mod timeline;
 mod tray;
 mod util;
 mod video;
+mod window_style;
 mod wheel;
 mod widgets;
 
@@ -236,6 +238,7 @@ impl ApplicationHandler<UserEvent> for App {
             RawWindowHandle::Win32(h) => HWND(h.hwnd.get() as _),
             _ => unreachable!(),
         };
+        window_style::apply(hwnd);
         let size = window.inner_size();
         // One device for UI and video: the media crate's (hardware, video support, multithread protected).
         let gpu = eufy_media::Gpu::new().expect("Direct3D 11 device");
