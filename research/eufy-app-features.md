@@ -487,12 +487,12 @@ Scratch only (outside the repo; cleared by a reboot or cleanup):
 
 - Per-model command tables extracted from the plugins (tab-separated: identifier, parser:version, command,
   sub-command, payload, notify, params read) and the command-name → number lists:
-  `C:\Users\you\AppData\Local\Temp\claude\a2f6d89c444dd40b\3dc3a9aa-99f5-4222-83f6-01a94d7cf954\scratchpad\work\T8172.tsv`
+  `%TEMP%\…\scratchpad\work\T8172.tsv`
   (and `T8030.tsv`, `T8160.tsv`, `T8600.tsv`, `T8506.tsv`, `*.codes.tsv` in the same folder), with the
   extraction scripts `extract.cjs`, `cls.cjs`, `fn.cjs` (text processing only).
 - Hermes string tables of the app's React Native bundles:
-  `C:\Users\you\AppData\Local\Temp\claude\a2f6d89c444dd40b\3dc3a9aa-99f5-4222-83f6-01a94d7cf954\scratchpad\work\hbc`
+  `%TEMP%\…\scratchpad\work\hbc`
 - APK splits, jadx output, unpacked bundles and native-library strings:
-  `C:\Users\you\AppData\Local\Temp\claude\a2f6d89c444dd40b\3dc3a9aa-99f5-4222-83f6-01a94d7cf954\scratchpad\apk`
+  `%TEMP%\…\scratchpad\apk`
 
 These are eufy's copyrighted material: keep them local.

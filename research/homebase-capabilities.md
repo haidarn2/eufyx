@@ -1,6 +1,6 @@
 # HomeBase 3 capabilities and performance opportunities (measured 2026-12-06)
 
-Measured from the PC (wired, 192.168.1.6) against the HomeBase 3 `T8030P132251257B` (wired, 192.168.1.250, firmware
+Measured from the PC (wired, 192.168.1.x) against the HomeBase 3 `T8030P1xxxxxxxxx` (wired, 192.168.1.x, firmware
 `main_sw_version` **3.8.9.4**) with the native core's probe on JDK 25. Everything was read-only: session handshakes,
 live start/stop, 24/7 play/stop, event list / picture / clip reads, a gentle TCP connect scan. No setting was changed,
 no footage or picture was written to disk.
@@ -247,7 +247,7 @@ that were tested worked).
 
 ## 10. LAN discovery
 
-**Measured.** A lookup to the subnet broadcast `192.168.1.255:32108` was answered in 1.5 ms, and the 24-byte answer
+**Measured.** A lookup to the subnet broadcast `192.168.x.255:32108` was answered in 1.5 ms, and the 24-byte answer
 carries the HomeBase's P2P id. The same lookup to `255.255.255.255` got no answer from this PC. `P2PSession.sendLookups`
 uses `255.255.255.255` plus the address from the cloud record, and cloud addresses do go stale (the S4's is).
 
@@ -286,6 +286,46 @@ uses `255.255.255.255` plus the address from the cloud record, and cloud address
 - UDP 32108 is the P2P lookup port.
 
 So there is no local API beside the P2P protocol.
+
+## 13. Recordings still being written (notification taps)
+
+**Measured** (2026-12-08, firmware 3.8.9.4; probes `watch`, `underway` in `Probe.kt` and `p2 recview` in `Probes2.kt`):
+
+- `history_record_info` lists an event **only once it has finished**. In 20 minutes, none of 14 new events appeared
+  early: a 39 s S4 clip appeared 3 s after its end, a 2-minute Shed clip 4 s after its end. The record id is given at
+  the start, though (ids appear out of order), and the push carries it. The old "listed while recording" assumption
+  (commit 9f73437) was wrong.
+- The file exists from the first second: `<drive>/CameraNN/yyyyMM/<start>/<start>.zxvideo`, NN = the camera's channel.
+  The path's second can be one before the row's `start_time`. `CMD_DOWNLOAD_VIDEO` answers −111 for a missing file
+  in 10–20 ms and 0 for one that exists.
+- Downloading a file still being written sends it from the start, keeps sending while it grows, and sends the finish
+  frame about 2 s after the writes pause. A file asked for in its first second is still empty: accepted, nothing sent,
+  no finish frame.
+- The HomeBase sends its own event notice to a session that has a stream open: `1351/ch255 {cmd:2037, payload:{msg_type:18,
+  event_type, device_sn, name, channel, cipher, create_time, trigger_time, file_path, …}}`, with the full file path.
+  The Google push likely carries the same `file_path`; not yet seen on the phone.
+- APP_CMD_RECORD_VIEW `1350/1025 {key, filepath, ClientOS, channel}`, the plugin's event open for an HB3 below 4.2.0.0,
+  works like a live start (same key exchange and frames). It plays a finished 43 s clip in about 8 s, first frame in
+  0.14 s, then sends `1026/ch255` (5 bytes) at the end. On a growing file it sends what's there and stops, like a download.
+- No P2P notice marks a recording's start on an idle control session (8 minutes listened: only 1400 camera wake frames).
+
+**Code.** `EventPlayback.openUnderWay` / `EufyBackend.recordingUnderWay`. It takes the push's `file_path`, or sweeps
+the seconds `at+2 … at−45`, newest first. Then it downloads in rounds, passing on only frames newer than the last one
+sent (the stamps are the same in every round). It stops after 8 s with nothing new.
+
+**24/7 footage not saved yet** (2026-12-08, S4; probes `research p2 pb`, `crscan`, `crtable`):
+- 6001 `play_type:0` at a time 25 s ago (inside the stretch not saved yet; the 6000 tail was 141–212 s behind now):
+  accepted (1700 code 0), then **no frame in 12 s**, and a −110 at the stop. The 24/7 player can't reach that stretch.
+- 24/7 files are **not** at the event layout: `CMD_DOWNLOAD_VIDEO` on `<drive>/CameraNN/yyyyMM/<s>/<s>.zxvideo` for every
+  second of the last 15 minutes answered −111 for all 901 (9.6 s for the sweep), with 24/7 recording throughout.
+- The plugin keeps 24/7 files in the station table `file_record_info` (`start_utc`, `end_utc` in ms; used by its delete).
+  Reading it with inner 10000 (`{device_sn, sensor_id, start_utc, end_utc}` and `{device_sn}`) gave no complete answer
+  in 20 s, twice. Not tried further.
+- So the striped stretch can't be played yet. What the apps do instead: resting on an event inside it plays that event
+  (its own file, listed seconds after it ends); elsewhere in it, live.
+
+**Results.** North gate, 20 s clip, opened 4 s in: found in 0.77 s, first frame 1.5 s later, all 300 frames, the newest
+at most 4.5 s behind real time. S4, 11 s clip: found in 0.81 s, first frame 1.8 s later, all 157 frames.
 
 ---
 
