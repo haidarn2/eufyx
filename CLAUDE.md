@@ -93,10 +93,12 @@ screen), `EUFYX_SELFTEST` (`capture`, `ptzmore`, `lens`, `presets`, `download`, 
 (`%LOCALAPPDATA%\eufyX\log.txt`), `EUFYX_SAVE_DIR`, `EUFYX_IMPORT_SESSION`, `EUFYX_FPS_LOG` / `EUFYX_FPS_TEST`.
 For a signed-out run, point `APPDATA` / `LOCALAPPDATA` at a throwaway folder for that process.
 
-**Releases**: GitHub Releases on the private repo `haidarn2/eufyx`. Assets: `eufyx-<ver>-android.apk`,
+**Releases**: GitHub Releases on the public repo `haidarn2/eufyx`. Assets: `eufyx-<ver>-android.apk`,
 `eufyx-<ver>-windows-x64.zip` (exe + NOTICE), `eufyx-<ver>-web.zip` (git archive of the web files), `SHA256SUMS.txt`.
 Bump the version together in `android/app/build.gradle.kts` (versionName/Code), `windows/Cargo.toml`,
-`windows/app/assets/eufyx.rc` (VERSIONINFO) and `package.json`.
+`windows/app/assets/eufyx.rc` (VERSIONINFO) and `package.json`. Build the release exe with
+`RUSTFLAGS="--remap-path-prefix=$(cygpath -w "$USERPROFILE")=~"` (Git Bash; a full rebuild): otherwise it carries the
+builder's user folder in library paths. Check every asset for personal strings before uploading.
 
 ## Working rules
 
@@ -135,6 +137,8 @@ web (headless Chrome and Edge here can't decode H.265).
 - Line endings are mixed in the working tree (`core.autocrlf=true`; some files CRLF, some LF). Scripted edits
   must keep each file's own endings.
 - Keep the three apps in step: a feature or fix on one usually belongs on the others (say so when one is skipped).
+- The repo is public. Commits use the GitHub no-reply address (set in this repo's git config); keep serials, P2P
+  ids, user paths and people's names out of files and commit messages (tests use made-up ones).
 - Commit and push only when the user asks. Never commit `.env`, sessions, `keystore.properties`, `*.jks` or the
   eufy plugin scripts. The Android release key is outside the repo (`%USERPROFILE%\.eufyx\`); losing it means release
   updates can't install over the old app.
