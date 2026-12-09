@@ -41,8 +41,6 @@ pub(crate) const SPEEDS: [i32; 5] = [1, 2, 4, 8, 16];
 const CMD_SYNC: i32 = 6000;
 const CMD_PLAY: i32 = 6001;
 const NO_FOOTAGE_MS: i64 = 12_000;
-/// Scrubbing: a refeed waits until the HomeBase has started answering the previous one (or this long has passed).
-const REFEED_GAP_MS: i64 = 2_000;
 /// No answer this long after asking: give up on this connection (the player reopens on a fresh one). The HomeBase
 /// takes 0.6–4.6 s to start older footage (7.3 and 10.6 s seen once each), so not sooner.
 const REASK_MS: i64 = 8_000;
@@ -213,7 +211,10 @@ struct St {
     last_feed_at: i64,
     deferred_feed: Option<i64>,
     reasked: bool,
+    /// The feed last asked for has answered: video near `feed_from` has come. Scrubbing waits for this.
     got_any: bool,
+    /// Where the feed last asked for starts (epoch ms).
+    feed_from: i64,
     need_key: bool,
     play_args: Option<Value>,
     last_stop_at: i64,
@@ -326,7 +327,7 @@ impl Player {
                 history_bytes: 0, segments: Vec::new(), anchor_wall: 0, anchor_ts: 0, anchored: false, last_released: None,
                 last_queued_ts: i64::MIN, last_video_ts: None, drop_audio: false, configured: false, last_codec: VideoCodec::H264,
                 feed: 0, feed_paused: false, resume_sent_at: None, restart_at: None, gate: None, last_frame_at: 0, awaiting_since: t0, last_feed_at: 0, deferred_feed: None,
-                reasked: false, got_any: false, need_key: false, play_args: None, last_stop_at: 0, play_due_at: 0, refeed_pending: false,
+                reasked: false, got_any: false, feed_from: 0, need_key: false, play_args: None, last_stop_at: 0, play_due_at: 0, refeed_pending: false,
                 stat_video: 0, stat_audio: 0, stat_feeds: 0, first_ms: None, assembler: AccessUnitAssembler::new(&[media::HB3_CHUNK]),
                 trace_any: false, trace_video: false, trace_rejected: 0,
             }),
@@ -399,9 +400,12 @@ impl Player {
 
     fn start_feed(&self, st: &mut St, from_ts: i64, seek: bool) {
         let now = now_ms();
-        // Scrubbing: a refeed right after another one waits a moment (the latest place wins); and never more than one
-        // play every MIN_FEED_GAP_MS, answered or not.
-        if seek && st.gate.is_some() && ((!st.got_any && now - st.last_feed_at < REFEED_GAP_MS) || now - st.last_feed_at < MIN_FEED_GAP_MS) {
+        // Scrubbing: a refeed waits for the HomeBase to answer the play before (the latest place wins), however long
+        // that takes up to REASK_MS, when it counts as stuck. Asked again while it was still finding the last place
+        // (0.3–4.6 s for older footage), it stopped answering 24/7 for that camera for minutes, on fresh connections
+        // too (2026-12-08). And never more than one play every MIN_FEED_GAP_MS.
+        if seek && st.gate.is_some() && (!st.got_any || now - st.last_feed_at < MIN_FEED_GAP_MS) {
+            if st.deferred_feed.is_none() { (self.log)(&format!("{} seek waits: the one before not answered yet ({} ms ago)", self.tag, now - st.last_feed_at)); }
             st.deferred_feed = Some(from_ts);
             st.gate = Some(Gate { from: from_ts, at: now, seek: true });
             st.awaiting_since = now;
@@ -417,6 +421,7 @@ impl Player {
         st.gate = Some(Gate { from: from_ts, at: now_ms(), seek });
         st.trace_any = false; st.trace_video = false; st.trace_rejected = 0;
         st.got_any = false;
+        st.feed_from = from_ts;
         st.need_key = false;
         st.awaiting_since = now_ms();
         st.last_frame_at = st.awaiting_since;
@@ -473,10 +478,11 @@ impl Player {
                 }
             }
         }
-        // An answer to the feed asked for: video near the time asked.
+        // An answer to the feed asked for: video near where it starts (footage still in flight from the feed it
+        // replaced must not count; a seek waiting its turn doesn't move it).
         if !st.got_any && f.command_id == cmd::VIDEO_FRAME && raw.len() >= 22 {
             let vts = ule_n(raw, 14, 6);
-            if st.gate.map(|g| vts >= g.from - 10_000 && vts <= g.from + NEAR_MS).unwrap_or(true) { st.got_any = true; }
+            if vts >= st.feed_from - 10_000 && vts <= st.feed_from + NEAR_MS { st.got_any = true; }
         }
         if f.command_id != cmd::VIDEO_FRAME && f.command_id != cmd::AUDIO_FRAME { return; }
         if st.restart_at.is_some() || st.feed == 0 || st.deferred_feed.is_some() { return; }
@@ -566,10 +572,11 @@ impl Player {
                 }
                 if st.play_due_at != 0 && now >= st.play_due_at { self.send_play(st); }
                 if let Some(f) = st.deferred_feed {
-                    if (st.got_any || now - st.last_feed_at >= REFEED_GAP_MS) && now - st.last_feed_at >= MIN_FEED_GAP_MS { st.deferred_feed = None; self.start_feed(st, f, true); }
+                    if st.got_any && now - st.last_feed_at >= MIN_FEED_GAP_MS { st.deferred_feed = None; self.start_feed(st, f, true); }
                 }
-                if st.feed != 0 && st.gate.is_some() && st.deferred_feed.is_none() && st.play_due_at == 0 && !st.got_any && !st.reasked && now - st.last_feed_at > REASK_MS {
-                    // Still nothing: end here, and the player reopens it on a fresh connection.
+                if st.feed != 0 && st.gate.is_some() && st.play_due_at == 0 && !st.got_any && !st.reasked && now - st.last_feed_at > REASK_MS {
+                    // Still nothing: end here, and the player reopens it on a fresh connection, at the latest place
+                    // asked for.
                     st.reasked = true;
                     (self.log)(&format!("{} nothing from the HomeBase {} ms after asking: stuck on this connection", self.tag, now - st.last_feed_at));
                     end = Some(Some(STUCK.to_string()));

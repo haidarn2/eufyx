@@ -47,11 +47,6 @@ internal object ContinuousPlayback {
     private const val CMD_PLAY = 6001
     private const val NO_FOOTAGE_MS = 12_000L
     /**
-     * Scrubbing: a refeed waits until the HomeBase has started answering the previous one (or this long has passed),
-     * the latest place winning; asked again before it answered, it gets stuck for seconds.
-     */
-    private const val REFEED_GAP_MS = 2_000L
-    /**
      * No answer this long after asking: give up on this connection (the player reopens on a fresh one). Not sooner:
      * the HomeBase takes 0.6–4.6 s to start older footage (measured 2026-12-06: 9:14 PM took 4.6 s, 5:07 PM 3.4 s),
      * and at 3.5 s every attempt was abandoned just before its answer, over and over: the "stuck after seeking".
@@ -224,8 +219,13 @@ private const val QUEUE_MAX_BYTES = 48L * 1024 * 1024
         private var lastFeedAt = 0L
         private var deferredFeed: Long? = null
         private var reasked = false
-        /** Any datagram of the feed asked for has come (for the re-ask; not tied to tracing). */
+        /**
+         * The feed last asked for has answered: video near [feedFrom] has come. Scrubbing waits for this before asking
+         * again (see startFeed); not tied to tracing.
+         */
         @Volatile private var gotAny = false
+        /** Where the feed last asked for starts (epoch ms). */
+        @Volatile private var feedFrom = 0L
         /** A hole in the video since the last keyframe (lost datagrams): nothing is queued until the next keyframe. */
         private var needKey = false
         private val gapListener: () -> Unit = { synchronized(lock) { assembler.discard(); needKey = true } }
@@ -311,9 +311,12 @@ private const val QUEUE_MAX_BYTES = 48L * 1024 * 1024
             // Scrubbing: a refeed right after another one waits a moment (the latest place wins), so the HomeBase
             // isn't restarted dozens of times a second and gets to answer the place the timeline came to rest on.
             val now = System.currentTimeMillis()
-            // (And never more than one play every MIN_FEED_GAP_MS, answered or not: three in as many seconds
-            // wedged the HomeBase's 24/7 playback for good on that connection.)
-            if (seek && gate != null && ((!gotAny && now - lastFeedAt < REFEED_GAP_MS) || now - lastFeedAt < MIN_FEED_GAP_MS)) {
+            // It waits for the HomeBase to answer the play before (however long that takes, up to REASK_MS when it
+            // counts as stuck): asked again while it's still finding the last place (0.3–4.6 s for older footage), the
+            // HomeBase stopped answering 24/7 for this camera for minutes, on fresh connections too (2026-12-08).
+            // (And never more than one play every MIN_FEED_GAP_MS: three in as many seconds wedged it as well.)
+            if (seek && gate != null && (!gotAny || now - lastFeedAt < MIN_FEED_GAP_MS)) {
+                if (deferredFeed == null) log("$tag seek waits: the one before not answered yet (${now - lastFeedAt} ms ago)")
                 deferredFeed = fromTs
                 gate = Gate(fromTs, now, true)
                 awaitingSince = now
@@ -329,6 +332,7 @@ private const val QUEUE_MAX_BYTES = 48L * 1024 * 1024
             gate = Gate(fromTs, System.currentTimeMillis(), seek)
             traceAny = false; traceVideo = false; traceRejected = 0
             gotAny = false
+            feedFrom = fromTs
             needKey = false
             awaitingSince = System.currentTimeMillis(); lastFrameAt = awaitingSince
             assembler.discard()
@@ -403,12 +407,11 @@ private const val QUEUE_MAX_BYTES = 48L * 1024 * 1024
                 }
             }
             if (f.channel != PLAYBACK_CHANNEL || stopped) return
-            // An answer to the feed asked for: video near the time asked (what's still in flight from the feed it
-            // replaced is footage from somewhere else, and must not count).
+            // An answer to the feed asked for: video near where it starts (what's still in flight from the feed it
+            // replaced is footage from somewhere else, and must not count; a seek waiting its turn doesn't move it).
             if (!gotAny && f.commandId == Cmd.VIDEO_FRAME && f.raw.size >= 22) {
-                val g = gate
                 val vts = f.raw.uleN(14, 6)
-                if (g == null || (vts >= g.from - 10_000 && vts <= g.from + NEAR_MS)) gotAny = true
+                if (vts >= feedFrom - 10_000 && vts <= feedFrom + NEAR_MS) gotAny = true
             }
             if (f.commandId != Cmd.VIDEO_FRAME && f.commandId != Cmd.AUDIO_FRAME) return
             synchronized(lock) {
@@ -512,10 +515,11 @@ private const val QUEUE_MAX_BYTES = 48L * 1024 * 1024
                         if (lastQueuedTs > Long.MIN_VALUE) startFeed(lastQueuedTs + 1)
                     }
                     if (playDueAt != 0L && now >= playDueAt) sendPlay()
-                    deferredFeed?.let { f -> if ((gotAny || now - lastFeedAt >= REFEED_GAP_MS) && now - lastFeedAt >= MIN_FEED_GAP_MS) { deferredFeed = null; startFeed(f, seek = true) } }
-                    if (feed != 0 && gate != null && deferredFeed == null && playDueAt == 0L && !gotAny && !reasked && now - lastFeedAt > REASK_MS) {
-                        // Still nothing: end here, and the player reopens it on a fresh connection (a backstop for
-                        // a session that went away, e.g. with the old network; a slow start is far shorter).
+                    deferredFeed?.let { f -> if (gotAny && now - lastFeedAt >= MIN_FEED_GAP_MS) { deferredFeed = null; startFeed(f, seek = true) } }
+                    if (feed != 0 && gate != null && playDueAt == 0L && !gotAny && !reasked && now - lastFeedAt > REASK_MS) {
+                        // Still nothing: end here, and the player reopens it on a fresh connection, at the latest place
+                        // asked for (a backstop for a session that went away, e.g. with the old network; a slow start
+                        // is far shorter).
                         reasked = true
                         log("$tag nothing from the HomeBase ${now - lastFeedAt} ms after asking: stuck on this connection")
                         end = IllegalStateException(STUCK); ended = true

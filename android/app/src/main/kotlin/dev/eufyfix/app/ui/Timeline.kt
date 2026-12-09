@@ -80,6 +80,8 @@ fun Timeline(
     modifier: Modifier = Modifier,
     /** A slim strip (under or over the video) instead of the full-height timeline. */
     compact: Boolean = false,
+    /** Extra height (where that covers none of the picture): the band grows with it, easier to grab. */
+    extraHeight: androidx.compose.ui.unit.Dp = 0.dp,
     /** Showing live: the playhead rides the live edge (`nowSec`). */
     live: Boolean = false,
     /** Today: where the stretch the HomeBase hasn't saved yet starts (it runs to `nowSec`). */
@@ -268,7 +270,7 @@ fun Timeline(
 
     val (edges, edgeMod) = rememberEdgeGuard()
     Canvas(
-        modifier.fillMaxWidth().height(if (compact) 62.dp else 84.dp).then(edgeMod).pointerInput(Unit) {
+        modifier.fillMaxWidth().height((if (compact) 62.dp else 84.dp) + extraHeight).then(edgeMod).pointerInput(Unit) {
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false)
                 // Starting in a back-gesture strip (the timeline runs to the screen's edge): leave it to the system.

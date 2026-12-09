@@ -1201,7 +1201,7 @@ export class Player {
     // one click further, from the list's header.
     el.eventsBtn = h("button.glass.pl-events.fadeable", { type: "button", title: "This camera's events (E)", "aria-pressed": "false", onclick: () => this.toggleSide(), html: `${icon("bell")}<span>Events</span>` });
     el.sound = btn("glass.round.fadeable", "sound", "Sound (M)", () => this.toggleMute());
-    el.full = btn("glass.round.fadeable.pl-full", "expand", "Fullscreen (F)", () => this.toggleFullscreen());
+    el.full = btn("glass.round.fadeable.pl-full", "expand", "Full screen, just the picture (F)", () => this.toggleFullscreen());
     el.more = btn("glass.round.fadeable", "more", "More", (e) => {
       e.stopPropagation();
       this.menuOpen ? this.closeMenu() : this.openMenu();
@@ -1434,14 +1434,31 @@ export class Player {
       document.removeEventListener("pointerdown", unlock, true);
       document.removeEventListener("keydown", unlock, true);
     });
+    // Full screen is just the picture: everything else is hidden, and moving the pointer (or a tap) shows the way
+    // out for a moment.
+    let pokeTimer = 0;
+    const poke = () => {
+      if (!this.el.root.classList.contains("video-only")) return;
+      this.el.root.classList.add("poke");
+      clearTimeout(pokeTimer);
+      pokeTimer = setTimeout(() => this.el.root.classList.remove("poke"), 2500);
+    };
+    this.el.root.addEventListener("pointermove", poke);
+    this.el.root.addEventListener("pointerdown", poke);
     const fs = () => {
       const on = document.fullscreenElement === this.el.root;
       this.el.full.innerHTML = icon(on ? "collapse" : "expand");
-      this.el.full.title = on ? "Exit fullscreen (F)" : "Fullscreen (F)";
+      this.el.full.title = on ? "Leave full screen (F or Esc)" : "Full screen, just the picture (F)";
+      this.el.root.classList.toggle("video-only", on);
+      this.el.root.classList.remove("poke");
+      if (on) this.closeMenu();
       setTimeout(() => this.aim.update(), 60);
     };
     document.addEventListener("fullscreenchange", fs);
-    this.disposers.push(() => document.removeEventListener("fullscreenchange", fs));
+    this.disposers.push(() => {
+      document.removeEventListener("fullscreenchange", fs);
+      clearTimeout(pokeTimer);
+    });
   }
 
   // ---- per frame: everything on screen follows the state ---------------------------------------------
@@ -1796,6 +1813,16 @@ export class Player {
       this.toggleStats();
       this.closeMenu();
     }, html: `${icon("stats")}<span>Stream numbers</span>` }));
+    // The event being watched (the clip, or the one under the playhead): download its clip.
+    const curId = this.currentEventId(this.headSec());
+    const curEv = curId == null ? null : (this.mode === "clip" && this.clip?.id === curId ? this.clip : this.events.find((e) => e.id === curId));
+    if (curEv) {
+      const busy = clipDownloading(this.sn, curEv.id);
+      kids.push(h("button.menu-item", { type: "button", disabled: busy, onclick: () => {
+        downloadClip(this.sn, curEv, d?.name, () => this.menu && this.refreshMenu());
+        this.closeMenu();
+      }, html: `${icon("download")}<span>${busy ? "Downloading the clip…" : "Download this event's clip"}</span>` }));
+    }
     const cov = this.ranges.reduce((t, [a, b]) => t + b - a, 0);
     kids.push(h("div.menu-foot", `${plural(this.events.length, "event")} ${dayLabel(this.day).toLowerCase() === "today" ? "today" : `on ${dayLabel(this.day)}`}${cov ? ` · 24/7 ${(cov / 3600).toFixed(1)} h` : ""}`));
     m.replaceChildren(...kids);
@@ -1895,6 +1922,66 @@ function findSpec(node, depth = 0) {
   return null;
 }
 
+// =========================================================================================================
+// Downloading an event's clip: the server reads the recording from the HomeBase (or its cache) as an MP4, and the
+// browser saves it as "<camera> event <yyyy-MM-dd HH.mm.ss>.mp4". Several can run; a row shows a spinner meanwhile.
+// =========================================================================================================
+
+const downloading = new Map(); // "sn/id" → promise
+const dlKey = (sn, id) => `${sn}/${id}`;
+export const clipDownloading = (sn, id) => downloading.has(dlKey(sn, id));
+
+/** Download one event's clip. `onChange` runs when it starts and ends (to redraw a button). */
+export function downloadClip(sn, e, cameraName, onChange) {
+  const k = dlKey(sn, e.id);
+  if (downloading.has(k)) return downloading.get(k);
+  const name = `${String(cameraName || "camera").replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").trim() || "camera"} event ${String(e.start ?? "").replace(/:/g, ".")}.mp4`;
+  const closeNote = toast("Getting the clip from the HomeBase…", { timeout: 0 });
+  const job = (async () => {
+    try {
+      const r = await fetch(`/api/devices/${encodeURIComponent(sn)}/events/${encodeURIComponent(e.id)}/video`);
+      if (!r.ok) throw new Error((await r.json().catch(() => null))?.error ?? `HTTP ${r.status}`);
+      const url = URL.createObjectURL(await r.blob());
+      const a = h("a", { href: url, download: name, hidden: true });
+      document.body.append(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      closeNote();
+      toast(`Downloaded ${name}`);
+    } catch (err) {
+      closeNote();
+      toast(`Couldn't download the clip: ${err.message ?? err}`, { kind: "error" });
+    } finally {
+      downloading.delete(k);
+      onChange?.();
+    }
+  })();
+  downloading.set(k, job);
+  onChange?.();
+  return job;
+}
+
+/** A small download button for inside a row (a span: the row itself is a button). */
+function downloadButton(sn, e, cameraName) {
+  const b = h("span.ev-dl", { role: "button", tabindex: "0", title: "Download the clip", "aria-label": "Download the clip" });
+  const draw = () => {
+    const busy = clipDownloading(sn, e.id);
+    b.classList.toggle("busy", busy);
+    b.setAttribute("aria-busy", String(busy));
+    b.replaceChildren(busy ? spinner("sm") : h("span", { html: icon("download") }));
+  };
+  const go = (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (!clipDownloading(sn, e.id)) downloadClip(sn, e, cameraName, () => b.isConnected && draw());
+  };
+  b.addEventListener("click", go);
+  b.addEventListener("keydown", (ev) => (ev.key === "Enter" || ev.key === " ") && go(ev));
+  draw();
+  return b;
+}
+
 /** A row for an event: compact in the player's list; `rich` (the Events page) adds badges, the time span and more. */
 export function eventRow(e, cameraName, onClick, { thumb = null, sn = null, rich = false } = {}) {
   const types = typesOf(e);
@@ -1933,7 +2020,7 @@ export function eventRow(e, cameraName, onClick, { thumb = null, sn = null, rich
         ),
       ),
       h("span.ev-side",
-        h("span.ev-watch", h("span", { html: icon("play") }), "Watch"),
+        h("span.ev-acts", h("span.ev-watch", h("span", { html: icon("play") }), "Watch"), cam ? downloadButton(cam, e, cameraName) : null),
         ago ? h("span.ev-ago", ago) : null,
       ),
     );

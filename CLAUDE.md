@@ -1,0 +1,189 @@
+# CLAUDE.md
+
+Guidance for working in this repository. README.md is the user-facing front page. This file covers how the repo is
+put together, how to build and test each app, the rules for touching the real hardware, and the protocol facts and
+gotchas learned the hard way.
+
+## What this is
+
+**eufyx** ("eufy-fix") replaces the eufy app for one home's camera system: a HomeBase 3 with an eufyCam S4
+(dual-lens PTZ), battery cameras and two smart locks. The main goal is **live view that starts fast and stays up**
+(the eufy app buffers, freezes and retries); after that comes everything else the eufy app is used for day to day.
+There are three apps, and features are expected in all three unless the user says otherwise:
+
+| App | Where | Stack |
+| --- | --- | --- |
+| Web | `server.mjs`, `lib/`, `public/` | Node 24 server on `@mega-yfue/eufy-sdk` 0.6.0, plain-JS browser UI (no framework, no bundler) |
+| Android | `android/` | Kotlin, Jetpack Compose, MediaCodec; its own protocol core (no server) |
+| Windows | `windows/` | Rust, egui + winit on Direct3D 11, Media Foundation decoding; one `eufyx.exe` |
+
+All three talk to the HomeBase directly over eufy's P2P protocol (UDP). eufy's cloud handles sign-in, the device
+list, keys and push. Android and Windows also connect away from home (lookup servers, hole punching, relay).
+
+Branding: **eufyX** in the UI (capital X), `eufyx` for the repo and files. Android's applicationId and packages stay
+`dev.eufyfix.*` so the installed app keeps its sign-in.
+
+## Layout
+
+```
+server.mjs              web server: HTTP API, WebSockets (live fMP4, 24/7 playback, events, under-way recordings)
+lib/                    web server modules: playback.mjs (event clips → MP4 via ffmpeg), continuous.mjs (24/7),
+                        underway.mjs (recordings still being written), geo.mjs (country from IP), mp4 helpers, lens.mjs
+public/                 browser UI: app.js/router.js (hash routes), player.js (player, event rows, PTZ panel),
+                        media.js (WebCodecs + MSE players), timeline.js (canvas), events.js, home.js, device.js,
+                        settings.js, signin.js, state.js, util.js (h(), icons, toast), style.css
+android/api             the backend contract (interfaces + models), shared by core and app
+android/core            the native protocol core (cloud + P2P), pure Kotlin/JVM, runnable from the PC; PROTOCOL.md
+android/app             Compose UI (ui/), media (decoder, pacer, recorder, MediaSaver, ClipDownloads), push/
+windows/core            eufy-core: the protocol core, a Rust port of android/core; bin eufy-probe for the PC
+windows/media           eufy-media: decoding (Media Foundation / D3D11), presentation, WASAPI sound, MP4 recorder
+windows/app             eufyx: the app (one file per screen/feature: player_ui, grid, events, downloads, ptz_more, …)
+research/               measurements: eufy app features, HomeBase capabilities, probe results
+tools/                  diagnostic scripts for the web server (tools/README.md)
+reference/eufy-plugins/ eufy's device plugin scripts, local only and git-ignored (eufy's code: never commit)
+docs/                   web.md (web app + wire details + API), screenshots/
+```
+
+Per-app docs: `docs/web.md`, `android/README.md`, `android/core/PROTOCOL.md`, `windows/README.md`. Keep them current
+when behaviour changes.
+
+## Build, run, test
+
+**Web** (from the repo root):
+
+```bash
+npm install        # pulls a project-local Node 24 (the SDK needs >= 24.5)
+npm start          # http://127.0.0.1:8080 ; logs: server.log / server.err.log when started detached
+npm run check      # node --check on every server and browser module: add new modules to this script
+```
+
+Event clips need ffmpeg on PATH. The session is cached in `.eufy-session.json` (git-ignored). Routes are hash
+routes (`/#/events`). The `/api/activity?date=` and day queries take `yyyyMMdd`. On Windows, `npm start` leaves its
+`node` child running: kill the node whose command line has `server.mjs` before starting again (port 8080).
+
+**Android** (from `android/`, Git Bash):
+
+```bash
+export JAVA_HOME="/c/Program Files/Eclipse Adoptium/jdk-21.0.13.10002-hotspot"
+./gradlew :app:compileDebugKotlin           # quick check
+./gradlew test                              # unit tests (core and app)
+./gradlew :app:installDebug                 # the user's phone runs the DEBUG build
+./gradlew :app:assembleRelease              # signed with android/keystore.properties (git-ignored)
+./gradlew :core:run --args="…"              # the core against the real HomeBase from the PC
+```
+
+adb isn't on PATH: `%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe`. `installDebug` installs on every connected
+device (use `ANDROID_SERIAL` when an emulator is up). A release-signed APK can't install over the debug one without
+an uninstall, which wipes the sign-in: don't do that on the user's phone without asking. Smoke-test release builds on
+the emulator (AVD `eufyfix`). The phone is a foldable with two displays: `screencap` needs `-d <display id>`.
+
+**Windows** (from `windows/`):
+
+```bash
+cargo check -p eufyx
+cargo test                                  # core, media, app
+cargo build --release -p eufyx              # target/release/eufyx.exe
+cargo run --release -p eufy-core --bin eufy-probe -- devices   # core against the real HomeBase (reads)
+```
+
+The user usually has `target/release/eufyx.exe` running, which locks it, and only one copy may run (a second
+launch just shows the first). Build into a scratch target dir (`CARGO_TARGET_DIR=…`), then stop the running app,
+copy the exe over, and start it again. Test hooks (env vars, see `windows/README.md`): `EUFYX_START` (open a
+screen), `EUFYX_SELFTEST` (`capture`, `ptzmore`, `lens`, `presets`, `download`, `seek`), `EUFYX_LOG=1`
+(`%LOCALAPPDATA%\eufyX\log.txt`), `EUFYX_SAVE_DIR`, `EUFYX_IMPORT_SESSION`, `EUFYX_FPS_LOG` / `EUFYX_FPS_TEST`.
+For a signed-out run, point `APPDATA` / `LOCALAPPDATA` at a throwaway folder for that process.
+
+**Releases**: GitHub Releases on the private repo `haidarn2/eufyx`. Assets: `eufyx-<ver>-android.apk`,
+`eufyx-<ver>-windows-x64.zip` (exe + NOTICE), `eufyx-<ver>-web.zip` (git archive of the web files), `SHA256SUMS.txt`.
+Bump the version together in `android/app/build.gradle.kts` (versionName/Code), `windows/Cargo.toml`,
+`windows/app/assets/eufyx.rc` (VERSIONINFO) and `package.json`.
+
+## Working rules
+
+**Hardware safety (the HomeBase and cameras are the user's real, live system):**
+
+- Reads are fine. **Writes need the user's OK first**: settings, PTZ moves beyond what a test needs, power, locks.
+- Never send: event/recording deletes (10069, 10001) unless the user triggers it in the app; firmware or update
+  commands (1238, 9242, 9223, 9224, 6287, 9268); storage format/clear (11003, 11004, 11021); the debug commands
+  15998/15999.
+- **Never send preset `goto` to the S4: it overwrites the slot.** Move with `preview`. A save is applied seconds
+  late, so don't move right after saving.
+- Never do a password sign-in yourself. Use an existing session (`EUFYX_IMPORT_SESSION`, the web server's
+  `.eufy-session.json`, or `adb run-as` into the app's files for Android).
+- Mask serials and personal details in logs, commits, screenshots and docs (`T8172P1xxxxxxxxx`). Blur people, faces
+  and licence plates in screenshots. Camera footage, snapshots and test clips stay local: delete test captures.
+
+**Testing UI:** never drive the user's mouse or keyboard (no SendInput, SetCursorPos, synthetic clicks or wheel).
+Build a self-test behind an env var (as `EUFYX_SELFTEST` does) or ask the user. Screenshots are fine: PrintWindow
+for Windows (flag 3), `adb exec-out screencap -d <id>` for the phone, off-screen headed Chrome over DevTools for the
+web (headless Chrome and Edge here can't decode H.265).
+
+**Product decisions already made:**
+
+- The Android app is direct-only: don't bring back a "server" mode.
+- Android notifications go through the phone's Play services (a Firebase installation in eufy's project,
+  `push/Alerts.kt`). Don't bring back the MCS foreground service or its pinned notification. Windows keeps its own
+  MCS connection (`windows/core/src/push/`) and lives in the tray.
+- Notification style: Windows defaults to "with picture", Android to "text only".
+- 12-hour clocks throughout. Copy in the UI is plain and short.
+- Fetching eufy's CDN plugin scripts into `reference/eufy-plugins/` is pre-approved. APKs must come from the user's
+  own phone, not mirrors.
+
+**Code and git:**
+
+- Match the existing style: doc comments that say what a thing is for and why, in plain sentences; no dead code.
+- Line endings are mixed in the working tree (`core.autocrlf=true`; some files CRLF, some LF). Scripted edits
+  must keep each file's own endings.
+- Keep the three apps in step: a feature or fix on one usually belongs on the others (say so when one is skipped).
+- Commit and push only when the user asks. Never commit `.env`, sessions, `keystore.properties`, `*.jks` or the
+  eufy plugin scripts. The Android release key is outside the repo (`%USERPROFILE%\.eufyx\`); losing it means release
+  updates can't install over the old app.
+
+## Hardware
+
+- **HomeBase 3** (T8030), wired. It has an **expansion drive**, so recordings live under `/zx/hdd_data1/CameraNN/…`.
+- **eufyCam S4** (T8172, channel 6), the user's focus and the only mains-powered camera. Dual lens: a fixed wide
+  "bullet" and a PTZ, streamed stacked (wide on top). On mesh Wi-Fi (2.4 GHz, 20 MHz), which is the source of
+  most live-view hiccups. Records 24/7 plus events. Four presets (0 = home).
+- Battery cameras: T8160 ×5 and a T8600, on the HomeBase's own radio. Two T8506 locks.
+
+## Protocol facts
+
+| What | Command |
+| --- | --- |
+| Event list | CMD_DATABASE `history_record_info` inner **10011**, `start_date = end_date = yyyyMMdd` (one day at a time; a range answers only part) |
+| Latest event per camera | inner 10013 (GET_EVENT_COUNT): each camera's latest event path |
+| Event picture | CMD_DATABASE_IMAGE with `<folder of storage_path>/snapshort.jpg` |
+| Event download | by `storage_path` over P2P (`p2p.startRecordingDownload`, `finishChannel:255`, `missingCode:-111`) |
+| 24/7 ranges / play | 1700 / 6000 and 6001; pause `cmd:1`, resume `cmd:2` (open fields repeated); media on channel 101 |
+| Go anywhere (aim) | 1350 sub 6475 `{func:1,id:0,x,y,w:0,h:0,camera_id:0}`, x/y 0–1 of the wide lens (corrected by a measured table) |
+| Linkage / tracking | 1350 sub 6474 `{enable}`; 1700 6016 `{value}` (neither reported back) |
+| Calibrate | 1350 sub 6251 `{res:0}`, done when the notify's `error_info` is -503 |
+| Preset picture | 1700 / 6097 `{value}`, answered by a notify `{data: base64 JPEG, index}` |
+| HomeBase storage | envelope 1307 `{cmd: 11001, version: 0, mChannel: 255}` (read) |
+
+- 24/7 is saved in ~5-minute files on the 5-minute marks. The open file can't be played, so the last 0–5 minutes
+  ("still being saved") aren't playable; 6001 there is accepted but sends nothing. Ranges have real holes.
+- `play_speed` is the feed rate: 1 ≈ 2× real time with audio; 2–4 every frame at ~300×, no audio; 8+ keyframes only.
+- Recordings change resolution (day substream vs night full size); handle format changes mid-stream.
+- The HomeBase lists an event only after it finishes recording. A notification's event is played while it's still
+  being written (`lib/underway.mjs`, Android `EventPlayback.openUnderWay`; research/homebase-capabilities.md §13).
+- Event rows are in the HomeBase's wall-clock time. The cloud record's `time_zone` is a POSIX TZ rule; use it (not
+  the device's zone) for days and "today".
+- eufy keeps one session per account + openudid (clients with the same id kick each other out) and caps sessions by
+  client kind; each app signs in with its own id. eufy keeps one push token per sign-in.
+- Older 24/7 footage takes 0.6–4.6 s to start (no-answer limit 8 s, 12 s for "no footage"). **Never ask for a new
+  place before the last one answered**: a pause + play sent while the HomeBase is still finding the last place
+  wedged 24/7 for that camera for over 25 s (fresh connections didn't help; fine again within 2.5 min). All three
+  apps hold the newer seek until the older one answers (latest wins). There is no cancel for a search under way.
+- SDK writes (RTSP, live quality) change the camera but not eufy's cloud copy, so a reboot reverts them. The native
+  cores upload confirmed settings changes to the cloud copy themselves.
+- The PTZ can't tilt above about the wide lens's horizon line.
+- Searching `reference/eufy-plugins/*.js`: ids are written like `6e3`. Don't match `[0-9]+` alone (6000 reads as 6).
+
+## Still open
+
+- Untested on the hardware: settings writes, event favourite/delete, cruise and default-angle PTZ commands,
+  password sign-in in the native cores (see `android/core/PROTOCOL.md`).
+- Ideas: thumbnails on the timeline while scrubbing; playing the not-yet-saved 24/7 stretch; a sturdier fix for the
+  S4's live substream lock (RTSP state 1145/1146 reverted once).

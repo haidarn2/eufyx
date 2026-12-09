@@ -12,7 +12,7 @@ phone, and none of eufy's code was run.
 | eufy app APK from the phone (`com.oceanwing.battery.cam` 6.1.40_33274, five split APKs) | Manifest (264 activities), resources, the React Native bundles (9 Hermes bytecode files: string tables dumped), native libraries (strings only). | **The Java/Kotlin code is packed** (ijiami: `assets/ijiami.dat`, 54 MB, loaded by `libexec.so`). jadx decompiled 6,922 classes, all third-party or shell code; eufy's own classes (live view screen, P2P glue, push handling) are not readable without running the app, which the rules forbid. So the APK part is **done as far as static reading goes**: UI/feature inventory and pipeline architecture came out of it, exact Java logic did not. |
 
 Confidence tags used below:
-- **HW**: already verified on this hardware (from README/HANDOFF/PROTOCOL.md).
+- **HW**: already verified on this hardware (from README/CLAUDE.md/PROTOCOL.md).
 - **plugin**: read from eufy's plugin script for that model; not yet tried on the hardware.
 - **apk**: seen in the app's bundles or native libraries (names, strings); the wire details are inferred.
 
@@ -174,7 +174,7 @@ destructive ones). Payload field names are eufy's.
 Many plugin actions carry an `update:{needUpdate:true, cmd:<param id>, paramValue:<value>}` block. After the
 P2P command succeeds, the app uploads that param to the cloud; the bundles call this `uploadDevsParams`,
 endpoint **`v3/app/upload_devs_params`**. That is the step our SDK writes skip, and it is why the S4 came
-back with the old RTSP/quality values after a reboot (HANDOFF "Gotchas"). The upload is a list of
+back with the old RTSP/quality values after a reboot (CLAUDE.md "Protocol facts"). The upload is a list of
 `{param_type, param_value}` for a device/station pair (field names from the plugin's param records; the
 exact body should be confirmed from the SDK's signed-POST conventions before first use). Some values are
 base64 JSON (e.g. 2730 quality, zones). Read counterpart: `v3/app/get_devs_params` (R).

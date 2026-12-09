@@ -249,6 +249,21 @@ impl EventsUi {
                 let n = self.chosen.len();
                 text(ui, Pos2::new(x0 + 56.0, hr.center().y), Align2::LEFT_CENTER, if n == 0 { "Choose events".to_string() } else { format!("{n} chosen") }, bold(18.0), TEXT);
                 let can = n > 0 && n <= 50;
+                let dl = icon_button(ui, Pos2::new(x0 + col - 72.0, hr.center().y), 40.0, Icon::Download, 20.0, TEXT, Id::unique("ev-sel-download"), n > 0)
+                    .on_hover_text("Download the chosen clips (Videos\\eufyX)");
+                if dl.clicked() {
+                    let mut list = Vec::new();
+                    for (sn, id) in &self.chosen {
+                        if let Some(e) = m.events.days.iter().flat_map(|d| d.events.iter().flatten()).find(|e| &e.sn == sn && &e.id == id) {
+                            list.push(e.clone());
+                        }
+                    }
+                    // Oldest first, as they happened.
+                    list.sort_by(|a, b| a.start.cmp(&b.start));
+                    crate::downloads::request(ui.ctx(), list);
+                    self.selecting = false;
+                    self.chosen.clear();
+                }
                 let del = icon_button(ui, Pos2::new(x0 + col - 28.0, hr.center().y), 40.0, Icon::Trash, 20.0, BAD, Id::unique("ev-sel-delete"), can)
                     .on_hover_text(if n > 50 { "At most 50 at a time" } else { "Delete the chosen events" });
                 if del.clicked() {
@@ -266,7 +281,7 @@ impl EventsUi {
                 if icon_button(ui, Pos2::new(x0 + col - 116.0, hr.center().y), 40.0, Icon::Person, 20.0, TEXT, Id::unique("ev-people"), true).on_hover_text("People").clicked() {
                     self.open_people = true;
                 }
-                if icon_button(ui, Pos2::new(x0 + col - 72.0, hr.center().y), 40.0, Icon::Check, 20.0, TEXT, Id::unique("ev-select"), true).on_hover_text("Choose events to delete").clicked() {
+                if icon_button(ui, Pos2::new(x0 + col - 72.0, hr.center().y), 40.0, Icon::Check, 20.0, TEXT, Id::unique("ev-select"), true).on_hover_text("Choose events to download or delete").clicked() {
                     self.selecting = true;
                     self.chosen.clear();
                 }
@@ -575,7 +590,7 @@ pub fn event_row(ui: &mut Ui, m: &mut Model, e: &RecordedEvent, camera: Option<&
         text(ui, br.center(), Align2::CENTER_CENTER, s, bold(10.0), Color32::WHITE);
     }
     let x = th.right() + 12.0;
-    let maxw = r.right() - x - 44.0; // the star sits at the right
+    let maxw = r.right() - x - if selected { 116.0 } else { 80.0 }; // the star and download (and delete) sit at the right
     let mut ix = x;
     let y1 = r.center().y - (if camera.is_some() { 20.0 } else { 10.0 });
     for t in &types {
@@ -595,16 +610,28 @@ pub fn event_row(ui: &mut Ui, m: &mut Model, e: &RecordedEvent, camera: Option<&
         tx += 15.0;
     }
     text(ui, Pos2::new(tx, y), Align2::LEFT_CENTER, clock12(e.start_sec, false), font(12.0), if selected { TEXT } else { MUTED });
-    // The star (favourite), and on the clip being played, delete.
-    let star = Pos2::new(r.right() - 22.0, r.top() + 22.0);
+    // The star (favourite), download, and on the clip being played, delete.
+    let star = Pos2::new(r.right() - 58.0, r.center().y);
     let sr = icon_button(ui, star, 34.0, if e.favorite { Icon::StarFill } else { Icon::Star }, 18.0, if e.favorite { WARN } else { MUTED }, Id::unique(("ev-star", &e.sn, &e.id)), true)
         .on_hover_text(if e.favorite { "Remove from favourites" } else { "Add to favourites" });
     if sr.clicked() {
         crate::event_edit::request(ui.ctx(), crate::event_edit::Request::Favorite(e.clone(), !e.favorite));
     }
     let mut other = sr.clicked();
+    let dl = Pos2::new(r.right() - 22.0, r.center().y);
+    if crate::downloads::busy(ui.ctx(), e) {
+        let id = Id::unique(("ev-dl", &e.sn, &e.id));
+        other |= click(ui, Rect::from_center_size(dl, Vec2::splat(34.0)), id).on_hover_text("Downloading…").clicked();
+        spinner(ui, dl, 8.0, ACCENT, 2.0);
+    } else {
+        let dr = icon_button(ui, dl, 34.0, Icon::Download, 18.0, MUTED, Id::unique(("ev-dl", &e.sn, &e.id)), true).on_hover_text("Download the clip (Videos\\eufyX)");
+        if dr.clicked() {
+            crate::downloads::request(ui.ctx(), vec![e.clone()]);
+            other = true;
+        }
+    }
     if selected {
-        let tr = icon_button(ui, Pos2::new(r.right() - 22.0, r.bottom() - 22.0), 34.0, Icon::Trash, 17.0, MUTED, Id::unique(("ev-trash", &e.sn, &e.id)), true).on_hover_text("Delete this event");
+        let tr = icon_button(ui, Pos2::new(r.right() - 94.0, r.center().y), 34.0, Icon::Trash, 17.0, MUTED, Id::unique(("ev-trash", &e.sn, &e.id)), true).on_hover_text("Delete this event");
         if tr.clicked() {
             crate::event_edit::request(ui.ctx(), crate::event_edit::Request::Delete(vec![e.clone()]));
             other = true;

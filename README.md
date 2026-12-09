@@ -80,7 +80,7 @@ each app's notifications follow its own sign-in.
 | [windows/README.md](windows/README.md) | The Windows app: features, build, where it keeps things, test hooks, tray behaviour. |
 | [research/](research/) | Measurements and findings: the eufy app's features, the HomeBase's capabilities, probe results. |
 | [tools/README.md](tools/README.md) | Diagnostic scripts for the web server (stream stats, PTZ latency, aim accuracy, 24/7 playback). |
-| [HANDOFF.md](HANDOFF.md) | Hardware, state of play, gotchas and next ideas. |
+| [CLAUDE.md](CLAUDE.md) | For working on the repo: layout, build and test commands, hardware rules, protocol facts and gotchas. |
 
 ## Repository layout
 

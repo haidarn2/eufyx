@@ -13,6 +13,7 @@ mod capture;
 mod countries;
 mod device_pics;
 mod dialog;
+mod downloads;
 mod event_edit;
 mod events;
 mod files;
@@ -130,6 +131,12 @@ impl App {
             auto.paint(root.ctx());
         });
         r.egui_state.handle_platform_output(&r.window, out.platform_output);
+        // A screen asked to fill the screen or to leave it (the player's full screen).
+        if let Some(on) = app::take_fullscreen_request(&r.egui_ctx) {
+            if on != r.window.fullscreen().is_some() {
+                r.window.set_fullscreen(if on { Some(Fullscreen::Borderless(None)) } else { None });
+            }
+        }
         let ppp = out.pixels_per_point;
         let mut textures = out.textures_delta;
         let prims = r.egui_ctx.tessellate(out.shapes, ppp);

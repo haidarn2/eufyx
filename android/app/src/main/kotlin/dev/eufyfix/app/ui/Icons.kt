@@ -82,6 +82,8 @@ object Ic {
     val logout by lazy { icon("logout", "M10 4H6.5A2.5 2.5 0 0 0 4 6.5v11A2.5 2.5 0 0 0 6.5 20H10", "M15 16l4-4-4-4M19 12H9") }
     val stats by lazy { icon("stats", "M4 19.5h16", "M7 16v-4M11 16V8M15 16v-6M19 16V5") }
     val bookmark by lazy { icon("bookmark", "M6.5 4h11v16l-5.5-4-5.5 4z") }
+    /** A floppy disk. */
+    val save by lazy { icon("save", "M6 4h10.5L20 7.5V18a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z", "M8 4v4.5h7V4", "M7.5 20v-5.5h9V20") }
     val resolution by lazy { icon("resolution", "M5 5.5h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2z", "M7 9.5v5M7 12h3.5M10.5 9.5v5", "M13.5 9.5v5H15a2.5 2.5 0 0 0 0-5z", stroke = 1.8f) }
     val lens by lazy { icon("lens", "M8.5 2.5h7A2.5 2.5 0 0 1 18 5v14a2.5 2.5 0 0 1-2.5 2.5h-7A2.5 2.5 0 0 1 6 19V5a2.5 2.5 0 0 1 2.5-2.5z", "M12 5.2a2.8 2.8 0 1 0 0 5.6a2.8 2.8 0 1 0 0-5.6z", "M12 13.2a2.8 2.8 0 1 0 0 5.6a2.8 2.8 0 1 0 0-5.6z") }
     val repeat by lazy { icon("repeat", "M17 2.5l3 3-3 3", "M4 11.5V10a4.5 4.5 0 0 1 4.5-4.5H20", "M7 21.5l-3-3 3-3", "M20 12.5V14a4.5 4.5 0 0 1-4.5 4.5H4") }

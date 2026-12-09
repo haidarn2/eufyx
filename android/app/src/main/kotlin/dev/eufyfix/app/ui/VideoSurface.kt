@@ -64,6 +64,10 @@ fun VideoSurface(
     onLongPress: (androidx.compose.ui.geometry.Offset) -> Unit = {},
     /** Filled with where the picture sits on screen, fitted and unzoomed (this view's pixels). */
     pictureRect: androidx.compose.runtime.MutableState<androidx.compose.ui.geometry.Rect?>? = null,
+    /** Press and hold (unzoomed) picks the view up and moves it (the live grid's tiles, like cards). */
+    lift: Lift? = null,
+    /** This view shares its player's picture with others (see [LensHub]). */
+    mirror: LensMirror? = null,
 ) {
     // A stacked dual-lens frame is cropped by the lens chosen (picture-in-picture: both there); any other frame is
     // shown whole (a one-lens or picture-in-picture stream: the camera already sent what was chosen). See LensView.
@@ -90,6 +94,7 @@ fun VideoSurface(
     val doubleTap by rememberUpdatedState(onDoubleTap)
     val doubleTapOn = onDoubleTap != null
     val longPress by rememberUpdatedState(onLongPress)
+    val lifting by rememberUpdatedState(lift)
     val slop = LocalViewConfiguration.current.touchSlop
 
     BoxWithConstraints(modifier.background(Color.Black)) {
@@ -164,6 +169,7 @@ fun VideoSurface(
             if (!split) r.setCrop(crop[0], crop[1], crop[2], crop[3])
             r.setTarget(rect[0], rect[1], rect[2], rect[3], viewSize[0], viewSize[1])
         }
+        mirror?.key?.let { k -> mirror.hub.view(k, floatArrayOf(crop[0], crop[1], crop[2], crop[3], rect[0], rect[1], rect[2], rect[3], viewSize[0], viewSize[1])) }
         // Resistance: the pull grows ever slower towards `limit` (like iOS overscroll).
         fun rubber(d: Float, limit: Float) = sign(d) * limit * (1f - 1f / (abs(d) / limit * 0.55f + 1f))
 
@@ -186,6 +192,37 @@ fun VideoSurface(
                         // One finger starting in a back-gesture strip: that's the system's; don't pan with it.
                         // (A second finger makes it a pinch, which the back gesture never is.)
                         val fromEdge = edges.inEdge(first.position.x)
+                        // Held still (unzoomed) for a long press: the view is picked up and follows the finger.
+                        val l = lifting
+                        if (l != null && !fromEdge && zoom <= 1.01f) {
+                            var still = 0f
+                            // null: still held when the time's up; 0 let go (a tap); 1 moved; 2+ a second finger.
+                            val held: Int? = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
+                                var r = -1
+                                while (r < 0) {
+                                    val ev = awaitPointerEvent()
+                                    val down = ev.changes.count { it.pressed }
+                                    if (down != 1) r = down
+                                    else {
+                                        val p = ev.calculatePan()
+                                        still += abs(p.x) + abs(p.y)
+                                        if (still > slop) r = 1
+                                    }
+                                }
+                                r
+                            }
+                            if (held == 0) return@awaitEachGesture
+                            if (held == null && l.start()) {
+                                try {
+                                    do {
+                                        val ev = awaitPointerEvent()
+                                        if (ev.changes.any { it.pressed }) l.move(ev.calculatePan())
+                                        ev.changes.forEach { it.consume() }
+                                    } while (ev.changes.any { it.pressed })
+                                } finally { l.end() }
+                                return@awaitEachGesture
+                            }
+                        }
                         var overX = 0f; var overY = 0f // how far past the edges the fingers have gone (raw)
                         var rawZ = zoom
                         var moved = 0f
@@ -238,6 +275,8 @@ fun VideoSurface(
                             holder.addCallback(object : SurfaceHolder.Callback {
                                 var renderer: SplitRenderer? = null
                                 override fun surfaceCreated(h: SurfaceHolder) {
+                                    // Another view's renderer draws here (the same frames, this view's part of them).
+                                    mirror?.key?.let { k -> mirror.hub.attach(k, h.surface); return }
                                     val r = SplitRenderer(h.surface)
                                     if (!r.ok) {
                                         // No GL: the picture straight on the view (no lens crop/zoom) beats a crash.
@@ -251,10 +290,13 @@ fun VideoSurface(
                                     if (!split) r.setCrop(crop[0], crop[1], crop[2], crop[3])
                                     r.setTarget(rect[0], rect[1], rect[2], rect[3], viewSize[0], viewSize[1])
                                     player.setSurface(r.input)
+                                    mirror?.hub?.setRenderer(r)
                                 }
                                 override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, hh: Int) { renderer?.setSize(w, hh) }
                                 override fun surfaceDestroyed(h: SurfaceHolder) {
+                                    mirror?.key?.let { k -> mirror.hub.detach(k); return }
                                     val r = renderer ?: run { player.releaseSurface(h.surface); return }
+                                    mirror?.hub?.setRenderer(null)
                                     renderer = null
                                     if (rendererRef[0] === r) rendererRef[0] = null
                                     if (player.renderer === r) player.renderer = null
@@ -284,3 +326,45 @@ private val forceSplit: Boolean by lazy {
         Class.forName("android.os.SystemProperties").getMethod("get", String::class.java).invoke(null, "debug.eufyfix.split") == "1"
     } catch (_: Exception) { false }
 }
+
+/** Picking a view up with a long press: [start] when held (false: not now), [move] by each finger step, [end] when let go. */
+class Lift(val start: () -> Boolean, val move: (androidx.compose.ui.geometry.Offset) -> Unit, val end: () -> Unit)
+
+/**
+ * One player's picture in several views (the live grid shows a dual-lens camera's two lenses as two tiles from its one
+ * stream): the view that owns the decoder's output (key null) lends its renderer, which also draws into the others'
+ * surfaces, each showing its own part of the frame. Views come and go in any order; whatever is attached when a
+ * renderer appears is drawn by it.
+ */
+class LensHub {
+    private var renderer: SplitRenderer? = null
+    private val surfaces = HashMap<String, android.view.Surface>()
+    private val views = HashMap<String, FloatArray>()
+
+    @Synchronized fun setRenderer(r: SplitRenderer?) {
+        renderer = r
+        if (r != null) for ((k, s) in surfaces) { r.addOutput(k, s); views[k]?.let { push(r, k, it) } }
+    }
+
+    @Synchronized fun attach(key: String, s: android.view.Surface) {
+        surfaces[key] = s
+        renderer?.let { r -> r.addOutput(key, s); views[key]?.let { push(r, key, it) } }
+    }
+
+    @Synchronized fun detach(key: String) {
+        surfaces.remove(key)
+        renderer?.removeOutput(key)
+    }
+
+    /** crop s0, s1, t0, t1; target x, y, w, h; view w, h (see [SplitRenderer.setOutputView]). */
+    @Synchronized fun view(key: String, v: FloatArray) {
+        if (views[key]?.contentEquals(v) == true) return
+        views[key] = v
+        renderer?.let { push(it, key, v) }
+    }
+
+    private fun push(r: SplitRenderer, k: String, v: FloatArray) = r.setOutputView(k, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9])
+}
+
+/** A view's part in a [LensHub]: `key` null for the view whose surface the decoder renders to. */
+class LensMirror(val hub: LensHub, val key: String?)

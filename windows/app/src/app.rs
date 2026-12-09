@@ -81,6 +81,7 @@ pub struct App {
     lock: Option<crate::lock_page::LockUi>,
     people: Option<crate::people::PeopleUi>,
     edits: crate::event_edit::EventEdits,
+    downloads: crate::downloads::Downloads,
     /// Event notifications (push + toasts).
     pub alerts: crate::notify::Alerts,
     /// A notification's click waiting for the sign-in and the device list.
@@ -90,6 +91,14 @@ pub struct App {
     start: Option<String>,
 }
 
+fn fullscreen_id() -> egui::Id { egui::Id::unique("want-fullscreen") }
+
+/// Ask for the window to fill the screen (borderless) or not; applied after this frame.
+pub fn want_fullscreen(ctx: &egui::Context, on: bool) { ctx.data_mut(|d| d.insert_temp(fullscreen_id(), on)); }
+
+/// A full-screen change a screen asked for this frame (see [`want_fullscreen`]); the window applies it.
+pub fn take_fullscreen_request(ctx: &egui::Context) -> Option<bool> { ctx.data_mut(|d| d.remove_temp::<bool>(fullscreen_id())) }
+
 impl App {
     pub fn new(ctx: &egui::Context, media: Media) -> App {
         let model = Model::new(ctx);
@@ -97,7 +106,7 @@ impl App {
         let start = std::env::var("EUFYX_START").ok().filter(|s| !s.is_empty());
         let edits = crate::event_edit::EventEdits::new(ctx);
         let alerts = crate::notify::Alerts::new(ctx, model.log_fn());
-        App { model, screen: Screen::Home, tab: Tab::Cameras, media, signin, events: crate::events::EventsUi::default(), homebase: None, camera: None, lock: None, people: None, edits, alerts, pending_link: None, start }
+        App { model, screen: Screen::Home, tab: Tab::Cameras, media, signin, events: crate::events::EventsUi::default(), homebase: None, camera: None, lock: None, people: None, edits, downloads: Default::default(), alerts, pending_link: None, start }
     }
 
     pub fn in_player(&self) -> bool { matches!(self.screen, Screen::Player(..)) }
@@ -389,6 +398,8 @@ impl App {
         }
         // Favourites and deletes asked for by an event row (the Events tab or the player's list).
         self.edits.show(root, &mut self.model);
+        // Clip downloads asked for by an event row or a selection.
+        self.downloads.show(root, &mut self.model);
         // (A player keeps its own list of the day's events: the star and the row there follow too.)
         let changes = std::mem::take(&mut self.edits.changes);
         if let Screen::Player(p, _) = &mut self.screen {

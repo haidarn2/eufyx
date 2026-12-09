@@ -44,3 +44,23 @@ class GridLayoutTest {
         check(cells, 1080f, 2100f)
     }
 }
+
+class GridOrderTest {
+    private val cams = listOf("A" to false, "S4" to true, "B" to false)
+
+    @Test fun followsTheCameras() {
+        assertEquals(listOf("A", "S4", "B"), GridOrder.fit(cams, emptyList()))
+        // Saved order kept; a camera no longer shown dropped; a new one added at the end.
+        assertEquals(listOf("B", "A", "S4"), GridOrder.fit(cams, listOf("B", "GONE", "A")))
+        // Lenses apart kept where they were; one listed alone gets the other next to it.
+        assertEquals(listOf("S4:ptz", "A", "S4:wide", "B"), GridOrder.fit(cams, listOf("S4:ptz", "A", "S4:wide", "B")))
+        assertEquals(listOf("S4:ptz", "S4:wide", "A", "B"), GridOrder.fit(cams, listOf("S4:ptz", "A")))
+        // Whole and apart both listed: the first wins. A lens of a single-lens camera means the camera.
+        assertEquals(listOf("S4", "A", "B"), GridOrder.fit(cams, listOf("S4", "S4:wide", "A:ptz")))
+    }
+
+    @Test fun lensesApartAndBack() {
+        assertEquals(listOf("A", "S4:wide", "S4:ptz", "B"), GridOrder.toggleApart(listOf("A", "S4", "B"), "S4"))
+        assertEquals(listOf("A", "S4", "B"), GridOrder.toggleApart(listOf("A", "S4:ptz", "B", "S4:wide"), "S4"))
+    }
+}

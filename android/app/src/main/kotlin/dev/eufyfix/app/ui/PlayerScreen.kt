@@ -105,6 +105,10 @@ fun PlayerScreen(
     PlayerEventDialog(model, ctl) // the menu's "Delete this event" confirm (EventActions.kt)
     // A live recording ends when the view leaves live.
     LaunchedEffect(ctl.tab) { if (ctl.tab != "live") media.stopRecording() }
+    // A PTZ camera playing live: its presets and their pictures are read now (after the picture, so live isn't
+    // slowed), so the pad has them when it opens; the first time, with none saved yet, they take a few seconds.
+    val livePicture = ctl.tab == "live" && vw > 0
+    LaunchedEffect(livePicture, ctl.device?.hasPtz) { if (livePicture && ctl.device?.hasPtz == true) ctl.loadPresets() }
     // Picture-in-picture on leaving the app while there's a picture (Pip.kt).
     val pipShape = if (vw > 0 && vh > 0) {
         Pip.aspect(vw, LensView.shownHeight(ctl.lens, vw, vh).toInt())
@@ -124,6 +128,11 @@ fun PlayerScreen(
         onDispose { main.removeCallbacks(goBackground); lifecycle.removeObserver(obs) }
     }
     BackHandler(onBack = onClose)
+    // Full screen (the header's button): only the picture; a tap shows a way out for a moment, Back leaves too.
+    var videoOnly by rememberSaveable(sn) { mutableStateOf(false) }
+    var exitShown by remember { mutableStateOf(false) }
+    LaunchedEffect(exitShown) { if (exitShown) { delay(2_500); exitShown = false } }
+    BackHandler(enabled = videoOnly) { videoOnly = false; exitShown = false }
     // The player is always fullscreen: system bars hidden while it's open (swipe from an edge to peek).
     DisposableEffect(Unit) {
         val w = activity?.window
@@ -156,7 +165,7 @@ fun PlayerScreen(
     androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
         val live = ctl.tab == "live"
         val inPip = Pip.active
-        val chrome = !pinching && !inPip
+        val chrome = !pinching && !inPip && !videoOnly
         val narrow = maxWidth < 560.dp
         val tiny = maxWidth < 420.dp
         val boxH = maxHeight
@@ -169,9 +178,9 @@ fun PlayerScreen(
         // The Events button shows / hides the day's events: as that panel (cameras without 24/7), else as a drawer
         // (beside the picture on a wide screen, over it on a phone).
         var eventsOpen by rememberSaveable(sn) { mutableStateOf(list) }
-        val below = list && eventsOpen && !inPip && boxH - headerH - boxW * (9f / 16f) >= minPanel
-        val side = list && eventsOpen && !inPip && !below && boxW >= 1000.dp
-        val drawer = eventsOpen && !inPip && !below && !side
+        val below = list && eventsOpen && !inPip && !videoOnly && boxH - headerH - boxW * (9f / 16f) >= minPanel
+        val side = list && eventsOpen && !inPip && !videoOnly && !below && boxW >= 1000.dp
+        val drawer = eventsOpen && !inPip && !videoOnly && !below && !side
         val drawerBeside = drawer && boxW >= 700.dp
         val shownH = LensView.shownHeight(ctl.lens, vw, vh)
         val aspect = if (vw > 0 && vh > 0) (shownH / vw).coerceIn(0.4f, 1.2f) else 9f / 16f
@@ -184,6 +193,12 @@ fun PlayerScreen(
         val panelH = boxH - headerH - videoH
         val density = androidx.compose.ui.platform.LocalDensity.current
         var stripH by remember { mutableStateOf(0.dp) }
+        // Over the picture the timeline is taller only into the empty band under a fitted picture, never over it:
+        // the room left there once the strip at its usual size is taken off (the strip as measured, less what was
+        // added when it was measured), up to TIMELINE_EXTRA.
+        var stripBase by remember { mutableStateOf(0.dp) }
+        val spareUnder = ((boxH - pictureH) / 2).coerceAtLeast(0.dp)
+        val overExtra = if (stripBase > 0.dp) (spareUnder - stripBase).coerceIn(0.dp, TIMELINE_EXTRA) else 0.dp
 
         Row(Modifier.fillMaxSize()) {
             Box(Modifier.weight(1f).fillMaxHeight()) {
@@ -202,6 +217,10 @@ fun PlayerScreen(
                         pictureRect = pictureRect,
                         onDoubleTap = if (!canSkip) null else { p, w -> tapSkip.tap(if (p.x < w / 2) -1 else 1, skipScope) },
                         onTap = { p, w ->
+                            if (videoOnly) {
+                                exitShown = true
+                                return@VideoSurface
+                            }
                             // Live on a PTZ camera: a tap on the wide lens puts the crosshair there and aims.
                             val r = wideRect.value
                             if (canAim && ctl.crosshair != CrosshairStyle.OFF && r != null && aimableAt(p, r)) {
@@ -232,7 +251,7 @@ fun PlayerScreen(
                     if (below || side) Hint(ctl, Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp))
                 }
                 if (below) Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(panelH).background(C.bg)) {
-                    PlayerStrip(ctl, stState, now, roomy = false, wide = !narrow, panel = true, modifier = Modifier.padding(start = 8.dp, end = 8.dp, top = 8.dp, bottom = 4.dp))
+                    PlayerStrip(ctl, stState, now, roomy = false, wide = !narrow, panel = true, timelineExtra = TIMELINE_EXTRA, modifier = Modifier.padding(start = 8.dp, end = 8.dp, top = 8.dp, bottom = 4.dp))
                     Box(Modifier.fillMaxWidth().height(1.dp).background(C.line))
                     EventsHeader(ctl, onSeeAll = { onEvents(sn, ctl.day) }, onClose = { eventsOpen = false })
                     ClipList(ctl, stState, Modifier.weight(1f).fillMaxWidth())
@@ -263,26 +282,39 @@ fun PlayerScreen(
                             }
                             Spacer(Modifier.width(8.dp))
                         }
+                        // Full screen: just the picture.
+                        Box(
+                            Modifier.fadeUnderCrosshair().size(40.dp).clip(CircleShape).background(Color(0x59000000)).border(1.dp, Color(0x33FFFFFF), CircleShape)
+                                .clickable(onClickLabel = "Full screen") { videoOnly = true },
+                            contentAlignment = Alignment.Center,
+                        ) { Icon(Ic.expand, "Full screen", tint = Color.White, modifier = Modifier.size(18.dp)) }
+                        Spacer(Modifier.width(6.dp))
                         // Live and the recordings are this one view; beside it, the Events page (this camera, this day).
                         Box(Modifier.fadeUnderCrosshair()) { PlayerTabs(playerActions(), selected = if (eventsOpen) "events" else "", narrow = tiny) { eventsOpen = !eventsOpen } }
                         Spacer(Modifier.width(2.dp))
                         Box(Modifier.fadeUnderCrosshair()) { MoreMenu(ctl, stState, onAny = poke, media = media, pip = if (Pip.supported(activity)) ({ Pip.enter(activity) }) else null) }
                     }
                 }
+                if (videoOnly && exitShown) Box(
+                    Modifier.align(Alignment.TopEnd).clearOfCutout().padding(top = 12.dp, end = 12.dp).size(44.dp).clip(CircleShape)
+                        .background(Color(0x59000000)).border(1.dp, Color(0x33FFFFFF), CircleShape)
+                        .clickable(onClickLabel = "Leave full screen") { videoOnly = false; exitShown = false },
+                    contentAlignment = Alignment.Center,
+                ) { Icon(Ic.collapse, "Leave full screen", tint = Color.White, modifier = Modifier.size(20.dp)) }
                 if (stats && chrome) StatsPanel(
                     ctl, stState,
                     Modifier.align(Alignment.TopStart).clearOfCutout().padding(start = 6.dp, top = 64.dp)
                         .width(minOf(320.dp, boxW - 12.dp)).heightIn(max = (boxH - 64.dp - (if (below) panelH else if (side) 0.dp else stripH) - 12.dp).coerceAtLeast(120.dp)),
                 ) { stats = false }
                 if (chrome) RecordingPill(media, Modifier.align(Alignment.TopEnd).clearOfCutout().padding(top = 64.dp, end = 10.dp))
-                if (!inPip) ctl.message?.let {
+                if (!inPip && !videoOnly) ctl.message?.let {
                     Text(it, color = Color.White, fontSize = 13.sp, modifier = Modifier.align(Alignment.TopCenter).padding(top = 72.dp).fadeUnderCrosshair()
                         .background(Color(0x99000000), RoundedCornerShape(8.dp)).padding(horizontal = 10.dp, vertical = 6.dp))
                 }
                 if (chrome && !below && !side) PlayerStrip(
-                    ctl, stState, now, roomy = roomyStrip, wide = !narrow,
+                    ctl, stState, now, roomy = roomyStrip, wide = !narrow, timelineExtra = overExtra,
                     modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-                        .onSizeChanged { stripH = with(density) { it.height.toDp() } }
+                        .onSizeChanged { stripH = with(density) { it.height.toDp() }; stripBase = stripH - overExtra }
                         .background(androidx.compose.ui.graphics.Brush.verticalGradient(listOf(Color.Transparent, Color(0xC0000000))))
                         .clearOfCutout().padding(start = 8.dp, end = 8.dp, top = 18.dp, bottom = 10.dp),
                 )
@@ -349,7 +381,7 @@ fun PlayerScreen(
                 }
             }
             if (side) Column(Modifier.width(360.dp).fillMaxHeight().background(C.bg).clearOfCutout()) {
-                PlayerStrip(ctl, stState, now, roomy = false, wide = false, panel = true, modifier = Modifier.padding(start = 8.dp, end = 8.dp, top = 12.dp, bottom = 4.dp))
+                PlayerStrip(ctl, stState, now, roomy = false, wide = false, panel = true, timelineExtra = TIMELINE_EXTRA, modifier = Modifier.padding(start = 8.dp, end = 8.dp, top = 12.dp, bottom = 4.dp))
                 Box(Modifier.fillMaxWidth().height(1.dp).background(C.line))
                 EventsHeader(ctl, onSeeAll = { onEvents(sn, ctl.day) }, onClose = { eventsOpen = false })
                 ClipList(ctl, stState, Modifier.weight(1f).fillMaxWidth())
@@ -381,6 +413,8 @@ private fun PlayerStrip(
     ctl: PlayerController, stState: androidx.compose.runtime.State<StreamPlayer.State>, now: androidx.compose.runtime.State<Long>, roomy: Boolean, wide: Boolean, modifier: Modifier,
     /** Atop the clip list (anchored at its top): nothing may appear above the timeline, or it would move under a finger. */
     panel: Boolean = false,
+    /** How much taller than usual the timeline is (see [TIMELINE_EXTRA]). */
+    timelineExtra: androidx.compose.ui.unit.Dp = 0.dp,
 ) {
     val st by stState
     val live = ctl.tab == "live"
@@ -429,7 +463,7 @@ private fun PlayerStrip(
         }
         // Over the picture the strip grows upwards (the timeline stays put at the foot); atop a panel, downwards.
         if (!live && !inlineTransport && !panel) ownRow()
-        ThinTimeline(ctl, st, nowMs)
+        ThinTimeline(ctl, st, nowMs, timelineExtra)
         if (!live && !inlineTransport && panel) ownRow()
     }
 }
@@ -862,7 +896,7 @@ private fun EventList(ctl: PlayerController, st: StreamPlayer.State, modifier: M
  * it's going), and today its right end is live.
  */
 @Composable
-private fun ThinTimeline(ctl: PlayerController, st: StreamPlayer.State, nowMs: Long) {
+private fun ThinTimeline(ctl: PlayerController, st: StreamPlayer.State, nowMs: Long, extra: androidx.compose.ui.unit.Dp) {
     val nowSec = if (ctl.isToday()) ctl.nowSec(nowMs) else null
     val live = ctl.tab == "live"
     val head = if (live) nowSec else ctl.headSec(st)
@@ -875,6 +909,7 @@ private fun ThinTimeline(ctl: PlayerController, st: StreamPlayer.State, nowMs: L
         onSpan = { ctl.span = it },
         onSeek = { ctl.seekNear(it) },
         compact = true,
+        extraHeight = extra,
         live = live,
         pendingFrom = nowSec?.let { ctl.pendingFrom(it) },
         onLive = if (nowSec != null && ctl.canLive) { band -> ctl.goLive(band) } else null,
@@ -890,6 +925,9 @@ private fun ThinTimeline(ctl: PlayerController, st: StreamPlayer.State, nowMs: L
         snapToEvents = !ctl.timelineView,
     )
 }
+
+/** How much taller the timeline gets where that covers none of the picture (in a panel, or under a fitted picture). */
+private val TIMELINE_EXTRA = 30.dp
 
 /** "Today", "Yesterday", "Thu, Dec 4": a day's name at a midnight on the timeline. */
 private fun shortDay(d: java.time.LocalDate): String {
@@ -1228,7 +1266,9 @@ private fun PresetChip(ctl: PlayerController, i: Int) {
     var state by remember { mutableStateOf(0) } // 0 idle, 1 saving, 2 saved, 3 failed
     androidx.compose.runtime.LaunchedEffect(state) { if (state >= 2) { kotlinx.coroutines.delay(2_500); state = 0 } }
     val pic = ctl.presetPictures[i]
-    val empty = ctl.presetSlots?.let { i !in it } ?: (pic == null)
+    // "Empty" only once the camera says nothing is saved there; until then a slot with no picture shows a spinner.
+    val empty = ctl.presetSlots?.let { i !in it } ?: false
+    val loading = pic == null && !empty && ctl.presetsLoading
     val shape = RoundedCornerShape(9.dp)
     Box(
         Modifier.size(width = 72.dp, height = 48.dp).clip(shape).background(C.panel2)
@@ -1247,7 +1287,8 @@ private fun PresetChip(ctl: PlayerController, i: Int) {
         contentAlignment = Alignment.Center,
     ) {
         if (pic != null && !empty) androidx.compose.foundation.Image(pic, "Preset ${i + 1}", Modifier.fillMaxSize(), contentScale = androidx.compose.ui.layout.ContentScale.Crop)
-        else if (state == 0) Text("Empty", color = C.muted, fontSize = 11.sp)
+        else if (state == 0 && loading) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = C.muted)
+        else if (state == 0 && empty) Text("Empty", color = C.muted, fontSize = 11.sp)
         // The slot's number, small, in the corner.
         Box(
             Modifier.align(Alignment.TopStart).padding(3.dp).size(15.dp).clip(CircleShape).background(Color(0x99000000)),

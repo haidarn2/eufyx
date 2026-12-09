@@ -223,6 +223,14 @@ fun EventsScreen(model: AppModel, onPlay: (RecordedEvent) -> Unit, onPeople: () 
             Row(Modifier.fillMaxWidth().height(56.dp).padding(start = 8.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = { selecting = false; selected.clear() }) { Icon(Ic.back, "Done", tint = C.text, modifier = Modifier.size(22.dp)) }
                 Text(if (selected.isEmpty()) "Select events" else "${selected.size} selected", fontWeight = FontWeight.SemiBold, fontSize = 18.sp, color = C.text, modifier = Modifier.weight(1f))
+                TextButton(onClick = {
+                    dev.eufyfix.app.media.ClipDownloads.request(model, selected.values.toList()) { names[it] ?: "camera" }
+                    selecting = false; selected.clear()
+                }, enabled = selected.isNotEmpty()) {
+                    Icon(IcX.download, null, tint = if (selected.isNotEmpty()) C.text else C.muted, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Download", color = if (selected.isNotEmpty()) C.text else C.muted)
+                }
                 if (deleting) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = C.text)
                 else TextButton(onClick = { if (selected.isNotEmpty()) confirmDelete = true }, enabled = selected.isNotEmpty()) {
                     Icon(IcX.trash, null, tint = if (selected.isNotEmpty()) C.bad else C.muted, modifier = Modifier.size(18.dp))
@@ -321,6 +329,7 @@ fun EventsScreen(model: AppModel, onPlay: (RecordedEvent) -> Unit, onPeople: () 
                                 model, r.e, names[r.e.sn] ?: r.e.sn,
                                 checked = if (selecting) k in selected else null,
                                 onLongClick = { selecting = true; selected[k] = r.e },
+                                onDownload = if (selecting) null else ({ dev.eufyfix.app.media.ClipDownloads.request(model, listOf(r.e)) { names[it] ?: "camera" } }),
                                 onStar = if (selecting) null else ({
                                     scope.launch {
                                         EventActions.toggleFavorite(model, r.e)?.let { err -> android.widget.Toast.makeText(context, "Couldn't change it: $err", android.widget.Toast.LENGTH_SHORT).show() }
@@ -518,13 +527,14 @@ private fun FilterChip(
 
 /**
  * One event: picture, what was detected, camera, time. `checked` non-null: the list is selecting (a tick shows it);
- * `onLongClick` starts selecting; `onStar` makes the favourite star a button (else it shows only when set).
+ * `onLongClick` starts selecting; `onStar` makes the favourite star a button (else it shows only when set);
+ * `onDownload` adds a download button (a spinner while that clip downloads).
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun EventRow(
     model: AppModel, e: RecordedEvent, camera: String?, selected: Boolean = false,
-    checked: Boolean? = null, onLongClick: (() -> Unit)? = null, onStar: (() -> Unit)? = null, onClick: () -> Unit,
+    checked: Boolean? = null, onLongClick: (() -> Unit)? = null, onStar: (() -> Unit)? = null, onDownload: (() -> Unit)? = null, onClick: () -> Unit,
 ) {
     // The picture: from memory at once if it's there (no flash when scrolling back), else loaded while visible.
     var pic by remember(e.sn, e.id) { mutableStateOf<ImageBitmap?>(model.cachedEventPicture(e)) }
@@ -585,6 +595,11 @@ internal fun EventRow(
                 }
                 Text(clock12(e.startSec), fontSize = 12.sp, color = if (selected) C.text else C.muted)
             }
+        }
+        if (onDownload != null) {
+            if (dev.eufyfix.app.media.ClipDownloads.isBusy(e)) Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = C.accent)
+            } else IconButton(onClick = onDownload) { Icon(IcX.download, "Download the clip", tint = C.muted, modifier = Modifier.size(20.dp)) }
         }
         if (onStar != null) IconButton(onClick = onStar) {
             Icon(

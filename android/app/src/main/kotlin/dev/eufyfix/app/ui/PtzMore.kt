@@ -79,6 +79,9 @@ class PtzExtras(private val ctl: PlayerController, context: Context, private val
         private set
     /** Preset pictures by slot; a missing key = not asked yet, null = none / failed. */
     val pictures = mutableStateMapOf<Int, ImageBitmap?>()
+
+    /** What to show for a slot now: its picture read here, else the pad's (saved last time, or read this visit). */
+    fun picture(id: Int): ImageBitmap? = pictures[id] ?: ctl.presetPictures[id]
     var reported by mutableStateOf(PtzSettings())
         private set
     var loadError by mutableStateOf<String?>(null)
@@ -431,7 +434,8 @@ private fun PtzActionRow(icon: ImageVector, label: String, tip: String, busy: Bo
 private fun PresetCard(x: PtzExtras, p: PtzPreset, onDelete: () -> Unit) {
     Column(Modifier.width(150.dp).clip(RoundedCornerShape(10.dp)).background(C.panel2).border(1.dp, C.line, RoundedCornerShape(10.dp))) {
         Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).background(Color.Black).clickable(onClickLabel = "Go to preset ${p.id + 1}") { x.goTo(p) }, contentAlignment = Alignment.Center) {
-            val pic = x.pictures[p.id]
+            // The pad's picture shows at once; the one read here replaces it when it comes.
+            val pic = x.picture(p.id)
             when {
                 pic != null -> Image(pic, "Preset ${p.id + 1}", contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
                 !x.pictures.containsKey(p.id) -> CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = C.muted)

@@ -43,6 +43,10 @@ impl Default for Stats {
     fn default() -> Self { Stats { rate: [0.0; 120], buffer: [0.0; 120], fps: [0.0; 120], audio: [0.0; 120], count: 0, window: Default::default(), kbps: 0.0, link: None, next: Instant::now() } }
 }
 
+/// The timeline's usual height, and how much taller it gets where that covers none of the picture.
+const TIMELINE_H: f32 = 62.0;
+const TIMELINE_EXTRA: f32 = 30.0;
+
 pub struct PlayerScreen {
     pub ctl: Controller,
     view: VideoView,
@@ -56,6 +60,10 @@ pub struct PlayerScreen {
     skip: Option<(i32, Instant)>,
     skip_shown: Option<(i32, Instant)>,
     escape_used: bool,
+    /// Full screen: the window fills the screen and only the picture is drawn (F or the header's button; F or Esc
+    /// leaves). The pointer moving shows a way out for a moment.
+    video_only: bool,
+    video_only_moved: Option<Instant>,
     preset_press: Option<(i32, Instant)>,
     /// Snapshot, live recording, clip saving.
     capture: crate::capture::Capture,
@@ -76,11 +84,44 @@ impl PlayerScreen {
         let name = m.device(sn).map(|d| d.name.clone()).unwrap_or_else(|| sn.to_string());
         let capture = crate::capture::Capture::new(&m.ctx, media.gpu.clone(), m.backend.clone(), sn, &name);
         let more = crate::ptz_more::PtzMore::new(m, sn);
-        PlayerScreen { ctl, view, timeline: Timeline::default(), stats: None, menu: None, ptz_open: false, aim: Vec2::new(0.5, 0.5), aim_drag: false, aim_pulse: None, skip: None, skip_shown: None, escape_used: false, preset_press: None, capture, more, pad_rect: None, selftest: match std::env::var("EUFYX_SELFTEST").ok().as_deref() { Some("capture") => Some((0, Instant::now())), Some("ptzmore") => Some((10, Instant::now())), Some("lens") => Some((20, Instant::now())), _ => None } }
+        PlayerScreen { ctl, view, timeline: Timeline::default(), stats: None, menu: None, ptz_open: false, aim: Vec2::new(0.5, 0.5), aim_drag: false, aim_pulse: None, skip: None, skip_shown: None, escape_used: false, video_only: false, video_only_moved: None, preset_press: None, capture, more, pad_rect: None, selftest: match std::env::var("EUFYX_SELFTEST").ok().as_deref() { Some("capture") => Some((0, Instant::now())), Some("ptzmore") => Some((10, Instant::now())), Some("lens") => Some((20, Instant::now())), Some("presets") => Some((30, Instant::now())), Some("seek") => Some((40, Instant::now())), _ => None } }
     }
 
     /// Esc closed something in the player this frame (it shouldn't also go back).
     pub fn consumed_escape(&self) -> bool { self.escape_used }
+
+    /// Into or out of full screen (the window follows: see [`crate::app::want_fullscreen`]).
+    fn set_video_only(&mut self, ctx: &egui::Context, on: bool) {
+        self.video_only = on;
+        self.video_only_moved = None;
+        self.menu = None;
+        crate::app::want_fullscreen(ctx, on);
+    }
+
+    /// Full screen: the picture alone, filling the window. F or Esc (or the button that shows while the pointer
+    /// moves) goes back; zoom and pan still work.
+    fn show_video_only(&mut self, ui: &mut Ui, st: &PlayerState, full: Rect) {
+        self.view.show(ui, full, st.width, st.height, &self.ctl.lens, true);
+        let (esc, fkey, moved) = ui.input(|i| (i.key_pressed(Key::Escape), i.key_pressed(Key::F) && !i.modifiers.any(), i.pointer.delta() != Vec2::ZERO));
+        if moved {
+            self.video_only_moved = Some(Instant::now());
+        }
+        let shown = self.video_only_moved.is_some_and(|t| t.elapsed() < Duration::from_millis(2500));
+        let mut leave = (esc || fkey) && !ui.ctx().egui_wants_keyboard_input();
+        if esc {
+            self.escape_used = true;
+        }
+        if shown {
+            let c = Pos2::new(full.right() - 32.0, full.top() + 32.0);
+            leave |= glass_button(ui, c, 40.0, Icon::Collapse, 18.0, Id::unique("pl-full-exit")).on_hover_text("Leave full screen (F or Esc)").clicked();
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+        } else {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+        }
+        if leave {
+            self.set_video_only(ui.ctx(), false);
+        }
+    }
 
     pub fn show(&mut self, ui: &mut Ui, m: &mut Model) -> Option<Nav> {
         self.escape_used = false;
@@ -98,6 +139,11 @@ impl PlayerScreen {
                 crate::capture::Note::Message(s) => self.ctl.message = Some(s),
             }
         }
+        // A PTZ camera playing live: its presets and their pictures are read now (after the picture, so live isn't
+        // slowed), so the pad has them when it opens; the first time, with none saved yet, they take a few seconds.
+        if self.ctl.tab == "live" && st.phase == Phase::Playing && st.width > 0 && self.ctl.has_ptz() {
+            self.more.load_pad();
+        }
         let now = now_ms();
         if let Some((step, at)) = self.selftest {
             let due = |s: u64| at.elapsed() >= Duration::from_secs(s);
@@ -114,6 +160,12 @@ impl PlayerScreen {
                     self.toggle_recording();
                     self.selftest = None;
                 }
+                // `presets`: the pad opens at once (as a quick click would), its pictures timed in the log.
+                30 if self.ctl.has_ptz() => {
+                    m.log("[selftest] presets: pad open");
+                    self.ptz_open = true;
+                    self.selftest = None;
+                }
                 10 if st.phase == Phase::Playing && due(3) && self.ctl.has_ptz() => {
                     self.ptz_open = true;
                     self.more.toggle();
@@ -125,6 +177,19 @@ impl PlayerScreen {
                     m.log(&format!("[selftest] lens {lens} (on screen {}x{})", st.width, st.height));
                     self.ctl.choose_lens(m, lens);
                     self.selftest = if step < 24 { Some((step + 1, Instant::now())) } else { Some((25, Instant::now())) };
+                }
+                // `seek`: today's 24/7, jumped around as scrubbing does (some jumps quickly after another), each result
+                // logged. Reads only.
+                40..=55 if (step == 40 && st.phase == Phase::Playing && st.width > 0 && due(3)) || (step > 40 && at.elapsed() >= Duration::from_millis(if step % 3 == 0 { 600 } else { 6000 })) => {
+                    let back = [7200, 3600, 600, 10800, 1800, 300, 5400, 900, 2400, 8000, 4000, 1200, 6600, 450, 9000, 3000][(step - 40) as usize];
+                    let sec = self.ctl.now_sec(now) - back;
+                    m.log(&format!("[selftest] seek {} to {} (before: {:?} {:?}, msg {:?})", step - 40, back, st.phase, st.error, self.ctl.message));
+                    self.ctl.tap(sec);
+                    self.selftest = Some((step + 1, Instant::now()));
+                }
+                56 if due(20) => {
+                    m.log(&format!("[selftest] seek done: {:?} {:?}, msg {:?}", st.phase, st.error, self.ctl.message));
+                    self.selftest = None;
                 }
                 25 if st.phase == Phase::Playing && !st.handing_over && due(8) => {
                     m.log(&format!("[selftest] lens done (on screen {}x{})", st.width, st.height));
@@ -138,6 +203,10 @@ impl PlayerScreen {
         ui.ctx().request_repaint_after(Duration::from_millis((1000 - now % 1000) as u64 + 5));
         let full = ui.max_rect();
         ui.painter().rect_filled(full, 0, Color32::BLACK);
+        if self.video_only {
+            self.show_video_only(ui, &st, full);
+            return None;
+        }
         let live = self.ctl.tab == "live";
         let side_open = m.settings.side_open();
         let list = !self.ctl.timeline_view() && side_open;
@@ -220,7 +289,8 @@ impl PlayerScreen {
             ui.painter().rect_filled(panel, 0, BG);
             let top = if side { panel.top() + 12.0 } else { panel.top() + 8.0 };
             let mut c = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(Pos2::new(panel.left() + 8.0, top), Pos2::new(panel.right() - 8.0, panel.bottom()))));
-            self.strip(&mut c, m, &st, now, !narrow && below, true);
+            // (In a panel the timeline covers nothing: it gets its full thickness.)
+            self.strip(&mut c, m, &st, now, !narrow && below, true, TIMELINE_H + TIMELINE_EXTRA);
             let used = c.min_rect().bottom() + 4.0;
             ui.painter().rect_filled(Rect::from_min_size(Pos2::new(panel.left(), used), Vec2::new(panel.width(), 1.0)), 0, LINE);
             let (list_bottom, all) = see_all_foot(ui, panel);
@@ -238,11 +308,15 @@ impl PlayerScreen {
         } else {
             // Measure: the strip grows upwards from the foot.
             let inline = !narrow;
-            let rows = 36.0 + if !live && !inline { 48.0 } else { 0.0 } + 62.0 + 28.0 + if self.ctl.hint.is_some() { 36.0 } else { 0.0 };
+            let rows = 36.0 + if !live && !inline { 48.0 } else { 0.0 } + TIMELINE_H + 28.0 + if self.ctl.hint.is_some() { 36.0 } else { 0.0 };
+            // Over the picture: thicker only into the empty band under a letterboxed picture, never over the video.
+            let spare = (main.bottom() - vo.picture.bottom()).max(0.0);
+            let extra = (spare - rows).clamp(0.0, TIMELINE_EXTRA);
+            let rows = rows + extra;
             let r = Rect::from_min_max(Pos2::new(main.left(), main.bottom() - rows), main.max);
             vgradient(ui, r, Color32::TRANSPARENT, black(0xC0));
             let mut c = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(Pos2::new(r.left() + 8.0, r.top() + 18.0), Pos2::new(r.right() - 8.0, r.bottom() - 10.0))));
-            self.strip(&mut c, m, &st, now, inline, false);
+            self.strip(&mut c, m, &st, now, inline, false, TIMELINE_H + extra);
             strip_h = rows;
         }
         if tl_side {
@@ -275,7 +349,7 @@ impl PlayerScreen {
         let route_w = self.ctl.route.as_deref().map(|r| route_half_width(ui, r, tiny)).unwrap_or(0.0);
         let picture = st.width > 0 && self.ctl.pending.is_none();
         let cap_w = if picture { if live { 92.0 } else { 46.0 } } else { 0.0 };
-        let name_w = text_width(ui, &name, bold(16.0)).min(hr.width() - 200.0 - route_w - cap_w).max(40.0);
+        let name_w = text_width(ui, &name, bold(16.0)).min(hr.width() - 246.0 - route_w - cap_w).max(40.0);
         let left_w = 38.0 + name_w + if self.ctl.route.is_some() { 12.0 } else { 14.0 };
         let pill = Rect::from_min_size(Pos2::new(hr.left(), hr.center().y - 20.0), Vec2::new(left_w + route_w, 40.0));
         let left = Rect::from_min_size(pill.min, Vec2::new(left_w, 40.0));
@@ -309,7 +383,12 @@ impl PlayerScreen {
         // "See all events" goes to the Events page. A window with no room for the list: straight to the page.
         let ev_label = "Events";
         let ew = if tiny { 38.0 } else { text_width(ui, ev_label, bold(13.0)) + 46.0 };
-        let er = Rect::from_min_size(Pos2::new(menu_c.x - 26.0 - ew, hr.center().y - 17.0), Vec2::new(ew, 34.0));
+        // Full screen: only the picture.
+        let full_c = Pos2::new(menu_c.x - 46.0, hr.center().y);
+        if glass_button(ui, full_c, 40.0, Icon::Expand, 18.0, Id::unique("pl-full")).on_hover_text("Full screen, just the picture (F)").clicked() {
+            self.set_video_only(ui.ctx(), true);
+        }
+        let er = Rect::from_min_size(Pos2::new(full_c.x - 26.0 - ew, hr.center().y - 17.0), Vec2::new(ew, 34.0));
         let list_shown = below || side || tl_side;
         // (A 24/7 camera's list also needs the height.)
         let can_side = can_side && (!self.ctl.timeline_view() || full.height() >= 400.0);
@@ -416,6 +495,9 @@ impl PlayerScreen {
         let (space, left, right, up, down, shift, mkey, lkey, esc, ekey) = ui.input(|i| {
             (i.key_pressed(Key::Space), i.key_pressed(Key::ArrowLeft), i.key_pressed(Key::ArrowRight), i.key_pressed(Key::ArrowUp), i.key_pressed(Key::ArrowDown), i.modifiers.shift, i.key_pressed(Key::M), i.key_pressed(Key::L), i.key_pressed(Key::Escape), i.key_pressed(Key::E))
         });
+        if ui.input(|i| i.key_pressed(Key::F) && !i.modifiers.any()) {
+            self.set_video_only(ui.ctx(), true);
+        }
         if ekey {
             let open = m.settings.side_open();
             m.settings.set_side_open(!open);
@@ -483,8 +565,8 @@ impl PlayerScreen {
 
     fn clip_style(&self) -> bool { self.ctl.mode == Some("clip") || (self.ctl.mode.is_none() && !self.ctl.timeline_view()) }
 
-    /// Clock and day, transport, LIVE pill; then the timeline.
-    fn strip(&mut self, ui: &mut Ui, m: &mut Model, st: &PlayerState, now: i64, inline: bool, panel: bool) {
+    /// Clock and day, transport, LIVE pill; then the timeline (`timeline_h` tall).
+    fn strip(&mut self, ui: &mut Ui, m: &mut Model, st: &PlayerState, now: i64, inline: bool, panel: bool, timeline_h: f32) {
         let live = self.ctl.tab == "live";
         let clip_style = self.clip_style();
         let speed = !live && self.ctl.mode != Some("clip") && self.ctl.timeline_view();
@@ -568,7 +650,7 @@ impl PlayerScreen {
             scrubbable: self.ctl.timeline_view() || !live,
             snap_to_events: !self.ctl.timeline_view(),
         };
-        let out = self.timeline.show(ui, &inp, 62.0);
+        let out = self.timeline.show(ui, &inp, timeline_h);
         if let Some(s) = out.span {
             self.ctl.span = s;
         }
@@ -809,11 +891,13 @@ impl PlayerScreen {
                     }
                     self.preset_press = None;
                 }
-                let (pic, empty) = self.more.pad_tile(i);
+                let (pic, empty, loading) = self.more.pad_tile(i);
                 ui.painter().rect_filled(r, 9, if resp.hovered() { Color32::from_rgb(0x2A, 0x2F, 0x3A) } else { PANEL2 });
                 match pic {
                     Some(tex) if !empty => paint_ptz_lens(ui, tex, r, egui::CornerRadius::same(9)),
-                    _ if state.is_none() => {
+                    // Still being read: a spinner; "Empty" only once the camera says nothing is saved there.
+                    _ if state.is_none() && loading => spinner(ui, r.center(), 7.0, MUTED, 2.0),
+                    _ if state.is_none() && empty => {
                         text(ui, r.center(), Align2::CENTER_CENTER, "Empty", font(12.0), MUTED);
                     }
                     _ => {}

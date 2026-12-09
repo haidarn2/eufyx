@@ -19,14 +19,16 @@ notification registration and settings), so it is left as is for now.
   Cards can be reordered.
 - **Player**: live and the recordings in one view. A timeline with the playhead fixed in the middle; today's right
   end is live. 24/7 playback with pause/resume, scrubbing and speeds 1–16×; event clips for cameras without 24/7.
-  Pinch zoom, Local / Remote / Relay badge, picture-in-picture.
+  Pinch zoom, Local / Remote / Relay badge, picture-in-picture, full screen (the header's button: only the picture;
+  a tap shows the way out, Back leaves). The timeline is taller where that covers none of the picture.
 - **S4 PTZ**: pad, zoom rail, presets, the aim crosshair on the wide lens, and a "more" sheet (turn speed,
   auto-tracking, bullet → PTZ linkage, calibrate, cruise, 360° look, default angle, saved views with pictures).
   The lens (wide, PTZ, both, picture-in-picture) is chosen at the stream.
 - **Live grid**: up to 8 cameras at once, placed by a best-fit layout (`ui/GridLayout.kt`): each tile keeps its
   picture shape, PTZ cameras get their own block, and the arrangement showing the most picture wins.
 - **Events**: every camera's events as one feed across days, with camera, detection, person and favourite filters;
-  favourite and delete events.
+  favourite and delete events; download one event's clip (the button on its row) or a selection (Download), into
+  Movies/eufyX, one at a time and carrying on while you move around the app.
 - **Keep it**: save a snapshot (Pictures/eufyX), record live, save and share an event clip (Movies/eufyX, MP4, no
   re-encoding).
 - **Camera page**: state, connection, hardware, firmware (with a "Firmware update" row when one is pending), rename,
@@ -34,7 +36,8 @@ notification registration and settings), so it is left as is for now.
 - **HomeBase page** (read-only): cloud record and params, storage, the live link, its devices, firmware update.
 - **Locks** (T8506): card and page with Lock, Unlock (press and hold, then confirm) and auto-lock.
 - **People**: the HomeBase's face roster (read-only); tap a person to see their events.
-- **Notifications**: eufy's event pushes with the event's picture, per-kind and per-camera filters. A tap opens the
+- **Notifications**: eufy's event pushes, per-kind and per-camera filters, text only (the default) or with the
+  event's picture (Settings · Notification style). A tap opens the
   event in the player, even while the HomeBase is still recording it.
 
 ## Modules

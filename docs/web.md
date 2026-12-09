@@ -40,7 +40,9 @@ names it answers to.
   then the other devices (HomeBases first). Both groups can be rearranged by dragging; the order is saved in this
   browser.
 - **Events**: every camera's events, newest first, as one feed across days; filter by camera and by what was
-  detected; click one to play it.
+  detected; click one to play it. Each event has a download button beside Watch: the browser saves the clip as
+  "<camera> event <date time>.mp4" (from `/api/devices/:sn/events/:id/video`, the same MP4 the player plays).
+  The player's menu also offers "Download this event's clip".
 - **Player**: live and the recordings in one view (below).
 - **Camera page** and **HomeBase page**: everything the cloud and the HomeBase report, read-only except a camera's
   name and its few settings (live view resolution, timed snapshots, motion detection).
@@ -157,7 +159,7 @@ Live and the recordings are **one view** (`public/player.js`, a port of the Andr
   (player menu). Their clips list beside the picture (or under it on narrow screens); a 24/7 camera's events list
   beside it on wide screens.
 - The header has the camera's name, a Local/Remote badge (opens the stream numbers: data rate, buffer, fps,
-  stalls, sound), Events (this camera's events), sound, fullscreen and a menu (lens, speed, crosshair, night
+  stalls, sound), Events (this camera's events), sound, full screen (just the picture: everything else hides, and moving the pointer shows the way out) and a menu (lens, speed, crosshair, night
   vision, live mode low latency / compatible, sound, clip end).
 - Opening a camera that's off shows its recordings; with nothing recorded today it opens the most recent day
   with recordings. Scroll over the picture to zoom into it (drag to pan).

@@ -39,6 +39,56 @@ class SplitRenderer(output: Surface) {
     @Volatile private var height = 1
     private val matrix = FloatArray(16)
     private var released = false
+    private var config: EGLConfig? = null
+
+    /**
+     * More outputs showing the same frames (another view: the live grid shows a dual-lens camera's two lenses as two
+     * tiles from one decoder), each with its own part of the frame and place, like [setCrop] and [setTarget].
+     */
+    private class Extra(val surface: EGLSurface) {
+        @Volatile var crop: FloatArray? = null
+        @Volatile var target: FloatArray? = null
+    }
+    private val extras = java.util.concurrent.ConcurrentHashMap<String, Extra>()
+
+    /** Run on the GL thread and wait for it (at most a second). */
+    private fun onGl(block: () -> Unit) {
+        if (android.os.Looper.myLooper() == thread.looper) { block(); return }
+        val done = java.util.concurrent.CountDownLatch(1)
+        if (!handler.post { try { block() } finally { done.countDown() } }) return
+        done.await(1, java.util.concurrent.TimeUnit.SECONDS)
+    }
+
+    /** Also draw into `output` (a view's surface), under `key`. Returns once it's set up. */
+    fun addOutput(key: String, output: Surface) = onGl {
+        if (released || config == null) return@onGl
+        removeNow(key)
+        val es = EGL14.eglCreateWindowSurface(display, config, output, intArrayOf(EGL14.EGL_NONE), 0)
+        if (es == EGL14.EGL_NO_SURFACE) { Log.w(TAG, "extra output failed"); return@onGl }
+        extras[key] = Extra(es)
+        draw(redrawOnly = true)
+    }
+
+    /** Stop drawing into `key`'s output (before its surface goes). Returns once it's let go. */
+    fun removeOutput(key: String) = onGl { if (!released) removeNow(key) }
+
+    private fun removeNow(key: String) {
+        val e = extras.remove(key) ?: return
+        EGL14.eglMakeCurrent(display, surface, surface, context)
+        EGL14.eglDestroySurface(display, e.surface)
+    }
+
+    /** What `key`'s output shows: the part of the frame (as [setCrop]) and where (as [setTarget]). */
+    fun setOutputView(key: String, s0: Float, s1: Float, t0: Float, t1: Float, x: Float, y: Float, w: Float, h: Float, viewW: Float, viewH: Float) {
+        val e = extras[key] ?: return
+        if (viewW <= 0f || viewH <= 0f) return
+        val c = floatArrayOf(s0, s1, t0, t1)
+        val t = floatArrayOf(x / viewW, y / viewH, w / viewW, h / viewH)
+        if (e.crop?.contentEquals(c) == true && e.target?.contentEquals(t) == true) return
+        e.crop = c
+        e.target = t
+        requestRedraw()
+    }
 
     /**
      * Instead of the two-lens split: show only this part of the frame (s0, s1, t0, t1 in texture space, t=1 at
@@ -111,6 +161,8 @@ class SplitRenderer(output: Surface) {
             if (program != 0) GLES20.glDeleteProgram(program)
             if (display != EGL14.EGL_NO_DISPLAY) {
                 EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+                for (e in extras.values) EGL14.eglDestroySurface(display, e.surface)
+                extras.clear()
                 EGL14.eglDestroySurface(display, surface)
                 EGL14.eglDestroyContext(display, context)
                 EGL14.eglTerminate(display)
@@ -130,6 +182,7 @@ class SplitRenderer(output: Surface) {
         val configs = arrayOfNulls<EGLConfig>(1)
         val n = IntArray(1)
         EGL14.eglChooseConfig(display, attrs, 0, configs, 0, 1, n, 0)
+        config = configs[0]
         context = EGL14.eglCreateContext(display, configs[0], EGL14.EGL_NO_CONTEXT, intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE), 0)
         surface = EGL14.eglCreateWindowSurface(display, configs[0], output, intArrayOf(EGL14.EGL_NONE), 0)
         EGL14.eglMakeCurrent(display, surface, surface, context)
@@ -159,11 +212,28 @@ class SplitRenderer(output: Surface) {
             haveFrame = true
         }
         if (!haveFrame) return
+        st.getTransformMatrix(matrix)
+        render(surface, crop, target, primary = true)
+        EGL14.eglSwapBuffers(display, surface)
+        if (extras.isEmpty()) return
+        for (e in extras.values) {
+            if (!EGL14.eglMakeCurrent(display, e.surface, e.surface, context)) continue
+            EGL14.eglSwapInterval(display, 0)
+            render(e.surface, e.crop, e.target, primary = false)
+            EGL14.eglSwapBuffers(display, e.surface)
+        }
+        EGL14.eglMakeCurrent(display, surface, surface, context)
+    }
+
+    /** One output: cleared, then the picture (the crop, or both lenses side by side) in its target. */
+    private fun render(out: EGLSurface, c: FloatArray?, t: FloatArray?, primary: Boolean) {
         // The buffer's real size right now (follows the window, which can be mid-resize).
         val q = query
-        if (EGL14.eglQuerySurface(display, surface, EGL14.EGL_WIDTH, q, 0) && q[0] > 0) width = q[0]
-        if (EGL14.eglQuerySurface(display, surface, EGL14.EGL_HEIGHT, q, 0) && q[0] > 0) height = q[0]
-        st.getTransformMatrix(matrix)
+        var width = if (primary) this.width else 1
+        var height = if (primary) this.height else 1
+        if (EGL14.eglQuerySurface(display, out, EGL14.EGL_WIDTH, q, 0) && q[0] > 0) width = q[0]
+        if (EGL14.eglQuerySurface(display, out, EGL14.EGL_HEIGHT, q, 0) && q[0] > 0) height = q[0]
+        if (primary) { this.width = width; this.height = height }
         GLES20.glViewport(0, 0, width, height)
         GLES20.glClearColor(0f, 0f, 0f, 1f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
@@ -172,8 +242,6 @@ class SplitRenderer(output: Surface) {
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, tex)
         if (uTexLoc < 0) { uTexLoc = GLES20.glGetUniformLocation(program, "uTex"); aPosLoc = GLES20.glGetAttribLocation(program, "aPos"); aUvLoc = GLES20.glGetAttribLocation(program, "aUv") }
         GLES20.glUniformMatrix4fv(uTexLoc, 1, false, matrix, 0)
-        val c = crop
-        val t = target
         // The picture's rectangle in GL viewport terms (bottom-left origin).
         val px = if (t != null) (t[0] * width).toInt() else 0
         val pw = if (t != null) (t[2] * width).toInt() else width
@@ -189,7 +257,6 @@ class SplitRenderer(output: Surface) {
         // No presentation timestamp: the decoder hands each frame over at its display time, so everything here is
         // shown on the next vsync. (Future-stamped frames made the display queue hold back the redraws behind them,
         // which made panning choppy.)
-        EGL14.eglSwapBuffers(display, surface)
     }
 
     /**

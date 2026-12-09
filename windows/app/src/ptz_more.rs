@@ -61,6 +61,8 @@ pub struct PtzMore {
     fresh: HashSet<i32>,
     /// The pad has asked for the slots and their pictures (once per visit).
     pad_loaded: bool,
+    /// When the pad asked (the log times the pictures from there).
+    pad_at: Option<Instant>,
     cache: crate::cache::Cache,
     reported: PtzSettings,
     /// Values written but not confirmed yet (shown meanwhile).
@@ -86,6 +88,7 @@ impl PtzMore {
             picture_busy: false,
             fresh: HashSet::new(),
             pad_loaded: false,
+            pad_at: None,
             cache: m.cache.clone(),
             reported: PtzSettings::default(),
             pending: HashMap::new(),
@@ -120,6 +123,7 @@ impl PtzMore {
             return;
         }
         self.pad_loaded = true;
+        self.pad_at = Some(Instant::now());
         let (b, sn, tx, cache) = (self.backend.clone(), self.sn.clone(), self.tx.clone(), self.cache.clone());
         rt::spawn(async move {
             let (sn2, tx2) = (sn.clone(), tx.clone());
@@ -148,15 +152,21 @@ impl PtzMore {
         });
     }
 
-    /// The pad's tile for slot `i`: its picture (if any), and whether the slot is empty.
-    pub fn pad_tile(&self, i: i32) -> (Option<&TextureHandle>, bool) {
+    /// The pad's tile for slot `i`: its picture (if any), whether the slot is empty (the camera said so), and
+    /// whether it's still being read (no picture yet: a spinner, not "Empty").
+    pub fn pad_tile(&self, i: i32) -> (Option<&TextureHandle>, bool, bool) {
         let pic = self.pictures.get(&i).and_then(|t| t.as_ref());
-        let empty = match &self.presets {
-            Some(list) => !list.iter().any(|p| p.id == i && p.enabled),
-            None => pic.is_none(),
+        let (empty, loading) = match &self.presets {
+            Some(list) => {
+                let saved = list.iter().any(|p| p.id == i && p.enabled);
+                (!saved, saved && pic.is_none() && !self.fresh.contains(&i))
+            }
+            None => (false, pic.is_none() && self.presets_error.is_none()),
         };
-        (pic, empty)
+        (pic, empty, loading)
     }
+
+    fn pad_ms(&self) -> u128 { self.pad_at.map(|t| t.elapsed().as_millis()).unwrap_or(0) }
 
     fn say(&mut self, s: impl Into<String>) { self.note = Some((s.into(), Instant::now())); }
 
@@ -208,6 +218,7 @@ impl PtzMore {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 MMsg::Presets(Ok(list)) => {
+                    m.log(&format!("[presets] list ({} saved) at {} ms", list.iter().filter(|p| p.enabled).count(), self.pad_ms()));
                     // Pictures for the saved slots not read from the camera yet this visit (one at a time; kept while
                     // the player lives). Slots now empty lose their old picture, here and on disk.
                     for p in list.iter().filter(|p| p.enabled) {
@@ -226,6 +237,7 @@ impl PtzMore {
                 }
                 MMsg::Presets(Err(e)) => self.presets_error = Some(e),
                 MMsg::Picture(id, img) => {
+                    m.log(&format!("[presets] picture {id} from the camera at {} ms ({})", self.pad_ms(), if img.is_some() { "ok" } else { "none" }));
                     self.picture_busy = false;
                     self.fresh.insert(id);
                     let tex = img.map(|i| ui.ctx().load_texture(format!("preset-{}-{id}", self.sn), i, egui::TextureOptions::LINEAR));
@@ -235,6 +247,7 @@ impl PtzMore {
                     }
                 }
                 MMsg::Cached(id, img) => {
+                    m.log(&format!("[presets] picture {id} from disk at {} ms", self.pad_ms()));
                     if !self.fresh.contains(&id) {
                         let tex = ui.ctx().load_texture(format!("preset-{}-{id}", self.sn), img, egui::TextureOptions::LINEAR);
                         self.pictures.insert(id, Some(tex));

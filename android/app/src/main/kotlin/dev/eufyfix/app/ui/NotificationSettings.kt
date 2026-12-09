@@ -44,7 +44,7 @@ private val KINDS = listOf(
     Triple("sound", "Sound", Ic.sound),
 )
 
-/** Settings → Notifications: on/off with the connection's state, what to notify about, which cameras, battery. */
+/** Settings → Notifications: on/off with the connection's state, text only or with a picture, what to notify about, which cameras, battery. */
 @Composable
 internal fun NotificationSettings(model: AppModel, modifier: Modifier) {
     val s = model.settings
@@ -56,6 +56,7 @@ internal fun NotificationSettings(model: AppModel, modifier: Modifier) {
     LaunchedEffect(state) { enabled = s.notifyEnabled }
     var off by remember { mutableStateOf(s.notifyOffKinds) }
     var muted by remember { mutableStateOf(s.notifyMutedCameras) }
+    var picture by remember { mutableStateOf(s.notifyPicture) }
     val home by model.home.collectAsStateWithLifecycle()
     LifecycleResumeEffect(Unit) {
         enabled = s.notifyEnabled
@@ -76,6 +77,21 @@ internal fun NotificationSettings(model: AppModel, modifier: Modifier) {
         }
     }
     if (enabled) {
+        Section("Notification style", Ic.camera) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Ic.camera, null, tint = if (picture) C.accent else C.muted, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Text("Show", color = C.text, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                    Text(if (picture) "What happened and the event's picture." else "What happened, in words.", color = C.muted, fontSize = 12.5.sp)
+                }
+                Spacer(Modifier.width(10.dp))
+                Segmented(listOf("text" to "Text only", "picture" to "With picture"), if (picture) "picture" else "text", small = true) { v ->
+                    picture = v == "picture"
+                    s.notifyPicture = picture
+                }
+            }
+        }
         Section("Notify me about", Ic.filter) {
             KINDS.forEachIndexed { i, (key, label, icon) ->
                 if (i > 0) Divider()

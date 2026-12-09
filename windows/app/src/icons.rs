@@ -14,7 +14,7 @@ pub enum Icon {
     Base, Plug, Person, Vehicle, Pet, Motion, Wifi, Cell, Globe, Bell, Cams, Eye, EyeOff, Mail, Search, Key, Power,
     Target, Grid, Record, Download, Trash, More, Folder, Star, StarFill, Unlock, Panel, Walk, WalkOff,
     // Settings rows and section titles (the shared catalogue: same paths in all three apps).
-    BellOff, Pip, Stop, Sliders, Route, Rotate, Info, Logout, Stats, Bookmark, Resolution, Lens, Repeat, Gauge, Track, Linkage, Wrench, Doorbell, Package, Mic, Face, Timer, Hourglass, Clock, Bulb, Filter, Pulse, Link, Network, Chip, List, Drive, Keyboard, Battery, Bluetooth, Tag, Shield, Cloud, Alert,
+    BellOff, Pip, Stop, Sliders, Route, Rotate, Info, Logout, Stats, Bookmark, Save, Resolution, Lens, Repeat, Gauge, Track, Linkage, Wrench, Doorbell, Package, Mic, Face, Timer, Hourglass, Clock, Bulb, Filter, Pulse, Link, Network, Chip, List, Drive, Keyboard, Battery, Bluetooth, Tag, Shield, Cloud, Alert,
 }
 
 struct Sub {
@@ -103,6 +103,8 @@ fn def(i: Icon) -> (&'static [&'static str], &'static [usize], f32) {
         Logout => (&["M10 4H6.5A2.5 2.5 0 0 0 4 6.5v11A2.5 2.5 0 0 0 6.5 20H10", "M15 16l4-4-4-4M19 12H9"], &[], 2.0),
         Stats => (&["M4 19.5h16", "M7 16v-4M11 16V8M15 16v-6M19 16V5"], &[], 2.0),
         Bookmark => (&["M6.5 4h11v16l-5.5-4-5.5 4z"], &[], 2.0),
+        // A floppy disk.
+        Save => (&["M6 4h10.5L20 7.5V18a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z", "M8 4v4.5h7V4", "M7.5 20v-5.5h9V20"], &[], 2.0),
         Resolution => (&["M5 5.5h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2z", "M7 9.5v5M7 12h3.5M10.5 9.5v5", "M13.5 9.5v5H15a2.5 2.5 0 0 0 0-5z"], &[], 1.8),
         Lens => (&["M8.5 2.5h7A2.5 2.5 0 0 1 18 5v14a2.5 2.5 0 0 1-2.5 2.5h-7A2.5 2.5 0 0 1 6 19V5a2.5 2.5 0 0 1 2.5-2.5z", "M12 5.2a2.8 2.8 0 1 0 0 5.6a2.8 2.8 0 1 0 0-5.6z", "M12 13.2a2.8 2.8 0 1 0 0 5.6a2.8 2.8 0 1 0 0-5.6z"], &[], 2.0),
         Repeat => (&["M17 2.5l3 3-3 3", "M4 11.5V10a4.5 4.5 0 0 1 4.5-4.5H20", "M7 21.5l-3-3 3-3", "M20 12.5V14a4.5 4.5 0 0 1-4.5 4.5H4"], &[], 2.0),

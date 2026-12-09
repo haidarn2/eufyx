@@ -28,6 +28,8 @@ is cached, so it appears at once on launch.
 
 **Player.** Live and the recordings are one view. The timeline keeps the playhead fixed in the middle and the day
 moves under it. Its right end today is live; everything left of it is the recordings.
+- The timeline is taller where that covers none of the picture (in the panel under or beside it, or in the empty
+  band under a letterboxed picture).
 - Drag the timeline to move through time, use the wheel to zoom (1 minute to 3 days), click to jump. One seek goes
   out when the timeline comes to rest. The stretch the HomeBase hasn't saved yet is hatched; resting there goes live.
 - 24/7 cameras: continuous playback with pause/resume, speeds 1–16×, and the day's events in a column beside the
@@ -37,6 +39,8 @@ moves under it. Its right end today is live; everything left of it is the record
 - LIVE pill, or "N min behind · Go live". A Local / Remote / Relay badge opens the stream numbers (data rate,
   buffer, fps, stalls, sound).
 - Mouse-wheel zoom into the picture (up to 8×, around the cursor) and drag to pan.
+- Full screen (the header's button or F): the window fills the screen and only the picture shows. Moving the mouse
+  shows a button to leave for a moment; F or Esc leaves too.
 - Snapshot (JPEG in `Pictures\eufyX`), record live (MP4 in `Videos\eufyX`, no re-encoding), save an event clip as
   MP4.
 - Favourite or delete events from the player's list (deletes ask first; 24/7 footage is never deleted).
@@ -54,7 +58,10 @@ block, and the arrangement that shows the most picture wins. Pick which cameras 
 player.
 
 **Events tab.** Every camera's events, newest first, as one feed across days. Filter by camera and by what was
-detected. Favourite or delete events. Click one to play it.
+detected. Favourite or delete events. Click one to play it. Each event has a download button, and "Choose events"
+downloads a selection: each clip is read from the HomeBase again and saved as an MP4 in `VideoseufyX`
+("<camera> event <date time>.mp4"), one at a time, carrying on in the background; a note says when they're saved
+(click it to show the file).
 
 **Camera page.** State, connection, hardware and firmware (with a "Firmware update" row when one is pending), every
 reading the cloud reports, rename, and the camera's settings grouped as Detection · Recording · Video · Indicators ·
@@ -72,7 +79,8 @@ picture. Click one to see their events. Names and face pictures are kept in memo
 
 **Notifications.** Each eufy event becomes a Windows toast with the camera's name, what happened and the event's
 picture. Clicking it brings the window back and opens the event in the player. Choose which kinds (people, doorbell
-and alarms, vehicles, pets, packages, motion, sound) and which cameras; send a test notification from Settings.
+and alarms, vehicles, pets, packages, motion, sound) and which cameras, and the style: with the event's picture (the
+default) or text only; send a test notification from Settings.
 Notifications arrive while the app is running, including when it is hidden in the tray.
 
 **Tray and startup.** A notification-area icon (Open eufyX / Quit). Only one copy runs: a second launch brings the
@@ -156,7 +164,7 @@ Environment variables for testing without touching the desktop. None of them is 
 | Variable | Effect |
 | --- | --- |
 | `EUFYX_START` | Opens a screen once the cameras are known: `grid`, `live:<serial>`, `camera:<serial>`, `lock:<serial>`, `people` or `events`. |
-| `EUFYX_SELFTEST` | Player self-tests once live plays: `capture` (a snapshot, then a 6 s recording; local files only), `ptzmore` (opens the PTZ pad and its "more" panel; reads only), `lens` (the S4's lenses in turn, 8 s each). |
+| `EUFYX_SELFTEST` | Player self-tests once live plays: `capture` (a snapshot, then a 6 s recording; local files only), `ptzmore` (opens the PTZ pad and its "more" panel; reads only), `lens` (the S4's lenses in turn, 8 s each), `presets` (opens the PTZ pad at once; the log times its pictures), `download` (downloads the newest event's clip once the events are listed), `seek` (16 jumps around today's 24/7, some 0.6 s after another; reads only). |
 | `EUFYX_LOG=1` | Writes the log to `%LOCALAPPDATA%\eufyX\log.txt`. |
 | `EUFYX_SAVE_DIR=<dir>` | Saves snapshots and videos into that one folder instead of Pictures / Videos. |
 | `EUFYX_IMPORT_SESSION=<path>` | When no session is stored, takes in a plain session file (the web server's `.eufy-session.json`) once. The file is only read. |

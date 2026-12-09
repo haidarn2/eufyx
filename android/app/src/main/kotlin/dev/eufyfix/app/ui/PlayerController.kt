@@ -546,6 +546,9 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         private set
     val presetPictures = androidx.compose.runtime.mutableStateMapOf<Int, androidx.compose.ui.graphics.ImageBitmap>()
     private var presetsLoaded = false
+    /** The slots and their pictures are being read (a slot with no picture yet shows a spinner, not "Empty"). */
+    var presetsLoading by mutableStateOf(false)
+        private set
     private val presetDir get() = java.io.File(model.getApplication<android.app.Application>().cacheDir, "presets").apply { mkdirs() }
     private fun presetFile(i: Int) = java.io.File(presetDir, "${sn.hashCode().toUInt()}_$i.jpg")
 
@@ -553,15 +556,20 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     fun loadPresets() {
         if (presetsLoaded) return
         presetsLoaded = true
+        presetsLoading = true
         scope.launch {
-            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                for (i in 0..3) presetFile(i).takeIf { it.exists() }?.readBytes()?.let { decodePreset(it) }?.let { presetPictures[i] = it }
+            try {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    for (i in 0..3) presetFile(i).takeIf { it.exists() }?.readBytes()?.let { decodePreset(it) }?.let { presetPictures[i] = it }
+                }
+                val list = try { model.backend.ptzPresets(sn) } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: Exception) { return@launch }
+                val used = list.filter { it.enabled }.map { it.id }.toSet()
+                presetSlots = used
+                for (i in 0..3) if (i !in used) { presetPictures.remove(i); presetFile(i).delete() }
+                for (i in used.sorted()) loadPresetPicture(i)
+            } finally {
+                presetsLoading = false
             }
-            val list = try { model.backend.ptzPresets(sn) } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: Exception) { return@launch }
-            val used = list.filter { it.enabled }.map { it.id }.toSet()
-            presetSlots = used
-            for (i in 0..3) if (i !in used) { presetPictures.remove(i); presetFile(i).delete() }
-            for (i in used.sorted()) loadPresetPicture(i)
         }
     }
 

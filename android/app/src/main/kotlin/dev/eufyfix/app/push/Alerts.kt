@@ -42,7 +42,7 @@ import java.util.concurrent.TimeUnit
  * Event notifications, delivered by the phone's own Google service (as for the eufy app; no connection of our own,
  * so nothing runs in the background and no notification is pinned). The phone registers for eufy's sender id with
  * a Firebase installation in eufy's project, eufy is given that token, and each push reaches [GmsReceiver], which
- * turns it into a notification with its picture.
+ * turns it into a notification (text only, or with the event's picture: Settings.notifyPicture).
  */
 object Alerts {
     enum class State { Off, Starting, On, NoPlayServices, Failed }
@@ -207,8 +207,9 @@ object Alerts {
         if (sn != null) b.addAction(
             Notification.Action.Builder(null, "Live", openApp(c, sn, null, id * 2 + 1, live = true)).build(),
         )
-        // The picture, when eufy sent one and it arrives quickly; otherwise the notification goes out without it.
-        val pic = withTimeoutOrNull(6_000) { h.picture(e, d) }
+        // With pictures chosen: the picture, when eufy sent one and it arrives quickly; otherwise the notification
+        // goes out without it. Text only: not fetched at all.
+        val pic = if (settings.notifyPicture) withTimeoutOrNull(6_000) { h.picture(e, d) } else null
         val bmp = pic?.let { decodeForNotification(it) }
         if (bmp != null) {
             b.setLargeIcon(bmp)

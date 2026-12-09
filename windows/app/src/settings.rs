@@ -126,6 +126,13 @@ impl Settings {
     /// A camera's live picture shape (width / height) as the grid last saw it: its layout is right from the start.
     pub fn grid_shape(&self, sn: &str) -> Option<f32> { self.map_get("gridShapes", sn).and_then(Value::as_f64).map(|v| v as f32) }
     pub fn set_grid_shape(&mut self, sn: &str, a: f32) { self.map_set("gridShapes", sn, json!(a)) }
+    /// The live grid's saved layout: its tiles in order ("SN" a camera, "SN:wide" / "SN:ptz" one lens of a dual-lens
+    /// camera shown on its own); empty = the default.
+    pub fn grid_layout(&self) -> Vec<String> { self.str_list("gridLayout") }
+    pub fn set_grid_layout(&mut self, v: &[String]) { self.set("gridLayout", json!(v)) }
+    /// The saved layout's tiles in the big block (where PTZ cameras go by default); empty = the default.
+    pub fn grid_big(&self) -> Vec<String> { self.str_list("gridBig") }
+    pub fn set_grid_big(&mut self, v: &[String]) { self.set("gridBig", json!(v)) }
 
     /// Event notifications (off until turned on, as on Android).
     pub fn notify_enabled(&self) -> bool { self.v.get("notify").and_then(Value::as_bool).unwrap_or(false) }
@@ -138,6 +145,10 @@ impl Settings {
     /// Cameras whose events don't notify (serials).
     pub fn notify_muted(&self) -> Vec<String> { self.str_list("notifyMuted") }
     pub fn set_notify_muted(&mut self, v: &[String]) { self.set("notifyMuted", json!(v)) }
+
+    /// Notifications carry the event's picture (off: text only). On by default on a PC.
+    pub fn notify_picture(&self) -> bool { self.v.get("notifyPicture").and_then(Value::as_bool).unwrap_or(true) }
+    pub fn set_notify_picture(&mut self, v: bool) { self.set("notifyPicture", json!(v)) }
 
     /// Closing the window leaves the app running in the notification area (notifications keep coming).
     pub fn tray_on_close(&self) -> bool { self.v.get("trayOnClose").and_then(Value::as_bool).unwrap_or(true) }

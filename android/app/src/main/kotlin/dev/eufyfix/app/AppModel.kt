@@ -703,6 +703,11 @@ class Settings(context: Context) {
         get() = prefs.getStringSet("notifyOffKinds", emptySet()) ?: emptySet()
         set(v) = prefs.edit().putStringSet("notifyOffKinds", v).apply()
 
+    /** Notifications carry the event's picture (off: text only, the default on a phone). */
+    var notifyPicture: Boolean
+        get() = prefs.getBoolean("notifyPicture", false)
+        set(v) = prefs.edit().putBoolean("notifyPicture", v).apply()
+
     fun notifyKind(kind: String): Boolean {
         val group = when (kind) { "stranger" -> "person"; "crying" -> "sound"; "alarm" -> "ring"; else -> kind }
         return group !in notifyOffKinds

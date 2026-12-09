@@ -1,5 +1,6 @@
 //! Settings → Notifications (Android's ui/NotificationSettings.kt): on / off with the connection's state, a test
-//! notification, what to notify about, which cameras. Also the Settings tab's Notifications and Windows sections.
+//! notification, text only or with the event's picture, what to notify about, which cameras. Also the Settings
+//! tab's Notifications and Windows sections.
 
 use egui::{Align2, Id, Pos2, Rect, Sense, Ui, Vec2};
 use eufy_core::push::PushState;
@@ -53,6 +54,20 @@ fn action_row(ui: &mut Ui, icon: Icon, title: &str, sub: &str, chevron: bool, id
     resp.clicked()
 }
 
+/// Text only or with the event's picture: the choice when it changed (true: with picture).
+fn style_row(ui: &mut Ui, picture: bool) -> Option<bool> {
+    const OPTIONS: [(&str, &str); 2] = [("text", "Text only"), ("picture", "With picture")];
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 62.0), Sense::hover());
+    icons::paint_at(ui.painter(), Icon::Camera, Pos2::new(r.left() + 23.0, r.center().y), 18.0, if picture { ACCENT } else { MUTED });
+    text(ui, Pos2::new(r.left() + 42.0, r.center().y - 9.0), Align2::LEFT_CENTER, "Show", bold(15.0), TEXT);
+    let sub = if picture { "What happened and the event's picture." } else { "What happened, in words." };
+    text_clipped(ui, Pos2::new(r.left() + 42.0, r.center().y + 10.0), Align2::LEFT_CENTER, sub, font(12.5), MUTED, r.width() - 260.0);
+    let w = OPTIONS.iter().map(|(_, l)| text_width(ui, l, bold(12.0)) + 20.0).sum::<f32>() + 4.0;
+    let sr = Rect::from_min_size(Pos2::new(r.right() - 14.0 - w, r.center().y - 14.0), Vec2::new(w, 28.0));
+    let mut c = ui.new_child(egui::UiBuilder::new().max_rect(sr));
+    segmented(&mut c, &OPTIONS, if picture { "picture" } else { "text" }, Id::unique("notify-style")).map(|v| v == "picture")
+}
+
 /// The Settings tab's Notifications and Windows sections.
 pub fn settings_sections(c: &mut Ui, m: &mut Model, alerts: &Alerts) -> Option<Nav> {
     let mut nav = None;
@@ -104,7 +119,7 @@ pub fn show(ui: &mut Ui, m: &mut Model, alerts: &Alerts) -> Option<Nav> {
             let sub = msg.unwrap_or_else(|| "Shows what an event looks like. Windows' own settings decide whether it pops up.".into());
             if action_row(ui, Icon::Bell, "Send a test notification", &sub, false, Id::unique("notify-test")) {
                 let cam = m.home.cameras.first().map(|d| (d.sn.clone(), d.name.clone()));
-                let pic = cam.as_ref().and_then(|(sn, _)| m.cache.picture(sn)).map(|p| p.0);
+                let pic = cam.as_ref().filter(|_| m.settings.notify_picture()).and_then(|(sn, _)| m.cache.picture(sn)).map(|p| p.0);
                 let res = alerts.test(cam.as_ref().map(|(sn, name)| (sn.as_str(), name.as_str())), pic);
                 let text = match res {
                     Ok(()) => "Sent. Click it to open that camera's latest recording.".to_string(),
@@ -114,6 +129,13 @@ pub fn show(ui: &mut Ui, m: &mut Model, alerts: &Alerts) -> Option<Nav> {
             }
         });
         if enabled {
+            section_icon(&mut c, Some(Icon::Camera), "Notification style", |ui| {
+                let pic = m.settings.notify_picture();
+                if let Some(v) = style_row(ui, pic) {
+                    m.settings.set_notify_picture(v);
+                    alerts.apply_filter(&m.settings);
+                }
+            });
             section_icon(&mut c, Some(Icon::Filter), "Notify me about", |ui| {
                 let off = m.settings.notify_off_kinds();
                 for (i, (key, label)) in KINDS.iter().enumerate() {

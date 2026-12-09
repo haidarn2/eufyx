@@ -1,6 +1,6 @@
 //! Event notifications (Android's push/Alerts.kt): the core's push receiver (Google's MCS connection, under this
 //! app's own eufy sign-in) while they're on and signed in, and each event as a Windows toast: the camera's name,
-//! what happened, the event's picture. A click brings the window back and opens the event in the player.
+//! what happened, the event's picture (unless text only is chosen). A click brings the window back and opens the event in the player.
 //!
 //! Toasts come from an unpackaged app (the AppUserModelID registered by `tray::register_app_id`); clicks arrive via
 //! each toast's Activated event while the app runs (it keeps running in the tray), so no COM activator is needed.
@@ -46,6 +46,8 @@ pub fn kind_group(kind: &str) -> &str {
 struct Filter {
     off_kinds: Vec<String>,
     muted: Vec<String>,
+    /// Show the event's picture (else text only).
+    picture: bool,
 }
 
 struct Shared {
@@ -73,6 +75,8 @@ impl PushHandler for Handler {
         !f.off_kinds.iter().any(|k| k == kind_group(&e.kind)) && !sn.map(|s| f.muted.iter().any(|m| m == s)).unwrap_or(false)
     }
 
+    fn wants_picture(&self) -> bool { self.0.filter.read().unwrap().picture }
+
     fn event(&self, e: PushEvent, d: Option<PushDevice>, picture: Option<Vec<u8>>) {
         let name = d.as_ref().map(|d| d.name.clone()).or(e.device_name.clone()).unwrap_or_else(|| "Camera".into());
         let sn = e.device_sn.clone().or(d.as_ref().map(|d| d.sn.clone()));
@@ -81,7 +85,7 @@ impl PushHandler for Handler {
             Some(sn) => format!("ev|{sn}|{}", e.sent_ms / 1000),
             None => "show".into(),
         };
-        let pic = picture.and_then(|p| save_picture(&p));
+        let pic = picture.filter(|_| self.wants_picture()).and_then(|p| save_picture(&p));
         if let Err(err) = show_toast(&name, &what, e.sent_ms, pic.as_ref(), sn.as_deref(), &launch, sn.is_some()) {
             (self.0.log)(&format!("[push] toast failed: {err}"));
         }
@@ -145,9 +149,9 @@ impl Alerts {
         }
     }
 
-    /// The kinds and cameras to notify about changed.
+    /// The kinds and cameras to notify about, or the style, changed.
     pub fn apply_filter(&self, s: &Settings) {
-        *self.shared.filter.write().unwrap() = Filter { off_kinds: s.notify_off_kinds(), muted: s.notify_muted() };
+        *self.shared.filter.write().unwrap() = Filter { off_kinds: s.notify_off_kinds(), muted: s.notify_muted(), picture: s.notify_picture() };
     }
 
     pub fn state(&self) -> PushState { self.shared.state.lock().unwrap().clone() }
@@ -161,7 +165,8 @@ impl Alerts {
 
     pub fn shutdown(&mut self) { self.service = None; }
 
-    /// A toast as an event would make it (the first camera, its last picture); a click opens its latest recording.
+    /// A toast as an event would make it (the first camera, its last picture unless text only is chosen); a click
+    /// opens its latest recording.
     pub fn test(&self, camera: Option<(&str, &str)>, picture: Option<Vec<u8>>) -> Result<(), String> {
         let (name, launch, sn) = match camera {
             Some((sn, name)) => (name.to_string(), format!("latest|{sn}"), Some(sn)),

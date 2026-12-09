@@ -59,6 +59,8 @@ pub trait PushHandler: Send + Sync + 'static {
     fn wanted(&self, e: &PushEvent, d: Option<&PushDevice>) -> bool;
     /// An event to show: its device when known, its picture (unwrapped) when eufy sent one and it came in time.
     fn event(&self, e: PushEvent, d: Option<PushDevice>, picture: Option<Vec<u8>>);
+    /// Whether notifications show the event's picture (false: it isn't downloaded at all).
+    fn wants_picture(&self) -> bool { true }
 }
 
 struct Inner {
@@ -214,8 +216,13 @@ impl Inner {
             if !self.handler.wanted(&e, d.as_ref()) {
                 return;
             }
-            // The picture, when eufy sent one and it arrives quickly; otherwise the notification goes out without it.
-            let pic = tokio::time::timeout(Duration::from_secs(6), self.picture(&e, d.as_ref())).await.ok().flatten();
+            // The picture (when wanted), when eufy sent one and it arrives quickly; otherwise the notification goes
+            // out without it.
+            let pic = if self.handler.wants_picture() {
+                tokio::time::timeout(Duration::from_secs(6), self.picture(&e, d.as_ref())).await.ok().flatten()
+            } else {
+                None
+            };
             self.handler.event(e, d, pic);
         });
     }

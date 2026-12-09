@@ -31,10 +31,18 @@ impl Node {
 
 /// Cells for tiles of `aspects[i]` in `area`, `gap` apart, centred. `ptz[i]`: a PTZ camera (kept with the other PTZ
 /// ones). Order within each kind follows the input.
-pub fn arrange(aspects: &[f32], ptz: &[bool], area: Rect, gap: f32) -> Vec<Rect> {
+pub fn arrange(aspects: &[f32], ptz: &[bool], area: Rect, gap: f32) -> Vec<Rect> { arrange_keeping(aspects, ptz, area, gap, None).0 }
+
+/// How much better another arrangement must be before the one in use is dropped (while the area changes, e.g. a
+/// window being resized, near-equal arrangements would otherwise take turns and the tiles jump back and forth).
+const KEEP: f64 = 0.9;
+
+/// [`arrange`], also returning which arrangement won; `prev` (an earlier answer for the same tiles) is kept unless
+/// another is clearly better here.
+pub fn arrange_keeping(aspects: &[f32], ptz: &[bool], area: Rect, gap: f32, prev: Option<usize>) -> (Vec<Rect>, usize) {
     let n = aspects.len();
     if n == 0 || area.width() <= 0.0 || area.height() <= 0.0 {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
     let shapes: Vec<f64> = aspects.iter().map(|a| (*a as f64).clamp(0.2, 5.0)).collect();
     let is_ptz: Vec<bool> = (0..n).map(|i| ptz.get(i).copied().unwrap_or(false)).collect();
@@ -67,12 +75,18 @@ pub fn arrange(aspects: &[f32], ptz: &[bool], area: Rect, gap: f32) -> Vec<Rect>
         }
     }
     let order: Vec<usize> = (0..n).filter(|&i| is_ptz[i]).chain((0..n).filter(|&i| !is_ptz[i])).collect();
-    let mut best: Option<(f64, Vec<Rect>)> = None;
+    let mut best: Option<(f64, Vec<Rect>, usize)> = None;
+    let mut kept: Option<(f64, Vec<Rect>)> = None;
+    let mut k = 0;
     let mut consider = |cells: Vec<Rect>| {
         let s = score(&cells, &shapes, &is_ptz);
-        if best.as_ref().is_none_or(|(b, _)| s > *b) {
-            best = Some((s, cells));
+        if prev == Some(k) {
+            kept = Some((s, cells.clone()));
         }
+        if best.as_ref().is_none_or(|(b, _, _)| s > *b) {
+            best = Some((s, cells, k));
+        }
+        k += 1;
     };
     for t in &tries {
         consider(place(t, n, area, gap));
@@ -80,7 +94,11 @@ pub fn arrange(aspects: &[f32], ptz: &[bool], area: Rect, gap: f32) -> Vec<Rect>
     for cells in uniform(&order, n, area, gap) {
         consider(cells);
     }
-    best.map(|(_, c)| c).unwrap_or_default()
+    let Some((bs, bc, bi)) = best else { return (Vec::new(), 0) };
+    match (kept, prev) {
+        (Some((ks, kc)), Some(p)) if ks >= bs * KEEP => (kc, p),
+        _ => (bc, bi),
+    }
 }
 
 /// Every way of splitting `xs` (in order) into rows, and into columns.
@@ -193,6 +211,24 @@ mod tests {
                 assert!(!cells[i].shrink(0.01).intersects(cells[j].shrink(0.01)), "overlap {:?} {:?}", cells[i], cells[j]);
             }
         }
+    }
+
+    #[test]
+    fn keeps_the_arrangement_while_resizing() {
+        let a = [16.0 / 9.0; 3];
+        let p = [false; 3];
+        let mut prev = None;
+        let mut changes = 0;
+        // Widening a window step by step: the layout may change once (or so), not back and forth.
+        for w in (600..2400).step_by(7) {
+            let (cells, i) = arrange_keeping(&a, &p, Rect::from_min_size(Pos2::ZERO, Vec2::new(w as f32, 900.0)), 6.0, prev);
+            check(&cells, Rect::from_min_size(Pos2::ZERO, Vec2::new(w as f32, 900.0)));
+            if prev.is_some_and(|x| x != i) {
+                changes += 1;
+            }
+            prev = Some(i);
+        }
+        assert!(changes <= 3, "{changes} changes");
     }
 
     #[test]
