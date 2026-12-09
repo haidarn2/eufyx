@@ -26,7 +26,8 @@ notification registration and settings), so it is left as is for now.
   cruise, 360° look, default angle, saved views with pictures).
   The lens (wide, PTZ, both, picture-in-picture) is chosen at the stream.
 - **Live grid**: up to 8 cameras at once, placed by a best-fit layout (`ui/GridLayout.kt`): each tile keeps its
-  picture shape, PTZ cameras get their own block, and the arrangement showing the most picture wins.
+  picture shape, PTZ cameras get their own block, and the arrangement showing the most picture wins. The tiles start
+  together; the core gives their handshakes to the HomeBase one at a time (see `core/PROTOCOL.md`, same-port collision).
 - **Events**: every camera's events as one feed across days, with camera, detection and person filters;
   delete events. Download one event's clip (the button on its row) or a selection (Download), into Movies/eufyX, one
   at a time and carrying on while you move around the app; a downloaded row's button turns into a green check until
@@ -55,8 +56,8 @@ notification registration and settings), so it is left as is for now.
 
 ## Install
 
-Download `eufyx-0.2.0-android.apk` from the
-[v0.2.0 release](https://github.com/haidarn2/eufyx/releases/tag/v0.2.0) and open it on the phone (allow installs
+Download `eufyx-0.3.0-android.apk` from the
+[v0.3.0 release](https://github.com/haidarn2/eufyx/releases/tag/v0.3.0) and open it on the phone (allow installs
 from that source when Android asks). Android 10 (API 29) or newer. Notifications need Google Play services.
 
 After that the app updates itself: when it starts (at most twice a day) it looks for a new release on GitHub and says
@@ -135,8 +136,12 @@ written is found by its file and followed until it ends (`EventPlayback.openUnde
   to at least 2 MB.
 - **Jitter buffer** (`Pacer`): the same scheme as the web player. Each frame is presented at
   `arrival-mapping + p95(lateness) + 30 ms` via `releaseOutputBuffer(index, timeNs)`, so SurfaceFlinger shows
-  it on the right vsync and the decoder never waits. It ignores startup bursts and corrects drift. S4 live first
-  frame measured at 0.9 s, buffer ~200 ms.
+  it on the right vsync and the decoder never waits. It ignores startup bursts and corrects drift. The delay rises
+  fast and decays 3% a frame, so it is back under 200 ms about 10 s after a 1 s Wi-Fi stall. S4 live first frame
+  measured at 0.9 s, buffer ~200 ms.
+- **Switching streams** (live ↔ recording, `StreamPlayer.handover`): the old picture stays up until the new stream's
+  first keyframe; then the old stream's queued pictures are dropped (a recording arrives ahead of real time, so
+  seconds of it can be queued). Until the recording's picture is up, the timeline shows where the seek is going.
 - **Lens crop, zoom, pan** are `SurfaceView` view transforms (scale/translation): the compositor does
   them, nothing is re-rendered.
 - **Audio**: AAC through `MediaCodec`, G.711 decoded in Kotlin, out through a low-latency `AudioTrack`
@@ -145,7 +150,7 @@ written is found by its file and followed until it ends (`EventPlayback.openUnde
   the main thread at card size, RGB_565, and a dual-lens picture's top half only (`BitmapRegionDecoder`).
 - Streams stop 3 s after the app goes to the background and resume when it comes back.
 
-## Status (2026-12-09, version 0.2.0)
+## Status (2026-12-09, version 0.3.0)
 
 - **Native core, checked from the PC against the real HomeBase** (`./gradlew :core:run --args=…`, see
   `core/PROTOCOL.md`, where **HW** marks what was verified on the hardware):
@@ -158,8 +163,13 @@ written is found by its file and followed until it ends (`EventPlayback.openUnde
   - 24/7 ranges and paced playback (seek, hold, pause/resume, 1–16×, 2688×3040 4K keyframes);
   - event recordings, and recordings still being written;
   - camera settings and the S4's signal test (reads).
-- **Unit tests:** 85 (core 76, app 9: the grid layout and the update check).
-- **Done since the last status:** updates from GitHub releases (Settings → About); event clip downloads with a
+- **Unit tests:** 93 (core 84, app 9: the grid layout and the update check).
+- **Done since the last status (0.3.0):** sessions to the HomeBase take turns at the LAN lookup (several cameras
+  start sooner; the grid's 350 ms stagger is gone); an S4 first picture that already shows both lenses is shown at
+  once; 24/7 opened held asks for one play; the jitter buffer shrinks back 3× faster after a stall; going live from a
+  recording no longer flickers; the playhead no longer flicks to live while a seek from live lands; the 1.5 s play
+  rule holds after a seek lands; a stuck 24/7 seek's reopen no longer fires after you've moved on; recordings under
+  way don't count the station queue against their first-frame limit. In 0.2.0: updates from GitHub releases (Settings → About); event clip downloads with a
   check on the row once saved; preset pictures decode (the HomeBase sends them in URL-safe base64); "Pan and tilt
   settings" moved from a small button on the pad into the player's menu; a seek back from live no longer glides to
   live and back while it starts; 24/7 seeks cancel the search under way; property tables for ~60 more eufy models;

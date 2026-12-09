@@ -23,18 +23,19 @@ feed across days with a download button per clip; and a check for new releases.
 ## Downloads
 
 From [GitHub Releases](https://github.com/haidarn2/eufyx/releases), release
-[`v0.2.0`](https://github.com/haidarn2/eufyx/releases/tag/v0.2.0):
+[`v0.3.0`](https://github.com/haidarn2/eufyx/releases/tag/v0.3.0):
 
 | File | For |
 | --- | --- |
-| `eufyx-0.2.0-android.apk` | Android 10 or newer |
-| `eufyx-0.2.0-windows-x64.zip` | Windows 10 / 11, 64-bit |
-| `eufyx-0.2.0-windows-x64.exe` | The same Windows exe on its own (what the Windows app's updater downloads) |
-| `eufyx-0.2.0-web.zip` | The web app (needs Node; see below) |
+| `eufyx-0.3.0-android.apk` | Android 10 or newer |
+| `eufyx-0.3.0-windows-x64.zip` | Windows 10 / 11, 64-bit |
+| `eufyx-0.3.0-windows-x64.exe` | The same Windows exe on its own (what the Windows app's updater downloads) |
+| `eufyx-0.3.0-web.zip` | The web app (needs Node; see below) |
 | `SHA256SUMS.txt` | Each file's SHA-256 (the apps' updaters check against it) |
 
-0.2.0 hides event favourites: the HomeBase doesn't take eufy's favourite command yet (it answers, changes nothing
-and stalls its event list), so the star is gone until that's solved.
+0.3.0 starts streams and seeks sooner, goes live from a recording without flicker, and fixes a round of playback
+bugs (the release notes list them). Event favourites stay hidden: the HomeBase doesn't take eufy's favourite command
+yet (it answers, changes nothing and stalls its event list).
 
 **Updates.** The Android and Windows apps look for a new release on GitHub when they start and twice a day, and
 install it from Settings → About → Update after checking its SHA-256 (Android asks before installing). The web app

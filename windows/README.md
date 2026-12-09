@@ -120,8 +120,8 @@ was uploaded after this one was written, so a build made here is never "updated"
 
 ## Install and run
 
-Download `eufyx-0.2.0-windows-x64.zip` from the
-[v0.2.0 release](https://github.com/haidarn2/eufyx/releases/tag/v0.2.0), unzip it anywhere and run `eufyx.exe`.
+Download `eufyx-0.3.0-windows-x64.zip` from the
+[v0.3.0 release](https://github.com/haidarn2/eufyx/releases/tag/v0.3.0), unzip it anywhere and run `eufyx.exe`.
 Sign in with your eufy account (email, password, country; then a captcha or an emailed code if eufy asks). If
 SmartScreen warns about an unrecognised app, choose More info → Run anyway.
 
