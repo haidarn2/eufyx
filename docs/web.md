@@ -23,6 +23,8 @@ npm start        # http://127.0.0.1:8080
   `EUFY_COUNTRY`). `.env` can also set `HOST`, `PORT` (default 8080) and `EUFY_LOG` (`debug` | `info` | `warn` |
   `error`).
 - `npm run check` syntax-checks the server and every page module.
+- Updates: when a newer release is out, the page says so (and Settings → About links to it). Replace the server's
+  files with the release's web zip, run `npm install`, and restart.
 - Restarting on Windows: `npm start` leaves its `node` child running. Stop the node process whose command line
   contains `server.mjs` before starting again (otherwise port 8080 is in use).
 
@@ -242,6 +244,7 @@ thumbnail.
 | --- | --- |
 | `GET /api/auth` | login state (`logged-out`, `captcha`, `2fa`, `ok`, `error`) |
 | `GET /api/geo` | `{country}`: this connection's country (ISO code, or null), for the sign-in page's guess |
+| `GET /api/update[?fresh=1]` | `{version, latest, available, url}`: this server's version and the latest GitHub release (asked at most twice a day; `fresh` asks again) |
 | `POST /api/auth/login` `{email,password,country}` | start login |
 | `POST /api/auth/captcha` `{answer}` · `POST /api/auth/2fa` `{code}` | continue login |
 | `POST /api/auth/logout` | sign out |

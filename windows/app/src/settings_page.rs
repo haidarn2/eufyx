@@ -30,7 +30,7 @@ fn key_row(ui: &mut Ui, keys: &str, what: &str) {
     text(ui, Pos2::new(r.left() + 150.0, r.center().y), Align2::LEFT_CENTER, what, font(13.0), MUTED);
 }
 
-pub fn show(ui: &mut Ui, m: &mut Model, alerts: &crate::notify::Alerts) -> Option<crate::app::Nav> {
+pub fn show(ui: &mut Ui, m: &mut Model, alerts: &crate::notify::Alerts, updates: &mut crate::updates::Updater) -> Option<crate::app::Nav> {
     let mut nav = None;
     let full = ui.available_width();
     let col = full.min(720.0);
@@ -80,6 +80,7 @@ pub fn show(ui: &mut Ui, m: &mut Model, alerts: &crate::notify::Alerts) -> Optio
             icons::paint_at(ui.painter(), Icon::Info, Pos2::new(r.left() + 23.0, r.center().y), 18.0, MUTED);
             text(ui, Pos2::new(r.left() + 42.0, r.center().y), Align2::LEFT_CENTER, "eufyX for Windows", font(15.0), TEXT);
             text(ui, Pos2::new(r.right() - 16.0, r.center().y), Align2::RIGHT_CENTER, format!("Version {}", env!("CARGO_PKG_VERSION")), font(13.0), MUTED);
+            updates.settings_rows(ui, m);
         });
         c.add_space(24.0);
         let h = c.min_rect().height();

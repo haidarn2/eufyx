@@ -117,6 +117,29 @@ const section = (title, ...kids) => h("section.card-section", h("h2.section-cap"
 
 export function settingsPage() {
   const el = h("div.page-inner.settings");
+  // The server's answer about a newer release (lib/updates.mjs); null until it comes.
+  let update = null;
+  let checking = false;
+  const checkUpdate = async (fresh) => {
+    checking = true;
+    if (fresh) render();
+    update = await api(`/api/update${fresh ? "?fresh=1" : ""}`).catch((e) => ({ error: e.message }));
+    checking = false;
+    render();
+  };
+  checkUpdate(false);
+  // New web files are put in place by hand: say so, with the release.
+  const updateRow = () => {
+    const sub = checking ? "Checking…"
+      : update?.available ? `Version ${update.latest} is available: replace the server's files with the release's web zip, then restart it.`
+      : update?.error ? `Couldn't check: ${update.error}`
+      : update ? "This is the latest version." : "Checking…";
+    return h("div.info-row", h("span.toggle-ic", { html: icon("refresh") }),
+      h("span.toggle-text", h("span.toggle-title", update?.available ? "Update available" : "Updates"), h("span.toggle-sub", sub)),
+      update?.available && update.url
+        ? h("a.btn", { href: update.url, target: "_blank", rel: "noopener" }, "Open")
+        : h("button.btn", { type: "button", disabled: checking, onclick: () => checkUpdate(true) }, "Check again"));
+  };
   // What this page shows from the device list and the event channel: other "devices" notices leave it alone.
   const shownSig = () => JSON.stringify([cameras().map((c) => [c.sn, c.name]), store.pushUp, store.auth?.email]);
   let renderedSig = null;
@@ -203,7 +226,8 @@ export function settingsPage() {
 
     // About
     kids.push(section(["info", "About"],
-      h("div.info-row", h("span.toggle-ic", { html: icon("info") }), h("span.toggle-text", h("span.toggle-title", h("span.wordmark", "eufy", h("span.wordmark-x", "X")), " for the web"), h("span.toggle-sub", "A self-hosted replacement for the eufy Security app, running on your own server.")), h("span.muted", "Version 0.1.0")),
+      h("div.info-row", h("span.toggle-ic", { html: icon("info") }), h("span.toggle-text", h("span.toggle-title", h("span.wordmark", "eufy", h("span.wordmark-x", "X")), " for the web"), h("span.toggle-sub", "A self-hosted replacement for the eufy Security app, running on your own server.")), h("span.muted", `Version ${update?.version ?? "…"}`)),
+      updateRow(),
     ));
     el.replaceChildren(...kids);
   }

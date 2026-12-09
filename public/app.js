@@ -1,7 +1,7 @@
 // eufyX web — the app: sign-in, the shell (header, side rail or floating tab bar), the pages, the player, and the
 // live event channel. Talks only to the local server (REST + WebSockets).
 
-import { $, h, icon, api, wsUrl, brandMark, wordmark } from "./util.js";
+import { $, h, icon, api, wsUrl, brandMark, wordmark, toast } from "./util.js";
 import { store, notify, subscribe, loadDevices, loadThumb, isCamera } from "./state.js";
 import { route, go, back, onRoute } from "./router.js";
 import { signInView } from "./signin.js";
@@ -237,3 +237,5 @@ try {
   renderAuth({ status: "error", error: `Can't reach the eufyX server: ${e.message}` });
 }
 connectEvents();
+// A newer release: say so once (Settings has the details).
+api("/api/update").then((u) => { if (u.available) toast(`eufyX ${u.latest} is available`, { action: "Details", onAction: () => go("/settings"), timeout: 10000 }); }).catch(() => {});

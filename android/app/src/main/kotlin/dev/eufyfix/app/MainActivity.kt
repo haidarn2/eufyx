@@ -121,8 +121,16 @@ class MainActivity : ComponentActivity() {
         )
         if (savedInstanceState == null) takeIntent(intent)
         dev.eufyfix.app.push.Alerts.sync(this)
+        Updates.maybeCheck(this)
         setContent {
             EufyTheme {
+                // A new release found by the check at start: say so once (Settings has the button).
+                val update by Updates.state.collectAsStateWithLifecycle()
+                val ctx = androidx.compose.ui.platform.LocalContext.current
+                androidx.compose.runtime.LaunchedEffect((update as? Updates.State.Available)?.release?.version) {
+                    val u = update as? Updates.State.Available ?: return@LaunchedEffect
+                    android.widget.Toast.makeText(ctx, "eufyX ${u.release.version} is available: update it in Settings", android.widget.Toast.LENGTH_LONG).show()
+                }
                 var screen by remember { mutableStateOf<Screen>(Screen.Home) }
                 var tab by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf("cameras") }
                 val saved = androidx.compose.runtime.saveable.rememberSaveableStateHolder()

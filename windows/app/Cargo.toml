@@ -14,6 +14,9 @@ raw-window-handle = "0.6"
 # Already in the build through eufy-core: the app's background work (refresh, pictures, timers) runs on its own small runtime.
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros"] }
 serde_json = "1"
+# Already in the build through eufy-core: app updates (updates.rs).
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+sha2 = "0.10"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 windows = { workspace = true, features = [
     "Win32_Foundation",

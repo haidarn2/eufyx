@@ -89,12 +89,16 @@ cargo run --release -p eufy-core --bin eufy-probe -- devices   # core against th
 The user usually has `target/release/eufyx.exe` running, which locks it, and only one copy may run (a second
 launch just shows the first). Build into a scratch target dir (`CARGO_TARGET_DIR=…`), then stop the running app,
 copy the exe over, and start it again. Test hooks (env vars, see `windows/README.md`): `EUFYX_START` (open a
-screen), `EUFYX_SELFTEST` (`capture`, `ptzmore`, `lens`, `presets`, `download`, `seek`), `EUFYX_LOG=1`
+screen), `EUFYX_SELFTEST` (`capture`, `ptzmore`, `lens`, `presets`, `download`, `seek`, `update`), `EUFYX_LOG=1`
 (`%LOCALAPPDATA%\eufyX\log.txt`), `EUFYX_SAVE_DIR`, `EUFYX_IMPORT_SESSION`, `EUFYX_FPS_LOG` / `EUFYX_FPS_TEST`.
 For a signed-out run, point `APPDATA` / `LOCALAPPDATA` at a throwaway folder for that process.
 
 **Releases**: GitHub Releases on the public repo `haidarn2/eufyx`. Assets: `eufyx-<ver>-android.apk`,
-`eufyx-<ver>-windows-x64.zip` (exe + NOTICE), `eufyx-<ver>-web.zip` (git archive of the web files), `SHA256SUMS.txt`.
+`eufyx-<ver>-windows-x64.zip` (exe + NOTICE), `eufyx-<ver>-windows-x64.exe` (the same exe, for the in-app updater),
+`eufyx-<ver>-web.zip` (git archive of the web files), `SHA256SUMS.txt`. The apps update from the latest release
+(`windows/app/src/updates.rs`, `android/.../Updates.kt`, `lib/updates.mjs`): they need those asset names and every
+asset listed in `SHA256SUMS.txt`. A re-published same version reaches the native apps (a different file uploaded
+later), not the web.
 Bump the version together in `android/app/build.gradle.kts` (versionName/Code), `windows/Cargo.toml`,
 `windows/app/assets/eufyx.rc` (VERSIONINFO) and `package.json`. Build the release exe with
 `RUSTFLAGS="--remap-path-prefix=$(cygpath -w "$USERPROFILE")=~"` (Git Bash; a full rebuild): otherwise it carries the

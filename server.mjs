@@ -24,6 +24,7 @@ import { Playback } from "./lib/playback.mjs";
 import { streamContinuous, continuousRanges } from "./lib/continuous.mjs";
 import { streamUnderWay } from "./lib/underway.mjs";
 import { countryFromIp } from "./lib/geo.mjs";
+import { updateInfo } from "./lib/updates.mjs";
 import { installLensHook, applyLens, lensOf, isLensCamera, LENSES } from "./lib/lens.mjs";
 
 const ROOT = import.meta.dirname;
@@ -1101,6 +1102,7 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, publicAuth());
     }
     if (p === "/api/geo" && req.method === "GET") return json(res, 200, { country: await countryFromIp() });
+    if (p === "/api/update" && req.method === "GET") return json(res, 200, await updateInfo({ fresh: url.searchParams.get("fresh") === "1" }));
     if (p === "/api/auth/login" && req.method === "POST") return json(res, 200, await startLogin(await readJson(req)));
     if (p === "/api/auth/captcha" && req.method === "POST") {
       const { answer } = await readJson(req);

@@ -82,6 +82,7 @@ pub struct App {
     people: Option<crate::people::PeopleUi>,
     edits: crate::event_edit::EventEdits,
     downloads: crate::downloads::Downloads,
+    updates: crate::updates::Updater,
     /// Event notifications (push + toasts).
     pub alerts: crate::notify::Alerts,
     /// A notification's click waiting for the sign-in and the device list.
@@ -106,7 +107,7 @@ impl App {
         let start = std::env::var("EUFYX_START").ok().filter(|s| !s.is_empty());
         let edits = crate::event_edit::EventEdits::new(ctx);
         let alerts = crate::notify::Alerts::new(ctx, model.log_fn());
-        App { model, screen: Screen::Home, tab: Tab::Cameras, media, signin, events: crate::events::EventsUi::default(), homebase: None, camera: None, lock: None, people: None, edits, downloads: Default::default(), alerts, pending_link: None, start }
+        App { model, screen: Screen::Home, tab: Tab::Cameras, media, signin, events: crate::events::EventsUi::default(), homebase: None, camera: None, lock: None, people: None, edits, downloads: Default::default(), updates: Default::default(), alerts, pending_link: None, start }
     }
 
     pub fn in_player(&self) -> bool { matches!(self.screen, Screen::Player(..)) }
@@ -400,6 +401,7 @@ impl App {
         self.edits.show(root, &mut self.model);
         // Clip downloads asked for by an event row or a selection.
         self.downloads.show(root, &mut self.model);
+        self.updates.show(root, &mut self.model);
         // (A player keeps its own list of the day's events: the star and the row there follow too.)
         let changes = std::mem::take(&mut self.edits.changes);
         if let Screen::Player(p, _) = &mut self.screen {
@@ -450,7 +452,7 @@ impl App {
                 }
             }
             Tab::Settings => {
-                if let Some(n) = crate::settings_page::show(&mut child, &mut self.model, &self.alerts) {
+                if let Some(n) = crate::settings_page::show(&mut child, &mut self.model, &self.alerts, &mut self.updates) {
                     nav = Some(n);
                 }
             }

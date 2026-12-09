@@ -47,7 +47,11 @@ pub fn claim_single_instance() -> bool {
     unsafe {
         match CreateMutexW(None, false, w!("Local\\eufyX.single-instance")) {
             // (The handle is kept: it's the claim.)
-            Ok(_) => GetLastError() != ERROR_ALREADY_EXISTS,
+            // (Not ours: let go of the handle, or the lock would outlive the other copy; see updates.rs.)
+            Ok(h) => GetLastError() != ERROR_ALREADY_EXISTS || {
+                let _ = windows::Win32::Foundation::CloseHandle(h);
+                false
+            },
             Err(_) => true,
         }
     }

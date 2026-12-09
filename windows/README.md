@@ -102,6 +102,16 @@ the mouse wheel behave as they do in Windows browsers.
 | Minimise | Streams stop after 3 seconds minimised, and resume when the window comes back. |
 | Tray icon → Quit | The app quits. |
 
+## Updates
+
+The app looks for a new release on GitHub 20 seconds after it starts and then twice a day (Settings → About →
+"Check for updates" turns that off; "Check now" asks at once). When there is one, a note says so: **Update**
+downloads the release's `eufyx-<ver>-windows-x64.exe`, checks it against the release's `SHA256SUMS.txt`, renames
+the running exe to `eufyx.exe.old` (removed at the next start), puts the new one in its place and restarts. The new
+copy waits up to 10 s for the old one to quit. A folder the app can't write to (Program Files) fails with a
+message; download the release by hand there. The same version re-published counts as new when its exe differs and
+was uploaded after this one was written, so a build made here is never "updated" back to an older release.
+
 ## Install and run
 
 Download `eufyx-0.1.0-windows-x64.zip` from the
@@ -164,7 +174,7 @@ Environment variables for testing without touching the desktop. None of them is 
 | Variable | Effect |
 | --- | --- |
 | `EUFYX_START` | Opens a screen once the cameras are known: `grid`, `live:<serial>`, `camera:<serial>`, `lock:<serial>`, `people` or `events`. |
-| `EUFYX_SELFTEST` | Player self-tests once live plays: `capture` (a snapshot, then a 6 s recording; local files only), `ptzmore` (opens the PTZ pad and its "more" panel; reads only), `lens` (the S4's lenses in turn, 8 s each), `presets` (opens the PTZ pad at once; the log times its pictures), `download` (downloads the newest event's clip once the events are listed), `seek` (16 jumps around today's 24/7, some 0.6 s after another; reads only). |
+| `EUFYX_SELFTEST` | Player self-tests once live plays: `capture` (a snapshot, then a 6 s recording; local files only), `ptzmore` (opens the PTZ pad and its "more" panel; reads only), `lens` (the S4's lenses in turn, 8 s each), `presets` (opens the PTZ pad at once; the log times its pictures), `download` (downloads the newest event's clip once the events are listed), `seek` (16 jumps around today's 24/7, some 0.6 s after another; reads only), `update` (checks for a new release at once and installs it: this exe is replaced and restarted). |
 | `EUFYX_LOG=1` | Writes the log to `%LOCALAPPDATA%\eufyX\log.txt`. |
 | `EUFYX_SAVE_DIR=<dir>` | Saves snapshots and videos into that one folder instead of Pictures / Videos. |
 | `EUFYX_IMPORT_SESSION=<path>` | When no session is stored, takes in a plain session file (the web server's `.eufy-session.json`) once. The file is only read. |

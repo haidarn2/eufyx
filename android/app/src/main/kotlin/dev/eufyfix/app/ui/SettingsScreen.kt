@@ -29,6 +29,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -85,11 +86,51 @@ fun SettingsPage(model: AppModel) {
                     Text("eufyX for Android", color = C.text, fontSize = 15.sp, modifier = Modifier.weight(1f))
                     Text("Version $version", color = C.muted, fontSize = 13.sp)
                 }
+                Divider()
+                UpdateRows()
             }
         }
     }
 }
 
+
+/** Updates (Updates.kt): the automatic check, and what's installed, available or under way. */
+@Composable
+private fun UpdateRows() {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    var auto by remember { mutableStateOf(dev.eufyfix.app.Updates.auto(context)) }
+    val state by dev.eufyfix.app.Updates.state.collectAsStateWithLifecycle()
+    Toggle(Ic.refresh, "Check for updates", "Look for a new eufyX on GitHub when the app starts.", auto) {
+        auto = it; dev.eufyfix.app.Updates.setAuto(context, it)
+    }
+    Divider()
+    val debug = dev.eufyfix.app.Updates.debuggable(context)
+    val (line, button) = when (val s = state) {
+        dev.eufyfix.app.Updates.State.Idle -> "Not checked yet" to "Check now"
+        dev.eufyfix.app.Updates.State.Checking -> "Checking…" to null
+        dev.eufyfix.app.Updates.State.UpToDate -> "This is the latest version" to "Check again"
+        is dev.eufyfix.app.Updates.State.Available -> "Version ${s.release.version} is available" to (if (debug) "Open" else "Update")
+        is dev.eufyfix.app.Updates.State.Downloading -> "Downloading… ${(s.progress * 100).toInt()}%" to null
+        dev.eufyfix.app.Updates.State.Installing -> "Installing…" to null
+        is dev.eufyfix.app.Updates.State.Failed -> "Couldn't update: ${s.message}" to "Try again"
+    }
+    Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(line, color = if (state is dev.eufyfix.app.Updates.State.Failed) C.bad else C.muted, fontSize = 13.5.sp, modifier = Modifier.weight(1f).padding(start = 28.dp))
+        if (button != null) {
+            Text(
+                button, color = C.accent, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.clip(RoundedCornerShape(10.dp)).background(C.panel2).clickable {
+                    when {
+                        state !is dev.eufyfix.app.Updates.State.Available -> dev.eufyfix.app.Updates.check(context, asked = true)
+                        // (The debug build can't take a release APK: it's signed with another key.)
+                        debug -> context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(dev.eufyfix.app.Updates.RELEASES_PAGE)))
+                        else -> dev.eufyfix.app.Updates.install(context)
+                    }
+                }.padding(horizontal = 14.dp, vertical = 8.dp),
+            )
+        }
+    }
+}
 
 @Composable
 internal fun Section(title: String, icon: androidx.compose.ui.graphics.vector.ImageVector? = null, content: @Composable () -> Unit) {

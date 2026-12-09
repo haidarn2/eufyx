@@ -45,6 +45,7 @@ mod store;
 mod theme;
 mod timeline;
 mod tray;
+mod updates;
 mod util;
 mod video;
 mod window_style;
@@ -412,12 +413,14 @@ impl ApplicationHandler<UserEvent> for App {
 fn main() {
     let start_hidden = std::env::args().any(|a| a == "--tray");
     // One copy: a second launch shows the first one's window (unless it's Windows starting us again) and exits.
-    if !tray::claim_single_instance() {
+    // (Started by an update: wait for the old copy to quit first.)
+    if !updates::wait_for_old_copy(tray::claim_single_instance) {
         if !start_hidden {
             tray::show_other_instance();
         }
         return;
     }
+    updates::after_start();
     // Before any window: the identity toasts and the taskbar go by.
     tray::register_app_id();
     if settings::Settings::load().start_with_windows() {

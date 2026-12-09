@@ -54,6 +54,11 @@ Download `eufyx-0.1.0-android.apk` from the
 [v0.1.0 release](https://github.com/haidarn2/eufyx/releases/tag/v0.1.0) and open it on the phone (allow installs
 from that source when Android asks). Android 10 (API 29) or newer. Notifications need Google Play services.
 
+After that the app updates itself: when it starts (at most twice a day) it looks for a new release on GitHub and says
+so. Settings → About → **Update** downloads the release's APK, checks it against the release's `SHA256SUMS.txt` and
+hands it to Android's installer, which asks before installing (the first time, Android also asks to allow installs
+from eufyX). A debug build can't take a release APK (another signing key): there the button opens the releases page.
+
 ## Build and run
 
 Tooling used (installed on the dev PC): JDK 21 (Temurin), Android SDK in
