@@ -230,6 +230,9 @@ frames newer than the last one sent, paced like 24/7 playback. Details in
   played footage it's instant: ~20–75 ms to a picture. Otherwise the feed is stopped and restarted at the new
   time. Frames still in flight from the old feed are filtered out. `hold` shows one frame and stays paused;
   that's how scrub previews work. The HomeBase serves one 24/7 playback at a time, so a new one replaces the old.
+  A new play goes out at most every 1.5 s (a seek waits its turn and the latest place wins); the pause and new play
+  cancel a search still under way (the new place answers in 0.5–1.9 s), while older footage can take up to ~4.6 s
+  to start.
 - The stretch not saved yet can't be played (a 6001 there is accepted but sends nothing). Resting on an event
   inside it plays that event; elsewhere in it, live.
 - Measured with `tools/pb247-controls.cjs`: speeds hold 4.00×, 7.96× and 16.06×, and the audio feed starts

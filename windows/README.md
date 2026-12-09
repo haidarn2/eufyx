@@ -58,10 +58,13 @@ block, and the arrangement that shows the most picture wins. Pick which cameras 
 player.
 
 **Events tab.** Every camera's events, newest first, as one feed across days. Filter by camera and by what was
-detected. Delete events (favourites are hidden until the HomeBase takes them: `event_edit::FAVOURITES`). Click one to play it. Each event has a download button, and "Choose events"
-downloads a selection: each clip is read from the HomeBase again and saved as an MP4 in `Videos\eufyX`
-("<camera> event <date time>.mp4"), one at a time, carrying on in the background; a note says when they're saved
-(click it to show the file).
+detected. Click one to play it. Each event has a download button (the one playing also has delete), and "Choose
+events" picks several to download or delete (deletes ask first, at most 50 at a time; 24/7 footage is never
+deleted). Each clip is read from the HomeBase again and saved as an MP4 in `Videos\eufyX` ("<camera> event <date
+time>.mp4"), one at a time, carrying on in the background; a note says when they're saved
+(click it to show the file), and a saved event's button turns into a green check until you leave the Events tab.
+Favourites are hidden until the HomeBase takes eufy's favourite command (`event_edit::FAVOURITES`): it answers,
+changes nothing and stalls the HomeBase's event list.
 
 **Camera page.** State, connection, hardware and firmware (with a "Firmware update" row when one is pending), every
 reading the cloud reports, rename, and the camera's settings grouped as Detection · Recording · Video · Indicators ·
@@ -86,8 +89,9 @@ Notifications arrive while the app is running, including when it is hidden in th
 **Tray and startup.** A notification-area icon (Open eufyX / Quit). Only one copy runs: a second launch brings the
 first one's window forward. "Start with Windows" starts the app hidden in the tray.
 
-**Settings.** Start with sound, notifications, "Keep running in the tray when closed", "Start with Windows", sign
-out, the keyboard shortcuts and the version.
+**Settings.** Start with sound; notifications (on/off, a test notification, style, which kinds, which cameras);
+"Keep running in the tray when closed" and "Start with Windows"; sign out; the keyboard shortcuts; and About (the
+version and the update check, see Updates).
 
 **Keyboard.** Space play/pause · ← → back or forward 10 s · Shift + ← → previous or next event · arrows pan and tilt
 while the PTZ pad is open · M sound · L go live · Esc back · F5 refresh · F11 full screen. Middle-click scrolling and
@@ -187,7 +191,7 @@ Command line: `--tray` starts hidden in the tray (what "Start with Windows" uses
 
 ## Notes
 
-- Models: the HomeBase 3, eufyCam S4, eufyCam 3, eufyCam Professional and the Smart Lock C220 are tested. About 60
+- Models: the HomeBase 3, eufyCam S4, eufyCam 3, eufyCam Professional Solo and the Smart Lock C220 are tested. About 60
   more eufy cameras, doorbells and HomeBases are supported from the SDK's tables but untested (the list and what
   each gets are in [`android/README.md`](../android/README.md), Status), and a camera model in no table still gets
   live view and events. Pan/tilt cameras other than the S4 get the pad, zoom, turn speed and presets; aiming,

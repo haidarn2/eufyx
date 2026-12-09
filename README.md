@@ -12,13 +12,13 @@ sign-in, the device list, keys and push notifications, and to find the HomeBase 
 | App | What it is | Highlights |
 | --- | --- | --- |
 | **Web** (`server.mjs`, `lib/`, `public/`) | A Node server on [`@mega-yfue/eufy-sdk`](https://github.com/mega-yfue/eufy-sdk) and a browser UI. | Low-latency live view (WebCodecs), 24/7 and event playback on one timeline, S4 PTZ with "go anywhere" aiming, events feed, camera and HomeBase pages, browser notifications. |
-| **Android** (`android/`) | A native app (Kotlin, Jetpack Compose) with its own protocol core. No server needed; works at home and away. | Hardware decoding, 24/7 and event playback, S4 PTZ, live grid of up to 8 cameras, locks, People, push notifications, snapshots and clip saving, picture-in-picture. |
-| **Windows** (`windows/`) | A native app (Rust, egui + winit, Direct3D 11). One `eufyx.exe`, no runtime. Works at home and away. | GPU decoding straight into the UI's textures, 24/7 and event playback, S4 PTZ, live grid of up to 8 cameras, locks, People, Windows toast notifications, tray and start with Windows. |
+| **Android** (`android/`) | A native app (Kotlin, Jetpack Compose) with its own protocol core. No server needed; works at home and away. | Hardware decoding, 24/7 and event playback, S4 PTZ, live grid of up to 8 cameras, locks, People, push notifications, snapshots, live recording and clip downloads, picture-in-picture, camera settings. |
+| **Windows** (`windows/`) | A native app (Rust, egui + winit, Direct3D 11). One `eufyx.exe`, no runtime. Works at home and away. | GPU decoding straight into the UI's textures, 24/7 and event playback, S4 PTZ, live grid of up to 8 cameras, locks, People, snapshots, live recording and clip downloads, camera settings, Windows toast notifications, tray and start with Windows. |
 
 Common to all three: a home screen of camera cards with each camera's latest event picture; one player where
 today's right end of the timeline is live and everything left of it is the recordings; the S4's lenses (wide, PTZ,
-both, picture-in-picture) chosen at the stream; PTZ presets, zoom, tracking, linkage and calibration; and an events
-feed across days.
+both, picture-in-picture) chosen at the stream; PTZ presets, zoom, tracking, linkage and calibration; an events
+feed across days with a download button per clip; and a check for new releases.
 
 ## Downloads
 
@@ -29,7 +29,17 @@ From [GitHub Releases](https://github.com/haidarn2/eufyx/releases), release
 | --- | --- |
 | `eufyx-0.2.0-android.apk` | Android 10 or newer |
 | `eufyx-0.2.0-windows-x64.zip` | Windows 10 / 11, 64-bit |
+| `eufyx-0.2.0-windows-x64.exe` | The same Windows exe on its own (what the Windows app's updater downloads) |
 | `eufyx-0.2.0-web.zip` | The web app (needs Node; see below) |
+| `SHA256SUMS.txt` | Each file's SHA-256 (the apps' updaters check against it) |
+
+0.2.0 hides event favourites: the HomeBase doesn't take eufy's favourite command yet (it answers, changes nothing
+and stalls its event list), so the star is gone until that's solved.
+
+**Updates.** The Android and Windows apps look for a new release on GitHub when they start and twice a day, and
+install it from Settings → About → Update after checking its SHA-256 (Android asks before installing). The web app
+says when a newer release is out; replace its files with the new web zip. The Android and Windows apps can turn
+the check off.
 
 ## Install and run
 
@@ -76,9 +86,9 @@ each app's notifications follow its own sign-in.
 | --- | --- |
 | [docs/web.md](docs/web.md) | The web app: running it, how live view, PTZ and playback work on the wire, measurements, the HTTP/WebSocket API. |
 | [android/README.md](android/README.md) | The Android app: modules, build, release signing, connecting, notifications, status. |
-| [android/core/PROTOCOL.md](android/core/PROTOCOL.md) | The eufy cloud and P2P protocol as implemented in the native core, with what was verified on the hardware. |
+| [android/core/PROTOCOL.md](android/core/PROTOCOL.md) | The eufy cloud and P2P protocol as implemented in the native cores (Android, and its Windows port): LAN and remote connections, live, 24/7, events, PTZ, settings, locks, faces, push, with what was verified on the hardware. |
 | [windows/README.md](windows/README.md) | The Windows app: features, build, where it keeps things, test hooks, tray behaviour. |
-| [research/](research/) | Measurements and findings: the eufy app's features, the HomeBase's capabilities, probe results. |
+| [research/](research/) | Measurements and findings: the eufy app's features (and which of them each app has), the HomeBase's capabilities, activity zones, probe results. |
 | [tools/README.md](tools/README.md) | Diagnostic scripts for the web server (stream stats, PTZ latency, aim accuracy, 24/7 playback). |
 | [CLAUDE.md](CLAUDE.md) | For working on the repo: layout, build and test commands, hardware rules, protocol facts and gotchas. |
 

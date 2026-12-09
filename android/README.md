@@ -21,14 +21,17 @@ notification registration and settings), so it is left as is for now.
   end is live. 24/7 playback with pause/resume, scrubbing and speeds 1–16×; event clips for cameras without 24/7.
   Pinch zoom, Local / Remote / Relay badge, picture-in-picture, full screen (the header's button: only the picture;
   a tap shows the way out, Back leaves). The timeline is taller where that covers none of the picture.
-- **S4 PTZ**: pad, zoom rail, presets, the aim crosshair on the wide lens, and "Pan and tilt settings" in the player's menu (turn speed,
-  auto-tracking, bullet → PTZ linkage, calibrate, cruise, 360° look, default angle, saved views with pictures).
+- **S4 PTZ**: pad, zoom rail, presets (tap to go, hold to save), the aim crosshair on the wide lens, and "Pan and
+  tilt settings" in the player's ⋮ menu while live (turn speed, auto-tracking, bullet → PTZ linkage, calibrate,
+  cruise, 360° look, default angle, saved views with pictures).
   The lens (wide, PTZ, both, picture-in-picture) is chosen at the stream.
 - **Live grid**: up to 8 cameras at once, placed by a best-fit layout (`ui/GridLayout.kt`): each tile keeps its
   picture shape, PTZ cameras get their own block, and the arrangement showing the most picture wins.
 - **Events**: every camera's events as one feed across days, with camera, detection and person filters;
-  delete events (favourites are hidden until the HomeBase takes them: `EventActions.FAVOURITES`); download one event's clip (the button on its row) or a selection (Download), into
-  Movies/eufyX, one at a time and carrying on while you move around the app.
+  delete events. Download one event's clip (the button on its row) or a selection (Download), into Movies/eufyX, one
+  at a time and carrying on while you move around the app; a downloaded row's button turns into a green check until
+  you leave the Events tab. Favourites are hidden until the HomeBase takes them (`EventActions.FAVOURITES`, see
+  Status).
 - **Keep it**: save a snapshot (Pictures/eufyX), record live, save and share an event clip (Movies/eufyX, MP4, no
   re-encoding).
 - **Camera page**: state, connection, hardware, firmware (with a "Firmware update" row when one is pending), rename,
@@ -37,8 +40,10 @@ notification registration and settings), so it is left as is for now.
 - **Locks** (T8506): card and page with Lock, Unlock (press and hold, then confirm) and auto-lock.
 - **People**: the HomeBase's face roster (read-only); tap a person to see their events.
 - **Notifications**: eufy's event pushes, per-kind and per-camera filters, text only (the default) or with the
-  event's picture (Settings · Notification style). A tap opens the
-  event in the player, even while the HomeBase is still recording it.
+  event's picture (Settings · Notification style). A tap opens the event in the player, even while the HomeBase is
+  still recording it.
+- **Settings**: start with sound, notifications (on/off, style, which kinds, which cameras), sign out, and About
+  (the version and the update check).
 
 ## Modules
 
@@ -140,27 +145,33 @@ written is found by its file and followed until it ends (`EventPlayback.openUnde
   the main thread at card size, RGB_565, and a dual-lens picture's top half only (`BitmapRegionDecoder`).
 - Streams stop 3 s after the app goes to the background and resume when it comes back.
 
-## Status (2026-12-08)
+## Status (2026-12-09, version 0.2.0)
 
 - **Native core, checked from the PC against the real HomeBase** (`./gradlew :core:run --args=…`, see
   `core/PROTOCOL.md`, where **HW** marks what was verified on the hardware):
   - device list, identical to the Node server;
-  - P2P session in ~0.3–0.8 s;
+  - P2P session in ~0.3–0.8 s on the LAN; from anywhere through eufy's lookup servers, and on mobile data through a
+    eufy relay (~3.5 s, live and 24/7 both work);
   - S4 live: first frame ~1 s cold (0.25–0.45 s with the warm spare session), ~15 fps H.265 + AAC;
   - T8160 live, 4K;
   - events and the latest picture, identical to the Node server;
   - 24/7 ranges and paced playback (seek, hold, pause/resume, 1–16×, 2688×3040 4K keyframes);
   - event recordings, and recordings still being written;
   - camera settings and the S4's signal test (reads).
-- **Unit tests:** 73 (core 69, app 4: the grid layout).
-- **Done since the last status:** grid up to 8 cameras with the best-fit layout; notifications moved from the
-  app's own always-on connection (a foreground service holding Google's MCS link) to the phone's Play services;
-  notification taps open recordings still under way; firmware update rows on the camera and HomeBase pages;
-  eufy's product pictures and model names; locks, People, event favourites/delete; S4 lens chosen at the stream;
-  24/7 pause/resume.
-- **Still marked untested in `core/PROTOCOL.md`:** PTZ moves from the native core, night vision and settings writes
-  (including snooze and the cloud upload), and the password sign-in. Event favourite/delete and the cruise and
-  default-angle commands come from eufy's plugins and are unverified on the hardware.
+- **Unit tests:** 85 (core 76, app 9: the grid layout and the update check).
+- **Done since the last status:** updates from GitHub releases (Settings → About); event clip downloads with a
+  check on the row once saved; preset pictures decode (the HomeBase sends them in URL-safe base64); "Pan and tilt
+  settings" moved from a small button on the pad into the player's menu; a seek back from live no longer glides to
+  live and back while it starts; 24/7 seeks cancel the search under way; property tables for ~60 more eufy models;
+  event favourites hidden (0.2.0). Before that: grid up to 8 cameras, notifications through the phone's Play
+  services, notification taps open recordings still under way, firmware update rows, eufy's product pictures and
+  names, locks, People, event delete, S4 lens chosen at the stream, 24/7 pause/resume.
+- **Event favourites don't work.** eufy's favourite command (CMD_DATABASE inner 10002 on `has_lock`) gets an
+  all-zero answer from the HomeBase and changes nothing; each try stalled its event list for about a minute, and
+  during the tries the S4's 24/7 recording stopped for 20 minutes. So the star, the Favourites filter and the menu
+  row are hidden (`EventActions.FAVOURITES = false`); the code stays for when it's solved.
+- **Still marked untested in `core/PROTOCOL.md`:** night vision and settings writes (including snooze and the cloud
+  upload), event delete, the cruise and default-angle commands (from eufy's plugins), and the password sign-in.
 - **App in Direct mode on the emulator:** the cloud part works. P2P is blocked because the HomeBase answers
   from a different port than the one we sent to, and Windows Firewall has no inbound rule for the emulator
   (qemu). A phone on the same Wi-Fi isn't affected. Otherwise allow the emulator's

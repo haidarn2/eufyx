@@ -1,5 +1,7 @@
 # What the eufy Security app can do, and what to port
 
+Status columns updated 2026-12-09.
+
 Research date: 2026-12-06. Offline reading only: nothing here was sent to the eufy cloud, the HomeBase or the
 phone, and none of eufy's code was run.
 
@@ -28,7 +30,8 @@ Envelopes, as PROTOCOL.md already describes them: `1350/N {…}` = SET_PAYLOAD w
 
 ## 2. Feature inventory
 
-Status: **have** / **partial** / **missing**, for web (W) and Android (A) where they differ.
+Status: **have** / **partial** / **missing**, for web (W), Android (A) and Windows (Win) where they differ.
+"Untested" = built, but not yet tried on the hardware.
 
 ### 2.1 Live view
 
@@ -40,37 +43,37 @@ Status: **have** / **partial** / **missing**, for web (W) and Android (A) where 
 | Quick voice responses (play a recorded phrase) | lock, doorbell-type; S4 lists them | missing | 1350/6237 list, 1706 play. Low value here. |
 | Manual siren / light alarm from the live screen | S4, 8160, 8600, HB3 | **missing** | See 3.2. |
 | Spotlight on/off and brightness from live | S4, 8160, 8600 | missing | 1400 / 1401 / 15026; see 3.6. |
-| Snapshot to phone, record live to phone | all cameras | **missing** | Purely local in our apps (we already hold the frames). |
-| Stream quality picker (Auto / HD / Full HD …) | all cameras | partial | We set it once through the SDK; no UI, and it does not persist. See 3.4. |
-| Lens choice on dual cameras: both, wide, PTZ, picture-in-picture | S4 | partial | We crop on the client. eufy asks the camera for the lens/stitch mode it wants (3.3); that also shrinks the stream. |
-| PTZ: pad, zoom, presets (save / go / delete / set home / pictures) | S4 | have (W), partial (A: no delete / set-home / pictures) | |
+| Snapshot to phone, record live to phone | all cameras | have (A, Win); missing (W) | Built locally from the frames we hold: a JPEG snapshot and an MP4 of live (A: share sheet too; Win: Pictures\eufyX, Videos\eufyX). |
+| Stream quality picker (Auto / HD / Full HD …) | all cameras | have; writes untested | "Live view resolution" on the camera page: S4 `1350/2730`, 8160 `1705`, then the cloud upload (3.0) so it persists. See 3.4. |
+| Lens choice on dual cameras: both, wide, PTZ, picture-in-picture | S4 | have | Live now asks the camera for the lens or stitch mode (3.3, probes-2.md §1), as eufy does; recordings are still both lenses stacked and cropped on the client. |
+| PTZ: pad, zoom, presets (save / go / delete / set home / pictures) | S4 | have | "Go" moves with `preview`, never `goto` (it overwrites the slot). |
 | PTZ: go to a point on the wide lens (bullseye) | S4 | have | HW, with our aim correction. |
-| PTZ: auto-tracking, bullet→PTZ linkage, calibrate | S4 | have (W), **missing (A)** | Commands HW-verified on web. |
-| PTZ: turn speed | S4 | have (W), missing (A) | 1700/6015. |
-| PTZ: auto-cruise through presets, cruise schedule, "play route", 360° look-around | S4 | missing | 3.5. |
-| PTZ: return to default angle after idle | S4 | missing | 1700/6093 switch, 6094 idle time. |
+| PTZ: auto-tracking, bullet→PTZ linkage, calibrate | S4 | have | Commands HW-verified on web. |
+| PTZ: turn speed | S4 | have | 1700/6015. |
+| PTZ: auto-cruise through presets, cruise schedule, "play route", 360° look-around | S4 | partial (A, Win: auto-cruise, play the route, 360° look; untested); missing (W) | No cruise schedule. The web server has a 360° call but no button. 3.5. |
+| PTZ: return to default angle after idle | S4 | have (A, Win; untested); missing (W) | 1700/6093 switch, 6094 idle time. |
 | PTZ: panorama picture and tap-to-turn on it | S4 | missing | 1350/6103 make, 6104 control. |
 | PTZ: privacy mode (turn the lens away), block PTZ turning | S4 | missing | 1350/6091, 1350/6248. |
 | Night vision mode picker | all cameras | have | |
-| AI boxes drawn over live video | S4, 8160 (via HB3) | missing | The native player reads SEI NAL units for tracking boxes (apk). Free metadata if the stream carries it; see 4.6. |
+| AI boxes drawn over live video | S4, 8160 (via HB3) | missing | The native player reads SEI NAL units for tracking boxes (apk). Checked: the S4's SEI holds no boxes and the 8160 sends none (probes-2.md §5); see 4.6. |
 | Cross-camera tracking ("follow a person across cameras") | HB3 | missing | 1350/1065 switch, 1072 list, 1073 groups. |
-| Multi-camera live grid | all | missing | The bundles name a "multi view" home and a split-screen mode (apk; built for eufy's NVR line, unclear whether HB3 gets it). Our session-per-live design supports it. |
-| Android picture-in-picture | all | missing | Local feature. |
-| Remote viewing away from home | all | have (A, relay), missing (W) | eufy also has a WebRTC path (4.5). |
+| Multi-camera live grid | all | have (A, Win: up to 8 cameras); missing (W) | The bundles name a "multi view" home and a split-screen mode (apk; built for eufy's NVR line, unclear whether HB3 gets it). Ours is one live session per camera. |
+| Android picture-in-picture | all | have (A) | Local feature: live and playback. |
+| Remote viewing away from home | all | have (A, Win); missing (W) | Lookup servers, hole punching, else a eufy relay. eufy also has a WebRTC path (4.5). |
 | Connection details / stream statistics | — | **better than eufy** | Route, RTT graph, gaps, sessions. |
 
 ### 2.2 Playback
 
 | Feature | Devices | Ours | Notes |
 | --- | --- | --- | --- |
-| 24/7 timeline with scrub, speeds | S4 (24/7 on) | have | Ours has in-buffer seek and 16×. |
+| 24/7 timeline with scrub, speeds | S4 (24/7 on) | have | Ours has in-buffer seek, 16× and a real pause/resume (`cmd:1` / `cmd:2`, probes-2.md §3). |
 | Event clips, auto-play next | all cameras | have | |
 | Day picker / calendar | all | have | |
 | Event list with pictures, type and camera filters, recognised names | all | have | |
-| **Still pictures on the timeline while scrubbing** ("snapshot timeline") | S4 and other 24/7 cameras on HB3 | **missing** | New in eufy's player: periodic snapshots kept on the HomeBase and shown under the playhead where a seek would be slow or there is no video. See 3.8. This is our own "next idea" done with stills. |
-| Delete an event / delete a stretch of 24/7 footage | HB3 | missing | 3.9. |
-| Favourite (collect) an event | HB3 | missing | 3.9. |
-| Download a clip to the phone, share it | all | **missing** | We already fetch the clip; W has ffmpeg, A needs a muxer. |
+| **Still pictures on the timeline while scrubbing** ("snapshot timeline") | S4 and other 24/7 cameras on HB3 | **missing** | New in eufy's player: periodic snapshots kept on the HomeBase and shown under the playhead where a seek would be slow or there is no video. See 3.8. This is our own "next idea" done with stills. The list query is refused on this HomeBase firmware (probes-2.md §2). |
+| Delete an event / delete a stretch of 24/7 footage | HB3 | partial (A, Win: delete events after a confirm, untested); missing (W) | 3.9. Deleting 24/7 footage is not built. |
+| Favourite (collect) an event | HB3 | built but hidden (A, Win); missing (W) | 3.9. The HomeBase doesn't take the command: a zero reply, nothing changes, its event list stalls (CLAUDE.md "Still open"). Hidden behind `EventActions.FAVOURITES` / `event_edit::FAVOURITES` = false. |
+| Download a clip to the phone, share it | all | have | W: an MP4 from the server (ffmpeg); A: MP4 in Movies/eufyX, then the share sheet; Win: MP4 in Videos\eufyX, several at a time. |
 | Export footage to a USB drive on the HomeBase | HB3 | missing | 1350/8002. Niche. |
 | Event levels / grouped events ("event_record_info") | HB3 | missing | inner 10072; refused here (-6006), per README. |
 | Daily security report, highlights, "smart search" | HB3 with AI features / NVR | missing | 1306 inner 10066 on `daily_security_report_info`; most of this needs the AI add-on. Skip. |
@@ -81,59 +84,62 @@ Status: **have** / **partial** / **missing**, for web (W) and Android (A) where 
 
 | Feature | Devices | Ours | Notes |
 | --- | --- | --- | --- |
-| Push notifications without Play Services | all | have (A), n/a (W: events over WebSocket) | |
+| Push notifications without Play Services | all | have, built differently | A: through the phone's Play services after all (a Firebase installation in eufy's project; no connection of our own). Win: its own push connection, in the tray. W: browser notifications while a page is open (events over WebSocket). |
 | Types: motion, person, stranger, named person, pet, vehicle, sound, crying, package, doorbell ring, alarm | all | have | Codes 3101–3112, 3301–3308 in the SDK; eufy's bundles add dog-specific and "AI core" types (child near danger zone, stranger near vehicle/package, loitering) that need the AI add-on. |
-| Picture in the notification | all | have | |
-| Per-type and per-camera muting | all | have (local filter) | eufy does it on the device (3.7), which also saves battery and data. |
-| Snooze notifications for N minutes | all cameras, HB3 | missing | 1271; 3.7. |
-| Notification style: text / with thumbnail / text first then thumbnail | cameras | missing | 1700/6020 (8600), param 1289. |
-| Notification interval (don't repeat within N s) | cameras | missing | 1250 + 9270. |
+| Picture in the notification | all | have (A, Win); missing (W: text only) | A and Win: a setting, text only or with the picture (Win defaults to the picture, A to text). |
+| Per-type and per-camera muting | all | have (local filter); A, Win also on the device | eufy does it on the device (3.7), which also saves battery and data. A and Win now write it too: the S4's per-type switches (6027 bits) and the Garage camera's one switch, on the camera page (untested). |
+| Snooze notifications for N minutes | all cameras, HB3 | have (A, Win; untested); missing (W) | 1271; 3.7. 15 min to 12 h, for S4, 8160 and 8600, on the camera page and the home card. |
+| Notification style: text / with thumbnail / text first then thumbnail | cameras | missing on the device | 1700/6020 (8600), param 1289. Built differently: A and Win pick text or picture in the app (row above). |
+| Notification interval (don't repeat within N s) | cameras | partial (A, Win; untested); missing (W) | 1250 + 9270. Only the retrigger interval (1250) is on the camera page; 9270 is not sent. |
 | Do-not-disturb schedule | HB3 chime, lock | missing | 1350/6495. |
-| Lock events (who unlocked, how), low battery, tamper | lock | partial (push parsed; no lock UI) | |
+| Lock events (who unlocked, how), low battery, tamper | lock | partial | Push parsed. A and Win have a lock page; on A a lock push shows on it at once. W lists the lock only. |
 | Alarm events and cancel from the notification | HB3 | missing | 1350/61212. |
 
 ### 2.4 Per-device settings
 
-We show most of these read-only on the camera page ("Readings and settings", "All info"); writing them is
-missing unless noted. Commands are in 3.6.
+We show most of these read-only on the camera page ("Readings and settings", "All info"). Android and Windows
+now also have a settings section on the camera page (Detection, Recording, Video, Indicators, Notifications) for
+the S4, 8160 and 8600: each change waits for the HomeBase's answer, then goes into eufy's cloud copy (3.0). These
+writes are untested on the hardware. The web page changes live resolution and timed snapshots, and motion
+detection from the home card. Writing is missing unless noted. Commands are in 3.6.
 
 | Setting group | S4 | 8160 | 8600 | lock | Ours |
 | --- | --- | --- | --- | --- | --- |
-| Camera on/off | yes | yes (1035, HW) | yes | — | have for 8160-type; S4 untested |
+| Camera on/off | yes | yes (1035, HW) | yes | — | have for 8160-type; S4 untested (A, Win send `1350/6250`) |
 | Rename | yes | yes | yes | yes | have |
-| Motion detection on/off, sensitivity, test mode | yes | yes | yes | yes | missing |
-| Detection types (person / vehicle / pet / all motion) | yes | yes | yes | yes | missing |
-| Activity zones, privacy zones | yes (per lens) | yes | yes | — | missing |
+| Motion detection on/off, sensitivity, test mode | yes | yes | yes | yes | A, Win: on/off and sensitivity; W: on/off only; test mode missing |
+| Detection types (person / vehicle / pet / all motion) | yes | yes | yes | yes | have (A, Win); missing (W) |
+| Activity zones, privacy zones | yes (per lens) | yes | yes | — | missing (plan in activity-zones.md) |
 | Sound detection (on/off, type, sensitivity, turn towards sound) | yes | — | — | — | missing |
-| Recording: clip length, retrigger interval, end clip early, pre-record, event timing | yes | yes | yes | partial | missing |
+| Recording: clip length, retrigger interval, end clip early, pre-record, event timing | yes | yes | yes | partial | A, Win: all but event timing (pre-record on S4 and 8160); missing (W) |
 | Recording quality | yes | yes | yes | — | read-only (param 1286 known) |
-| 24/7 recording: on/off, mode, schedule | yes | (plugin lists it) | (plugin lists it) | — | read-only (3103) |
-| Audio: microphone, speaker, volume, audio recording | yes | yes | yes | yes | missing |
+| 24/7 recording: on/off, mode, schedule | yes | (plugin lists it) | (plugin lists it) | — | A, Win: on/off (S4); mode and schedule read-only (3103); W: read-only |
+| Audio: microphone, speaker, volume, audio recording | yes | yes | yes | yes | A, Win: audio recording only; missing (W) |
 | Picture: HDR, WDR, mirror/rotate, flicker, image effect, AI image enhancement, watermark | yes | part | part | part | missing |
 | Night vision extras: colour night vision, fill-light mode, track light, optimisation | yes | part | part | yes | mode picker only |
 | Lights: spotlight, brightness, colour temperature, schedules, motion-activated light, ambient light | yes | spotlight | spotlight | — | missing |
-| Status LED | yes | — | yes | — | missing |
+| Status LED | yes | — | yes | — | have (A, Win); missing (W) |
 | Power: working mode, power source, charge mode, solar panel history | yes | yes | yes | saving mode | read-only |
 | Anti-theft detection | yes | — | — | — | missing |
-| Wi-Fi: scan, change network, MultiBridge on/off and mode, band mode, signal test | yes | MultiBridge | — | — | read-only (SSID, RSSI, IP) |
-| Periodic snapshot (timeline stills), time-lapse | yes | — | — | — | missing |
-| Restart, factory reset, firmware update, silent OTA | yes | yes | yes | yes | missing |
-| Lock: lock/unlock, users, passcodes, fingerprints, face, palm vein, NFC, auto-lock, sounds, rain mode, calibrate | — | — | — | yes | **missing** (lock is only listed) |
+| Wi-Fi: scan, change network, MultiBridge on/off and mode, band mode, signal test | yes | MultiBridge | — | — | read-only (SSID, RSSI, IP); A, Win: signal test on the S4 (1405) |
+| Periodic snapshot (timeline stills), time-lapse | yes | — | — | — | "Timed snapshots" on/off and interval (S4, all three); time-lapse missing |
+| Restart, factory reset, firmware update, silent OTA | yes | yes | yes | yes | missing; a read-only "Firmware update" row (all three) |
+| Lock: lock/unlock, users, passcodes, fingerprints, face, palm vein, NFC, auto-lock, sounds, rain mode, calibrate | — | — | — | yes | A, Win: lock/unlock with state, auto-lock; the rest missing; W: lock only listed |
 
 ### 2.5 HomeBase and storage
 
 | Feature | Ours | Notes |
 | --- | --- | --- |
-| Storage sizes and health | have (read-only, 1307/11001) | |
+| Storage sizes and health | have (A, Win: read-only, 1307/11001); missing (W) | On the HomeBase page. |
 | Connection, sessions, hardware and cloud facts | have | Beyond what eufy shows. |
 | Format / clear / repair storage, RAID, hot spare, disk work mode | missing, **keep it that way** | 11003/11004/11021… are destructive; memory note already forbids them. |
 | Where recordings live (album storage path) | missing | 1307/11024, read-only; useful for our playback path logic. |
 | Recording to NAS / RTSP (enable, record type, test, credentials) | missing | 1350/1310 family, 1145/1146. RTSP hurt the S4 before; leave. |
-| Familiar faces: list, add, rename, merge, delete; strangers list; face recognition on/off | partial (names read from the DB) | 3.10. |
+| Familiar faces: list, add, rename, merge, delete; strangers list; face recognition on/off | partial (A, Win: People page; W: names on events) | 3.10. Built differently: 1194/1195 aren't answered here (probes-2.md §7), so the People page reads the face tables in the event database. Read-only: named people and unnamed faces with pictures, and an event filter per person. No edits. |
 | Alarm tone, volume, duration; alarm sound test | missing | 1281, 1235, 1280, 1350/1878 play, 1877 stop. |
 | Paired device list, add/remove a camera, move a camera to another HomeBase | missing | Pairing flows: skip. |
-| Time zone, time format | missing | 1215, 1253. |
-| Restart HomeBase, firmware update | missing | 1034; 1350/9264 result. |
+| Time zone, time format | read-only | 1215, 1253. The zone is shown on the HomeBase page and used for days. |
+| Restart HomeBase, firmware update | missing | 1034; 1350/9264 result. A read-only "Firmware update" row on the HomeBase page (all three). |
 | HomeKit, Alexa snapshot switches | missing | Skip unless wanted. |
 | AI add-on ("AI card") features, keypad codes, migration | missing | No such hardware here. Skip. |
 
@@ -141,7 +147,7 @@ missing unless noted. Commands are in 3.6.
 
 | Feature | Ours | Notes |
 | --- | --- | --- |
-| Current mode (Home / Away / Disarmed / Schedule / Geofence / custom 1–3) | read-only on the HomeBase page | param 1224. |
+| Current mode (Home / Away / Disarmed / Schedule / Geofence / custom 1–3) | read-only on the HomeBase page (all three) | param 1224. |
 | Switch mode | **missing** | SDK `arming.mode` write (param 1224); plugin `arming_selected_mode` = 1350/15200. |
 | Per-mode actions for each camera (record / notify / camera alarm / HomeBase alarm) | missing | 1255 (all actions), 1256 (custom mode). |
 | Schedule | missing | 1254 (JSON schedule). |
@@ -153,7 +159,7 @@ missing unless noted. Commands are in 3.6.
 
 | Feature | Ours | Notes |
 | --- | --- | --- |
-| Sign in (captcha, 2FA), sign out, session kept | have | |
+| Sign in (captcha, 2FA), sign out, session kept | have | Password sign-in in the native cores (A, Win) is untested on the hardware. |
 | Share devices with family (invite, accept, guest/admin roles, remove) | missing | Cloud only: `app/devicerelation/device_invite`, `get_invites`, `confirm_invite`, `ignore_invite`, `update_share`, `clear_share`, `promote_guest`. |
 | Homes / rooms | missing | `app/house/list`, `info`. |
 | Login history | missing | `passport/get_login_records`. |
@@ -431,31 +437,31 @@ Android.
 
 | # | What | Effort | Why |
 | --- | --- | --- | --- |
-| P1 | Single-lens / stitch-mode live for the S4 (4.1) | S to probe, M to wire into both lens menus | Direct hit on the project's main goal: fewer stalls on the weakest link. |
-| P2 | Settings that persist: add the cloud param upload after P2P writes (3.0), then use 2730 for S4 quality (3.4) | M | Removes a standing gotcha and the dependence on the eufy app; prerequisite for every setting below. |
-| P3 | Android: auto-tracking, linkage, calibrate, turn speed, preset delete / set home / pictures | S–M | Already HW-verified on web; the phone is where PTZ gets used. |
+| P1 | Single-lens / stitch-mode live for the S4 (4.1) (done: W, A, Win) | S to probe, M to wire into both lens menus | Direct hit on the project's main goal: fewer stalls on the weakest link. |
+| P2 | Settings that persist: add the cloud param upload after P2P writes (3.0), then use 2730 for S4 quality (3.4) (done: W, A, Win; writes untested) | M | Removes a standing gotcha and the dependence on the eufy app; prerequisite for every setting below. |
+| P3 | Android: auto-tracking, linkage, calibrate, turn speed, preset delete / set home / pictures (done: A, Win) | S–M | Already HW-verified on web; the phone is where PTZ gets used. |
 | P4 | Two-way talk | M (Android), M (web: `getUserMedia` + AAC encode on the server) | The biggest everyday feature we lack; the SDK already frames and paces it. |
-| P5 | Save snapshot / save or share a clip / record live to the phone | M (Android needs `MediaMuxer`; web can reuse the MP4 route) | Local work, no protocol risk. |
-| P6 | Snapshot timeline stills (3.8, 4.3) | S to probe the table, M–L to build with cache | Makes scrubbing feel instant; fits the timeline we have. |
+| P5 | Save snapshot / save or share a clip / record live to the phone (done: A, Win; W: clip download only) | M (Android needs `MediaMuxer`; web can reuse the MP4 route) | Local work, no protocol risk. |
+| P6 | Snapshot timeline stills (3.8, 4.3) (blocked: the HomeBase refuses the list query, probes-2.md §2; the "Timed snapshots" setting is in all three) | S to probe the table, M–L to build with cache | Makes scrubbing feel instant; fits the timeline we have. |
 | P7 | Siren / light alarm button and stop (3.2), spotlight toggle and brightness | M | Core "security" actions; needs supervised tests because it is loud. |
 | P8 | Arming mode switch (Home / Away / Disarmed / Schedule) on the home screen | S–M | One param through the SDK path; high daily value. |
-| P9 | Notification snooze and device-side per-type switches (3.7) | M | Fewer wake-ups and less noise than filtering on the phone. |
-| P10 | Core camera settings page: detection on/off, types, sensitivity, clip length, retrigger, pre-record, LED, audio recording, 24/7 switch | L | Mostly one small payload each once P2 exists. Zones (drawing UI) are a further L. |
-| P11 | Event delete and favourite (3.9) | S–M | Simple DB commands; delete needs a confirm. |
-| P12 | Lock: lock/unlock with state, then auto-lock | M | SDK has it; two locks sit unused in our apps. Users/fingerprints: skip. |
+| P9 | Notification snooze and device-side per-type switches (3.7) (done: A, Win; untested) | M | Fewer wake-ups and less noise than filtering on the phone. |
+| P10 | Core camera settings page: detection on/off, types, sensitivity, clip length, retrigger, pre-record, LED, audio recording, 24/7 switch (done: A, Win; untested. W: motion on/off, live resolution, timed snapshots) | L | Mostly one small payload each once P2 exists. Zones (drawing UI) are a further L. |
+| P11 | Event delete and favourite (3.9) (delete done: A, Win, untested; favourite built but hidden: the HomeBase doesn't take it) | S–M | Simple DB commands; delete needs a confirm. |
+| P12 | Lock: lock/unlock with state, then auto-lock (done: A, Win) | M | SDK has it; two locks sit unused in our apps. Users/fingerprints: skip. |
 
 ### Improve (things we have, using what eufy does)
 
 | # | What | Effort |
 | --- | --- | --- |
-| I1 | Try `cmd:5` in-place seek and pause/resume with repeated fields on 24/7 (4.4) | S (probe), M if it works |
-| I2 | Scan live frames for SEI and, if present, draw tracking boxes (4.6) | S (probe), M (overlay) |
-| I3 | Send `1350/1427` after the first frame and compare start/stall numbers (4.7) | S |
-| I4 | Use pushed range updates instead of polling (4.8) | S |
-| I5 | S4 PTZ extras: cruise, 360° look, default angle (3.5) | M |
-| I6 | Faces: show the familiar and stranger lists with pictures; rename (3.10) | M |
-| I7 | Multi-camera live grid and Android picture-in-picture | M–L |
-| I8 | Wi-Fi tools for the S4: scan, signal test, channel busy-ness (read-only ones in 3.6) on the camera page | S–M |
+| I1 | Try `cmd:5` in-place seek and pause/resume with repeated fields on 24/7 (4.4) (done: pause/resume in W, A, Win; `cmd:5` is ignored on 24/7, probes-2.md §3) | S (probe), M if it works |
+| I2 | Scan live frames for SEI and, if present, draw tracking boxes (4.6) (probed: no boxes in the SEI, probes-2.md §5) | S (probe), M (overlay) |
+| I3 | Send `1350/1427` after the first frame and compare start/stall numbers (4.7) (probed: no measurable effect, probes-2.md §6; not sent by the apps) | S |
+| I4 | Use pushed range updates instead of polling (4.8) (probed: the HomeBase sends none unasked, probes-2.md §4; keep polling) | S |
+| I5 | S4 PTZ extras: cruise, 360° look, default angle (3.5) (done: A, Win; untested) | M |
+| I6 | Faces: show the familiar and stranger lists with pictures; rename (3.10) (lists with pictures done: A, Win, read-only; no rename) | M |
+| I7 | Multi-camera live grid and Android picture-in-picture (done: grid A, Win; picture-in-picture A) | M–L |
+| I8 | Wi-Fi tools for the S4: scan, signal test, channel busy-ness (read-only ones in 3.6) on the camera page (signal test done: A, Win; channel busy-ness unsupported, probes-2.md §8; scan not sent) | S–M |
 
 ### Skip
 
@@ -474,12 +480,14 @@ Android.
 ## 6. Open questions to settle with short, supervised probes
 
 1. S4 live with a one-entry `chn_list` (which `sensor` values = bullet / PTZ; does `stitch_mode` change the
-   layout) — read-only apart from starting a stream.
-2. `upload_devs_params` body, then one harmless round trip (e.g. write the current value back).
-3. `snapshot_pic_info` query shape (inner 10066) and whether the S4 already has stills (param 6453).
-4. 6001 `cmd:5` and `cmd:1`/`cmd:2` on a running 24/7 feed.
-5. Which alarm branch (1202 vs 15023) this firmware accepts — loud, user present.
-6. SEI presence in S4 / 8160 live frames.
+   layout) — read-only apart from starting a stream. (Answered: probes-2.md §1.)
+2. `upload_devs_params` body, then one harmless round trip (e.g. write the current value back). (The apps now send
+   it after each setting write; not yet tried on the hardware.)
+3. `snapshot_pic_info` query shape (inner 10066) and whether the S4 already has stills (param 6453). (Answered:
+   probes-2.md §2.)
+4. 6001 `cmd:5` and `cmd:1`/`cmd:2` on a running 24/7 feed. (Answered: probes-2.md §3.)
+5. Which alarm branch (1202 vs 15023) this firmware accepts — loud, user present. (Still open.)
+6. SEI presence in S4 / 8160 live frames. (Answered: probes-2.md §5.)
 
 ## 7. Where the working files are
 

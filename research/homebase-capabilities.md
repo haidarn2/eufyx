@@ -6,7 +6,7 @@ live start/stop, 24/7 play/stop, event list / picture / clip reads, a gentle TCP
 no footage or picture was written to disk.
 
 The probe code is `android/core/src/main/kotlin/dev/eufyfix/core/tools/Research.kt` (`probe research <what> …`, hooked
-into `Probe.kt` with one line). It is not committed. Nothing else in `core`/`app` was edited.
+into `Probe.kt` with one line). It was committed later; at the time nothing else in `core`/`app` was edited.
 
 **M** = measured here. **G** = a guess or an inference that was not tested directly.
 
@@ -400,7 +400,7 @@ another port, and take any 10/100 device out of the path. Then power-cycle the H
 ## Left in place
 
 - `android/core/src/main/kotlin/dev/eufyfix/core/tools/Research.kt` and the `"research"` line in `Probe.kt`
-  (uncommitted). Run with `./gradlew :core:run -PprobeJava=<jdk25 java.exe> --args="research <what> …"`; subcommands:
+  (committed since). Run with `./gradlew :core:run -PprobeJava=<jdk25 java.exe> --args="research <what> …"`; subcommands:
   `rawlookup`, `rawfast`, `handshake`, `sessions`, `live-cold`, `live-warm`, `live-var`, `live-multi`, `live-shared`,
   `live-l1`, `images`, `evlist`, `evraw`, `clip`, `evstream`, `c247`, `ranges`, `pick`.
 - Known flaw in it: `evlist`'s chunk counters always print 0 (the byte totals in its `par=` mode are right).
@@ -410,12 +410,17 @@ another port, and take any 10/100 device out of the path. Then power-cycle the H
 
 ## Implemented in `android/core` (2026-12-06, later the same day)
 
-Items 1–4, 6 (timeout + retry), 8 (cipher key) and 10 (subnet broadcast lookup) above are now in the core, each
-with its fallback; see the hand-back summary / `git diff android/core` for the functions. Measured after the change:
+Items 1–4, 6 (timeout + retry), 8 (cipher key) and 11 (subnet broadcast lookup) above are now in the core, each
+with its fallback, and the Windows core (a port) has the same. Measured after the change:
 level-2 key at 147–199 ms after creating a session (was 431–482 ms), S4 cold live first keyframe at 399–469 ms
 (was 664–685 ms), a day list in 6–19 KiB and 100–390 ms, a 20 s clip's `onEnd` at 0.79–0.96 s (was 2.6–3.1 s),
 the next clip's first frame 0.5 s after backing out of one. Not done: live on the control session (item 5),
 picture batching (7), clip prefetch (9).
+
+Since then (to 2026-12-09): one session per camera (10) is how the live grids of up to 8 cameras work; event pictures
+are kept on disk (part of 7); the 24/7 no-answer limit is 8 s, and a seek pauses and plays elsewhere on the same
+connection, which cancels the search under way (12; CLAUDE.md, 24/7). The cipher keys and each HomeBase's DSK key are
+kept between runs (8), encrypted.
 
 Also added, **never sent in any test**: after a setting write the station confirms, the param is uploaded to eufy's
 cloud (`POST security-app…/v3/app/upload_devs_params {device_sn, station_sn, params:[{param_type, param_value}]}`,

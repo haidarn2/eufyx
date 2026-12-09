@@ -7,6 +7,9 @@ S4 T8172 on channel 6, T8160 battery cameras). SDK line numbers refer to
 Legend: **HW** = verified on the hardware, **x-check** = result compared with the Node server, **untested** = built,
 not run (writes/moves are not executed by rule).
 
+The Windows core (`windows/core`, Rust) is a port of this one and speaks the same wire; each `.rs` file names the
+Kotlin file it ports. Where they differ (push), it's said below.
+
 ## Cloud (Cloud.kt, Session.kt, Devices.kt, Properties.kt)
 
 - **Session** (`EufySession`): the SDK's persisted fields (`persist`, ~2608): userId, accountUserId, authToken, geoKey,
@@ -66,8 +69,12 @@ not run (writes/moves are not executed by rule).
   fetch).
   - Firewall/NAT: because the first answer comes from a different port than the one we sent to, a port-restricted
     stateful filter drops it. Reproduced on this PC: a JDK without a Windows-firewall inbound rule never sees an
-    answer; a JDK with one connects at once. The SDK's cloud lookup/relay path (not ported) is what works through
+    answer; a JDK with one connects at once. The cloud lookup and relay path (next section) is what works through
     such NATs. A phone on the same Wi-Fi is not affected.
+  - **LAN shortcut** (research/homebase-capabilities.md §1): the station answers CHECK_CAM with ~270 ms of NAT
+    punching before its CAM_ID; on the LAN, answering its lookup reply with P2P_RDY (`F1 42` body = CHECK_CAM's)
+    opens the session at once. The station sends no CAM_ID then: the session counts as connected and is confirmed by
+    the first ACK or DATA, else CHECK_CAM as before. **HW**: the first command answered ~250 ms sooner.
 - **DATA framing** (`buildCommandHeader` 16353, `buildRawCommandPayload` 16421): `[D1 dataType][seq u16 BE]"XZYH"
   [cmd u16 LE]` + `[len u16 LE][00 00][magic 2][channel][signCode][streamId][00]` + data. Inbound frames have a
   16-byte header `"XZYH"[cmd][len u32][version][?][channel][signCode][type][?]` (`parseDataFrameHeader` 16440).
@@ -94,6 +101,26 @@ not run (writes/moves are not executed by rule).
   `DirectBackend.warmUp()` opens both ahead of time.
 - Also ported: the station table query after level 2 (`STATION_TABLE_QUERY`, 23377), the CMD_GET_DEVICE_PING
   (1152) reply, END on close.
+
+## From anywhere (P2PSession.kt, P2PWire.kt, DirectBackend.cloudLookup)
+
+- **What it needs**: the station's DSK key (cloud `devicerelation/get_dsk_keys`, SDK `getDskKeys`) and its lookup
+  servers, decoded from the device record's `app_conn` (else `p2p_conn`; SDK `decodeP2PCloudIPs`), port 32100. Both
+  are kept between runs (Android: Keystore-encrypted; Windows: DPAPI, `remote-keys.bin`) with the cloud cipher keys,
+  so a cold start away from home doesn't wait on the cloud; a kept DSK key is used until it expires and refreshed in
+  the background once 12 h old. Without one, a connect waits at most 3 s for the cloud, then goes LAN-only.
+- **Lookup**: LOOKUP_WITH_KEY `F1 26` (our DID, our own outbound address, `02 05 01 05`, the DSK key) to every
+  lookup server, or LOOKUP_WITH_KEY2 / ListReq_DSK `F1 6A` (DID, DSK key) when our address isn't known; repeated
+  until answered. The servers accept (P2P_REQ_ACK result 0) and answer the station's public address (`F1 40`), and
+  both sides punch through their NATs with CHECK_CAM. The cloud path starts a moment after the LAN one, so at home
+  the LAN wins; off Wi-Fi there's no LAN head start.
+- **Relay**: if no direct path 2.5 s after the servers accepted (0.8 s on mobile data), a eufy relay is tried while
+  the punch keeps going, and whichever connects first wins: the relay list (ListReq_DSK), RLY_HELLO `F1 70` → `F1 71`,
+  RLY_PORT `F1 72` → `F1 73`, RLY_REQ `F1 80` → `F1 81`, then RLY_TO `F1 82` / RLY_PKT `F1 83` and RLY_RDY `F1 84`. A
+  handshake stuck at a step starts over with another relay.
+- The session reports its path (LAN, direct, relay): the players' Local / Remote / Relay badge.
+- **HW**: on mobile data (an IPv6-only carrier with 464XLAT) the punch never connects and the relay does, 0.3 s
+  after it starts (~3.5 s in all); live (first frame 0.76 s, ~14 fps) and 24/7 playback work through it.
 
 ## Live (LiveStream.kt, Media.kt)
 
@@ -161,6 +188,12 @@ not run (writes/moves are not executed by rule).
   speed/audio change; gate stale frames after a restart; 45 s / 80 MB history for instant backward seeks; `seek(t,
   hold)` flushes the sink and shows one frame when holding; no audio off 1×; one playback per station (a new one
   ends the old with an error). The sink gets recorded epoch-ms stamps, in real time × speed.
+- Seeks: at most one play every 1.5 s (a seek waits its turn, the latest place wins); a far seek pauses and plays
+  elsewhere on the same connection, which cancels the search under way. The places a seek left are kept (6 places,
+  24 MB) so going back is instant. Older footage takes 0.6–4.6 s to start, so a play unanswered for 8 s (12 s with
+  "no footage") counts as stuck and the player reopens it on a fresh connection; a play on a fresh connection right
+  after giving one up never answers, so it isn't tried sooner. **HW** 2026-12-08 (`research p2 pb`): the new place
+  answered 8 of 8 times in 0.5–1.9 s; a fresh connection's play right after a given-up one 0 of 3, even 3 s later.
 - **HW**: paced 0.99× / 3.99× / 15.7× (speeds 1/4/16), in-buffer seek, far seek + hold (one frame), resume;
   pause/resume (2026-12-06): first frame 27–33 ms after `cmd:2`, after 3 s and 20 s pauses; far seek (`cmd:1`, 300 ms,
   `cmd:0`) landed in 0.4–2.8 s;
@@ -178,9 +211,22 @@ not run (writes/moves are not executed by rule).
 ## Commands (Control.kt)
 
 - PTZ: move 1700/6030 `{cmd_type:1, rotate_type, zoom:1}`; zoom 1350/6203 `{x,y,w,h:0, offset:false, orgZoom:0,
-  dstZoom}`; preview 1700/6035 `{value}`; home = preset list (1700/6034 `{value:0}` → `{points}`, **HW** read) then
-  preview of the `isdefault` slot; aim 1350/6475 `{func:1,id:0,x,y,w:0,h:0,camera_id:0}` with server.mjs's
-  `correctAim`. Preset goto/save (6032) deliberately absent. Moves: **untested**.
+  dstZoom}`; preview 1700/6035 `{value}` (then the zoom the preset was saved with); home = preset list (1700/6034
+  `{value:0}` → `{points}`, **HW** read) then preview of the `isdefault` slot; aim 1350/6475
+  `{func:1,id:0,x,y,w:0,h:0,camera_id:0}` with server.mjs's `correctAim`. **HW** (used in the apps).
+- Presets: 6032 is "goto" on other cameras but on the S4 it stores the slot, so it is only ever sent as an explicit
+  save from the user's long press (6097 picture first, then 6032). Delete 1700/6033 `{value}`; make home 1350/6242
+  `{index, settingstate:0}`. Preset picture: 1700/6097 `{value}` answered by a notify `{data, index}` where `data` is
+  a JPEG in **URL-safe** base64 (`_9j_4AAQ…`: decode leniently, both alphabets). **HW**.
+- PTZ extras (server.mjs / SDK `PTZ_CMD`, HW-verified on the web): turn speed 1700/6015 `{value: 1|3|5}`;
+  auto-tracking 1700/6016 `{value}`; bullet→PTZ linkage 1350/6474 `{enable}` (neither reported back);
+  calibrate 1350/6251 `{res:0}`, done when the 1351 notify's `error_info` is -503 (up to a minute). From eufy's
+  plugins, **untested**: auto-cruise 1700/6031 `{value}`; play the route once 1700/6038 `{curise_type:9}` (eufy's
+  spelling); 360° look 6038 `{curise_type:10}`; return to the default angle 1700/6093 `{value}` and its idle time
+  6094 `{value: seconds}` (the T8172 plugin registers no parser for these, so they may do nothing on the S4).
+- On/off (`enabled`): 1350/6250 `{switch: 0 on | 1 off}` (S4, APP_PRIVACY) or the direct binary 1035 frame, 0 on |
+  1 off (battery cameras). Rename: SET_DEVICE_NAME 1217, the 261-byte body at signCode 8 on channel 255; the
+  HomeBase passes the name on to the cloud.
 - `setProperty("nightVision", 0|1|2)`: 1350/1277 `{channel, night_sion}` on envelope channel 0, mValue3 0 (SDK
   `nightVision.write`, ~6336), or 1013 int pair when the camera reports 2002. Other names throw. **untested**.
 - Station param table (StationTable.kt): the `1103` frame on channel 255 every session gets after the level-2 key
@@ -202,12 +248,65 @@ not run (writes/moves are not executed by rule).
 - Wi-Fi signal test (S4): bare 1405 on the camera channel → `1351 {cmd:1405, payload:{value}}` at once and again
   ~11 s later (the measurement). **HW**.
 - `snapshot()` returns null: the SDK makes one by decoding a live keyframe with ffmpeg, which a pure JVM module
-  can't; the app can take a live keyframe and decode it with MediaCodec.
+  can't. The apps save the picture they're showing instead.
+
+## HomeBase page (StationInfo.kt)
+
+- Storage: 1350 envelope `{cmd: 1307 APP_CMD_DISHMRG_NOTIFY, payload: {cmd: 11001 APP_CMD_DISKINFO, version: 0,
+  mChannel: 255}}` (the HomeBase 3 plugin's `get_storage_info` v2), answered by a notify whose `body` holds
+  `emmc_info` / `hdd_info` / `move_disk_info`. **HW** read. Never the storage writes (11003, 11004, 11021).
+- The cloud record and params, with secrets (`p2p_conn`, `app_conn`, members, …) left out.
+
+## Event edits (EventEdits.kt)
+
+- Delete (`HbDeleteEventParser`): 1350 with cmd 10001 (APP_CMD_EVNETS_DELETE), `payload: {payload: [...], table:
+  "history_record_info"}`, each entry naming the row both ways `{id, record_id}` (the script passes the app's list
+  through, so the shape isn't known from it). The day is read again afterwards. Only from the user's delete.
+  **untested**. 24/7 footage is never deleted.
+- Favourite (`EventVideoToFavoritesParser`): CMD_DATABASE 1306 inner 10002 (PLAYBACK_COLLECTION), `payload:
+  [{data: [{field: "has_lock", val: "1" | "0"}], id: <record_id>}]`. **HW: doesn't work.** The HomeBase answers
+  with a 132-byte all-zero 1350 frame, changes nothing and stalls its database reads for ~1 min; during the tries
+  (2026-12-08) the S4's 24/7 recording also stopped for 20 minutes. Tried: level 1 and level 2, channel 255 and the
+  camera's, with and without `transaction`, the id as a number and as text. Hidden in the apps
+  (`EventActions.FAVOURITES`, `event_edit::FAVOURITES`). Don't retry without the user's OK.
+
+## People (Faces.kt)
+
+- The event album query with `need_ai: 1` also returns `person_basic_info` (one row per person: `person_id`,
+  `name`; unfamiliar ones auto-named "StrangerN") and `face_feature_info` (face pictures per person: `person_id`,
+  `face_picture_content` = the file on the station, `create_time`, `update_time`): whole tables, whatever the day
+  (measured: 50 people, 300 faces). Pictures through CMD_DATABASE_IMAGE 1308. Read-only; names and pictures are kept
+  in memory only. **HW** read.
+
+## Locks (LockFrames.kt, LockControl.kt)
+
+- T8506 locks are their own station. Lock / unlock and auto-lock travel as an `ff09` frame inside a 1940
+  TRANSFER_PAYLOAD pass-through (SDK `transport/ff09.ts`): `ff 09 | size u16 LE | 03 00 02 | u16 BE (0x4000 | code)
+  | ciphertext | xor of every byte before`. Plaintext: TLV fields 0xA1, 0xA2, …, zero-padded to 16, AES-128-CBC with
+  PKCS#7; key = ASCII(last 12 chars of the owner's admin id) ‖ u32 BE(keyTime), IV = the lock's serial zero-padded;
+  keyTime travels in the clear as the envelope's `time`. Unit-tested against vectors from the SDK's own code.
+- Each command opens a short session to the lock and closes it (batteries). The envelope is sealed per the lock's
+  CMD_GATEWAYINFO answer: T8506 refuses level 2 and takes it in the clear (SDK `CLEAR_FF09_MODELS`). Sent five times
+  200 ms apart; the lock answers with its own 1940 frame whose `time` is the command's (status byte 0 = done).
+- State: the cloud's param 6000 ("4" locked, "3" unlocked) plus pushes; the device list is read again after a
+  command. Auto-lock read: **HW**. Lock / unlock: not run from the PC (writes).
+
+## Push notifications (push/)
+
+- Android: the phone's own Google Play services. `EufyFirebase` makes a Firebase installation in eufy's project
+  (public values from the SDK), the phone's Google service registers for eufy's sender id with it, and that token is
+  given to eufy. `PushReceiver` normalizes each push (SDK `normalizePushEvent`), finds its device, fetches the
+  picture and drops duplicates (eufy often sends an event twice). eufy keeps one push token per sign-in. **HW**.
+- Windows: its own Google MCS connection (`windows/core/src/push/`: check-in, registration, the MCS socket), the
+  same normalization. **HW**.
+- A push's `file_path` (or a sweep of the seconds around its time) finds a recording still being written
+  (`EventPlayback.openUnderWay`, research/homebase-capabilities.md §13).
 
 ## Not ported / known gaps
 
-- Cloud lookup, hole punching and relay (cameras/stations off the LAN, or behind a port-restricted NAT/firewall).
-- Standalone (non-HomeBase) cameras: their live start uses the 1700/1000 own-session start; only HomeBase cameras
-  are supported (`cameraChannel` refuses others).
-- Talkback, push events/MQTT, battery live "budget" handling, RTSP, other settings.
+- Standalone (non-HomeBase) cameras: listed, reached over their own P2P id, live with the own-session start above;
+  events, 24/7 and settings use the HomeBase paths and may not answer. **untested** (none here).
+- Event favourites (above): built, but the HomeBase doesn't take the command.
+- Talkback, eufy's MQTT, battery live "budget" handling, RTSP, activity zones (research/activity-zones.md), other
+  settings.
 - AAC-ELD/G.711 audio paths and the RSA live fallback are implemented per the SDK but no camera here uses them.
