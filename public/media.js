@@ -101,7 +101,7 @@ export class FramePlayer {
     const retries = this.retries;
     const muted = !this.audioCtx;
     this.stop();
-    if (keepRetries) this.retries = retries;
+    this.retries = keepRetries ? retries : [];
     this.sn = sn;
     this.playback = playback;
     this.position = null; // recorded time (epoch ms) of the frame on screen, in playback

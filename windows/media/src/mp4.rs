@@ -81,6 +81,8 @@ struct Video {
     track: Track,
     first_ts: i64,
     last_ts: i64,
+    /// Added to the stream's stamps: what a restarted stream's clock is behind (or ahead of) the file's.
+    shift: i64,
 }
 
 struct Audio {
@@ -156,7 +158,7 @@ impl Mp4Writer {
                 let ok = keyframe && !sps.is_empty() && !pps.is_empty() && (codec == VideoCodec::H264 || !vps.is_empty());
                 if !ok || !pictures { return Ok(()); }
                 let (width, height) = crate::annexb::picture_size(codec, au).unwrap_or((0, 0));
-                self.video = Some(Video { codec, width, height, vps, sps, pps, track: Track::default(), first_ts: ts_ms, last_ts: ts_ms });
+                self.video = Some(Video { codec, width, height, vps, sps, pps, track: Track::default(), first_ts: ts_ms, last_ts: ts_ms, shift: 0 });
             }
             Some(v) => {
                 if v.codec != codec { return Err(PushError::Changed); }
@@ -167,8 +169,13 @@ impl Mp4Writer {
         self.out.write_all(&body)?;
         self.pos += body.len() as u64;
         let v = self.video.as_mut().unwrap();
-        // Stamps only go forward (a stream that restarted carries on from where it was).
-        let ts = if v.track.sizes.is_empty() { ts_ms } else if ts_ms <= v.last_ts || ts_ms > v.last_ts + 5000 { v.last_ts + 33 } else { ts_ms };
+        // Stamps only go forward: a stream that restarted its clock (or jumped) carries on from where the file had
+        // got to, at its own pace from there on.
+        let mut ts = ts_ms + v.shift;
+        if !v.track.sizes.is_empty() && (ts <= v.last_ts || ts > v.last_ts + 5000) {
+            v.shift += v.last_ts + 33 - ts;
+            ts = v.last_ts + 33;
+        }
         v.last_ts = ts;
         let t = &mut v.track;
         t.sizes.push(body.len() as u32);
@@ -182,6 +189,7 @@ impl Mp4Writer {
     pub fn push_audio(&mut self, codec: AudioCodec, ts_ms: i64, data: &[u8]) -> io::Result<()> {
         if self.audio_off { return Ok(()); }
         let Some(v) = &self.video else { return Ok(()) };
+        let ts_ms = ts_ms + v.shift;
         if ts_ms < v.first_ts { return Ok(()); }
         let start_ms = ts_ms - v.first_ts;
         let payload: &[u8] = match codec {
@@ -636,7 +644,10 @@ mod tests {
         // The stream restarted: stamps from 0 again; they carry on instead.
         w.push_video(VideoCodec::H264, false, 10, &au(&[&[0x41, 2]])).unwrap();
         assert_eq!(w.duration_ms(), 73);
-        w.push_audio(AudioCodec::AacEld, 5000, &[1, 2, 3]).unwrap();
+        // From there on at the new clock's own pace.
+        w.push_video(VideoCodec::H264, false, 50, &au(&[&[0x41, 3]])).unwrap();
+        assert_eq!(w.duration_ms(), 113);
+        w.push_audio(AudioCodec::AacEld, 60, &[1, 2, 3]).unwrap();
         w.push_audio(AudioCodec::G711A, 5000, &[1, 2, 3]).unwrap();
         let s = w.finish().unwrap();
         assert_eq!(s.audio_frames, 1);

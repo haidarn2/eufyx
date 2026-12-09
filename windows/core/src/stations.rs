@@ -1,6 +1,7 @@
 //! P2P sessions per station (Kotlin `Stations.kt`): one long-lived control session (commands, database, 24/7,
 //! downloads) and short-lived media sessions (one per live stream), a warm spare, plus the cloud cipher keys the
-//! level-2 negotiation needs (cached in memory and in the key store).
+//! level-2 negotiation needs (cached in memory and in the key store). Our sessions to a station take turns at the LAN
+//! lookup (`lan_turn.rs`), and the spare waits for the live views still connecting.
 
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
@@ -13,6 +14,7 @@ use crate::bytes::tail4;
 use crate::cloud::EufyCloud;
 use crate::json as j;
 use crate::keys::KeyStore;
+use crate::lan_turn::{LanTurnstile, TurnKind};
 use crate::p2p::{CipherKeys, CipherResolver, CloudLookup, NewSession, P2PSession};
 use crate::station_table::StationTables;
 use crate::Log;
@@ -37,6 +39,8 @@ struct Maps {
     connecting: Vec<Arc<P2PSession>>,
     spares: HashMap<String, Spare>,
     spare_starting: HashSet<String>,
+    /// Each station's LAN lookup turnstile, shared by every session to it.
+    turnstiles: HashMap<String, Arc<LanTurnstile>>,
 }
 
 pub(crate) struct Stations {
@@ -51,8 +55,24 @@ pub(crate) struct Stations {
     /// Bumped by [`Stations::retire`]: sessions begun before it are on the old network.
     generation: AtomicU64,
     pub keep_spare: AtomicBool,
+    /// Media sessions still connecting, per station (not spares): a spare waits for them.
+    media_connecting: tokio::sync::watch::Sender<HashMap<String, usize>>,
     /// The param table each station pushes on every session (1103 on channel 255), kept per station.
     pub tables: Arc<StationTables>,
+}
+
+/// Counts a media session as connecting until dropped (also when its caller goes away mid-connect).
+struct MediaConnecting<'a> { st: &'a Stations, sn: String }
+impl<'a> MediaConnecting<'a> {
+    fn new(st: &'a Stations, sn: &str) -> Self {
+        st.media_connecting.send_modify(|m| *m.entry(sn.to_string()).or_default() += 1);
+        MediaConnecting { st, sn: sn.to_string() }
+    }
+}
+impl Drop for MediaConnecting<'_> {
+    fn drop(&mut self) {
+        self.st.media_connecting.send_modify(|m| if let Some(n) = m.get_mut(&self.sn) { *n -= 1; if *n == 0 { m.remove(&self.sn); } });
+    }
 }
 
 /// Closes a session that's still connecting when its caller goes away (a dropped future).
@@ -65,6 +85,7 @@ impl Stations {
         Arc::new_cyclic(|me| Stations {
             me: me.clone(), cloud, keys, log, rt, m: Mutex::new(Maps::default()), open_locks: Mutex::new(HashMap::new()),
             cipher_lock: tokio::sync::Mutex::new(()), generation: AtomicU64::new(0), keep_spare: AtomicBool::new(true),
+            media_connecting: tokio::sync::watch::channel(HashMap::new()).0,
             tables: Arc::new(StationTables::default()),
         })
     }
@@ -94,7 +115,8 @@ impl Stations {
         Some(keys)
     }
 
-    pub fn new_session(&self, addr: &StationAddr, label: &str) -> Result<Arc<P2PSession>, Error> {
+    /// `kind`: its place in the station's LAN lookup line (live views first, then control, then the spare).
+    pub fn new_session(&self, addr: &StationAddr, label: &str, kind: TurnKind) -> Result<Arc<P2PSession>, Error> {
         let me = self.me.clone();
         let (admin, sn) = (addr.admin_user_id.clone(), addr.sn.clone());
         let resolver: CipherResolver = Arc::new(move |id, fresh| {
@@ -111,6 +133,7 @@ impl Stations {
             log: self.log.clone(),
             label: label.to_string(),
             cloud: addr.cloud.clone(),
+            lan_turn: Some(self.m.lock().unwrap().turnstiles.entry(addr.sn.clone()).or_default().join(kind)),
         }, self.rt.clone()).map_err(|e| Error::Other(format!("could not open a UDP socket: {e}")))?;
         let gen = self.generation.load(Ordering::Relaxed);
         self.m.lock().unwrap().open.push((s.clone(), gen));
@@ -182,7 +205,7 @@ impl Stations {
         if let Some(s) = stale { s.close(if s.is_connected() { "replaced: the station stopped answering the heartbeat" } else { "replaced: not connected" }); }
         let t0 = Instant::now();
         let gen = self.generation.load(Ordering::Relaxed);
-        let s = self.new_session(addr, &format!("{}/ctl", tail4(&addr.sn))).map_err(ControlErr::E)?;
+        let s = self.new_session(addr, &format!("{}/ctl", tail4(&addr.sn)), TurnKind::Control).map_err(ControlErr::E)?;
         self.m.lock().unwrap().connecting.push(s.clone());
         let guard = CloseOnDrop(Some(s.clone()), "cancelled while connecting (caller went away)");
         let r = async {
@@ -221,7 +244,8 @@ impl Stations {
 
     async fn open_media(&self, addr: &StationAddr, label: &str, spare: bool) -> Result<Arc<P2PSession>, Error> {
         let gen = self.generation.load(Ordering::Relaxed);
-        let s = self.new_session(addr, label)?;
+        let _connecting = (!spare).then(|| MediaConnecting::new(self, &addr.sn));
+        let s = self.new_session(addr, label, if spare { TurnKind::Spare } else { TurnKind::Media })?;
         if spare { self.m.lock().unwrap().pending_spares.push(s.clone()); }
         let guard = CloseOnDrop(Some(s.clone()), "cancelled while connecting (caller went away)");
         let r = async {
@@ -254,7 +278,15 @@ impl Stations {
         Ok(s)
     }
 
-    /// Open a spare media session for the station in the background (no-op when one is ready).
+    /// Wait until no live view to the station is still connecting: a spare looking up meanwhile would hold the LAN
+    /// lookup turn, and the station's quiet time after answering it, while a live view waits.
+    async fn media_settled(&self, sn: &str) {
+        let mut rx = self.media_connecting.subscribe();
+        let _ = rx.wait_for(|m| !m.contains_key(sn)).await;
+    }
+
+    /// Open a spare media session for the station in the background (no-op when one is ready), once the live views
+    /// to it have connected.
     pub fn prepare_spare(&self, addr: &StationAddr) {
         {
             let mut m = self.m.lock().unwrap();
@@ -263,6 +295,7 @@ impl Stations {
         let Some(me) = self.me.upgrade() else { return };
         let addr = addr.clone();
         self.rt.spawn(async move {
+            me.media_settled(&addr.sn).await;
             let r = me.open_media(&addr, &format!("{}/spare", tail4(&addr.sn)), true).await;
             me.m.lock().unwrap().spare_starting.remove(&addr.sn);
             match r {

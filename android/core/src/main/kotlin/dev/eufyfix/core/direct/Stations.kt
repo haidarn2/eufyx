@@ -1,6 +1,9 @@
 package dev.eufyfix.core.direct
 
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import java.util.concurrent.ConcurrentHashMap
@@ -8,7 +11,8 @@ import java.util.concurrent.ConcurrentHashMap
 /**
  * P2P sessions per station: one long-lived control session (commands, database, 24/7, downloads) and short-lived
  * media sessions (one per live stream, like the SDK's `#live:<channel>` sessions for a T8030), plus the cloud cipher
- * keys the level-2 negotiation needs (cached: one `get_ciphers` call per cipher id).
+ * keys the level-2 negotiation needs (cached: one `get_ciphers` call per cipher id). Our sessions to a station take
+ * turns at the LAN lookup ([LanTurnstile]), and the spare waits for the live views still connecting.
  */
 internal class Stations(
     private val cloud: EufyCloud,
@@ -76,7 +80,11 @@ internal class Stations(
     /** The param table each station pushes on every session (1103 on channel 255), kept per station. */
     val tables = StationTables()
 
-    fun newSession(addr: StationAddr, label: String): P2PSession = newSessionRaw(addr, label).also { s ->
+    /** Each station's LAN lookup turnstile, shared by every session to it. */
+    private val turnstiles = ConcurrentHashMap<String, LanTurnstile>()
+
+    /** `kind`: its place in the station's LAN lookup line (live views first, then control, then the spare). */
+    fun newSession(addr: StationAddr, label: String, kind: LanTurnstile.Kind = LanTurnstile.Kind.CONTROL): P2PSession = newSessionRaw(addr, label, kind).also { s ->
         open += s
         s.frameListeners += tables.listener(addr.sn)
         genOf[s] = generation
@@ -97,7 +105,7 @@ internal class Stations(
         return s.stage to s.path
     }
 
-    private fun newSessionRaw(addr: StationAddr, label: String): P2PSession = P2PSession(
+    private fun newSessionRaw(addr: StationAddr, label: String, kind: LanTurnstile.Kind): P2PSession = P2PSession(
         stationSn = addr.sn,
         p2pDid = addr.p2pDid,
         localAddress = addr.lanIp,
@@ -106,6 +114,7 @@ internal class Stations(
         log = log,
         label = label,
         cloud = addr.cloud,
+        lanTurn = turnstiles.computeIfAbsent(addr.sn) { LanTurnstile() }.join(kind),
     )
 
     /** A connect that failed because the phone switched networks under it (retried once over the new one). */
@@ -135,7 +144,7 @@ internal class Stations(
             }
             val t0 = System.currentTimeMillis()
             val gen = generation
-            val s = newSession(addr, "${addr.sn.takeLast(4)}/ctl").start()
+            val s = newSession(addr, "${addr.sn.takeLast(4)}/ctl", LanTurnstile.Kind.CONTROL).start()
             connecting += s
             try {
                 s.awaitConnected()
@@ -172,9 +181,21 @@ internal class Stations(
     /** Keep one connected, keyed media session ready per station (cuts ~0.5 s off a live start). */
     @Volatile var keepSpare = true
 
+    /** Media sessions still connecting, per station (not spares): a spare waits for them. */
+    private val mediaConnecting = MutableStateFlow<Map<String, Int>>(emptyMap())
+
     private suspend fun openMedia(addr: StationAddr, label: String, spare: Boolean = false): P2PSession {
         val gen = generation
-        val s = newSession(addr, label).start()
+        if (!spare) mediaConnecting.update { it + (addr.sn to (it[addr.sn] ?: 0) + 1) }
+        try {
+            return connectMedia(addr, label, spare, gen)
+        } finally {
+            if (!spare) mediaConnecting.update { m -> (m[addr.sn] ?: 0).let { if (it <= 1) m - addr.sn else m + (addr.sn to it - 1) } }
+        }
+    }
+
+    private suspend fun connectMedia(addr: StationAddr, label: String, spare: Boolean, gen: Int): P2PSession {
+        val s = newSession(addr, label, if (spare) LanTurnstile.Kind.SPARE else LanTurnstile.Kind.MEDIA).start()
         if (spare) pendingSpares += s
         try {
             s.awaitConnected()
@@ -205,7 +226,11 @@ internal class Stations(
         return s
     }
 
-    /** Open a spare media session for the station in the background (no-op when one is ready). */
+    /**
+     * Open a spare media session for the station in the background (no-op when one is ready), once the live views to
+     * it have connected: a spare looking up meanwhile would hold the LAN lookup turn, and the station's quiet time
+     * after answering it, while a live view waits.
+     */
     private val spareStarting = ConcurrentHashMap.newKeySet<String>()
 
     fun prepareSpare(addr: StationAddr) {
@@ -214,6 +239,7 @@ internal class Stations(
         if (!spareStarting.add(addr.sn)) return
         scope.launch {
             try {
+                mediaConnecting.first { addr.sn !in it }
                 val s = openMedia(addr, "${addr.sn.takeLast(4)}/spare", spare = true)
                 val prev = spares.putIfAbsent(addr.sn, Spare(s, System.currentTimeMillis()))
                 spareStarting.remove(addr.sn)

@@ -32,6 +32,7 @@ use crate::backend::{Backend, Core};
 use crate::bytes::{hex, tail4, unhex};
 use crate::crypto;
 use crate::json as j;
+use crate::lan_turn::TurnKind;
 use crate::p2p::P2PSession;
 
 pub(crate) const TRANSFER_PAYLOAD: i32 = 1940;
@@ -231,7 +232,7 @@ async fn identity(core: &Arc<Core>, sn: &str) -> Result<(Identity, u8)> {
 /// Open a short-lived session to the lock and learn how to seal for it.
 async fn open(core: &Arc<Core>, sn: &str, channel: u8) -> Result<LockLink> {
     let addr = core.station_addr(sn).await?;
-    let session = core.stations.new_session(&addr, &format!("{}/lock", tail4(sn)))?;
+    let session = core.stations.new_session(&addr, &format!("{}/lock", tail4(sn)), TurnKind::Control)?;
     let mut link = LockLink { session: session.clone(), channel, clear: false };
     session.await_connected(None).await?;
     // The gateway answer comes right after connecting: wait for a key, a refusal or an RSA answer.

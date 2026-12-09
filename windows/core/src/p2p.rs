@@ -11,6 +11,9 @@
 //! (LOOKUP_WITH_KEY) answer with the station's public address and both sides punch through their NATs with CHECK_CAM;
 //! if that hasn't connected 2.5 s after the servers accepted the request, a eufy relay is tried as well.
 //!
+//! Our sessions to one station take turns at the LAN lookup ([`LanTurn`]): the HomeBase gives lookups that arrive
+//! together the same session port, which only one session can have.
+//!
 //! Threading: one "pump" thread per session receives datagrams, runs timers between reads and calls the frame
 //! listeners in order. Listeners must be quick. Sending is safe from any thread (straight to the socket).
 
@@ -27,6 +30,7 @@ use crate::api::Error;
 use crate::bytes::{c_string, i32le, now_ms, u16be, u32be};
 use crate::crypto::{self, GcmKey, GCM_AAD};
 use crate::json as j;
+use crate::lan_turn::LanTurn;
 use crate::wire::{self, cmd};
 use crate::Log;
 
@@ -122,6 +126,8 @@ pub(crate) struct P2PSession {
     pub(crate) log: Log,
     pub label: String,
     cloud: Option<CloudLookup>,
+    /// This session's place in the station's LAN lookup line (None: it looks whenever it likes).
+    lan_turn: Option<LanTurn>,
     level1_key: Vec<u8>,
     did_buf: [u8; 20],
     socket: UdpSocket,
@@ -188,6 +194,7 @@ pub(crate) struct NewSession {
     pub log: Log,
     pub label: String,
     pub cloud: Option<CloudLookup>,
+    pub lan_turn: Option<LanTurn>,
 }
 
 impl P2PSession {
@@ -211,6 +218,7 @@ impl P2PSession {
             log: n.log,
             label: n.label,
             cloud: n.cloud,
+            lan_turn: n.lan_turn,
             socket,
             rt,
             created: Instant::now(),
@@ -614,6 +622,7 @@ impl P2PSession {
         if self.closed.swap(true, Ordering::AcqRel) { return; }
         *self.close_reason.lock().unwrap() = Some(reason.to_string());
         if let Some(p) = self.peer() { let _ = self.socket.send_to(&wire::frame_message(wire::END, &[]), p); }
+        if let Some(t) = &self.lan_turn { t.leave(); }
         self.connected_tx.send_replace(true);
         self.level2_tx.send_replace(Some(false));
         (self.log)(&format!("[p2p {}] closed: {reason} (connected: {}, level-2: {}, {} ms after start)", self.label, self.peer().is_some(), self.has_level2_key(), self.elapsed_ms()));
@@ -729,9 +738,10 @@ struct PumpState {
     reorder_deadline: [Instant; 4],
     pending: [Option<Pending>; 4],
     next_lookup: Instant,
+    /// When this session first had its LAN lookup turn (the fast lookup cadence counts from then).
+    lan_since: Option<Instant>,
     next_ping: Instant,
     connect_deadline: Instant,
-    started: Instant,
     cloud_start: Instant,
     next_cloud: Instant,
     accepted_at: Option<Instant>,
@@ -776,10 +786,10 @@ fn run_pump(weak: Weak<P2PSession>, socket: UdpSocket) {
             reorder_deadline: [now; 4],
             pending: Default::default(),
             next_lookup: now,
+            lan_since: None,
             next_ping: now,
             connect_deadline: now + Duration::from_secs(45),
-            started: now,
-            cloud_start: now + if has_lan && s.local_address.is_some() { CLOUD_DELAY } else { Duration::ZERO },
+            cloud_start: now + if !no_lan() && has_lan && s.local_address.is_some() { CLOUD_DELAY } else { Duration::ZERO },
             next_cloud: now,
             accepted_at: None,
             self_host: inet_self,
@@ -851,11 +861,17 @@ fn timers(s: &Arc<P2PSession>, st: &mut PumpState, now: Instant) {
         }
     }
     let Some(p) = s.peer() else {
-        if now >= st.next_lookup {
-            // Fast at first (a LAN answer takes milliseconds), then the SDK's 1 s cadence.
-            st.next_lookup = now + if now.duration_since(st.started) < Duration::from_secs(2) { Duration::from_millis(100) } else { Duration::from_secs(1) };
-            send_lookups(s, st, now);
+        // Asked on every tick, so a session that stops looking gives up its turn at once.
+        if !no_lan() && s.lan_turn.as_ref().is_none_or(|t| t.may_look(now)) {
+            let since = *st.lan_since.get_or_insert(now);
+            if now >= st.next_lookup {
+                // Fast at first (a LAN answer takes milliseconds), then the SDK's 1 s cadence.
+                st.next_lookup = now + if now.duration_since(since) < Duration::from_secs(2) { Duration::from_millis(100) } else { Duration::from_secs(1) };
+                send_lan_lookups(s, st);
+            }
         }
+        // The remote path never waits for a turn.
+        send_cloud_lookups(s, st, now);
         if now > st.connect_deadline { s.close(&format!("not reachable within 45 s ({})", s.lookup_progress())); }
         return;
     };
@@ -889,13 +905,11 @@ fn timers(s: &Arc<P2PSession>, st: &mut PumpState, now: Instant) {
     }
 }
 
-fn send_lookups(s: &Arc<P2PSession>, st: &mut PumpState, now: Instant) {
-    if no_lan() { st.cloud_start = st.started; send_cloud_lookups(s, st, now); return; }
+fn send_lan_lookups(s: &Arc<P2PSession>, st: &PumpState) {
     let msg = wire::frame_message(wire::LOCAL_LOOKUP, &[0, 0]);
     s.send_to(SocketAddr::from((Ipv4Addr::BROADCAST, wire::LOCAL_LOOKUP_PORT)), &msg);
     if let Some(b) = st.subnet_broadcast { s.send_to(SocketAddr::from((b, wire::LOCAL_LOOKUP_PORT)), &msg); }
     if let Some(a) = s.local_address { s.send_to(SocketAddr::from((a, wire::LOCAL_LOOKUP_PORT)), &msg); }
-    send_cloud_lookups(s, st, now);
 }
 
 fn send_cloud_lookups(s: &Arc<P2PSession>, st: &mut PumpState, now: Instant) {
@@ -1010,6 +1024,16 @@ fn on_datagram(s: &Arc<P2PSession>, st: &mut PumpState, b: &[u8], from: SocketAd
                 if !st.wrong_id_logged { st.wrong_id_logged = true; (s.log)(&format!("[p2p {}] lookup answer from {from} carries another station's id: ignored", s.label)); }
                 return;
             }
+            if let Some(t) = &s.lan_turn {
+                // Another of our sessions has this port (lookups answered together get the same one): answering it
+                // would only lead to a 500 ms wait and CHECK_CAM to a dead port. Keep looking, at the fast cadence.
+                if !t.claim(from_sa) {
+                    (s.log)(&format!("[p2p {}] lookup answer names a port another session has: looking again", s.label));
+                    st.lan_since = Some(Instant::now());
+                    return;
+                }
+                t.done();
+            }
             if fast_enabled() && !st.fast_failed && is_lan(from.ip()) {
                 // P2P_RDY with the CHECK_CAM payload, to the port the answer came from; the session counts as up once
                 // the station acknowledges our GATEWAYINFO (or ping).
@@ -1079,6 +1103,7 @@ fn on_connected(s: &Arc<P2PSession>, st: &mut PumpState, addr: SocketAddr, signa
         if path.is_none() { *path = Some(if is_lan_addr(&addr) { "LAN" } else { "direct" }); }
     }
     *s.peer.write().unwrap() = Some(addr);
+    if let Some(t) = &s.lan_turn { t.done(); }
     s.connected_at_ms.store(now_ms(), Ordering::Relaxed);
     s.last_peer_answer.store(s.elapsed_ms().max(1), Ordering::Relaxed);
     let path = s.path().unwrap_or("?");

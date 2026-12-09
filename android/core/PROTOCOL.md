@@ -62,7 +62,8 @@ Kotlin file it ports. Where they differ (push), it's said below.
 - **Datagram**: `[F1 type][len u16 BE][payload]` (`frameMessage` 16167). Types: LOCAL_LOOKUP F130, CHECK_CAM F141,
   PING/PONG F1E0/E1, DATA F1D0, ACK F1D1, END F1F0; answers LOCAL_LOOKUP_RESP F141, CAM_ID F142, CAM_ADDR F143.
 - **LAN handshake** (`sendLookups` 17839, `onMessage` 17955, `beginCheckCam` 18016, `onConnected` 18066):
-  LOCAL_LOOKUP `00 00` to the station's LAN IP:32108 (+ broadcast) every 100 ms for 2 s, then 1 s; the station answers
+  LOCAL_LOOKUP `00 00` to the station's LAN IP:32108 (+ broadcast) every 100 ms for 2 s (from the session's first turn,
+  below), then 1 s; the station answers
   **from its session port** (random per session), we send CHECK_CAM `[did 20][00 00 00]` there (and ±3 ports); CAM_ID
   = connected. Then CMD_GATEWAYINFO (1100) and PING every 5 s (echoing the last PONG payload). Nothing in the LAN
   path carries our own address. **HW**: ~290 ms to CAM_ID, ~460 ms to the level-2 key (790 ms with the first cipher
@@ -75,6 +76,21 @@ Kotlin file it ports. Where they differ (push), it's said below.
     punching before its CAM_ID; on the LAN, answering its lookup reply with P2P_RDY (`F1 42` body = CHECK_CAM's)
     opens the session at once. The station sends no CAM_ID then: the session counts as connected and is confirmed by
     the first ACK or DATA, else CHECK_CAM as before. **HW**: the first command answered ~250 ms sooner.
+  - **Same-port collision** (Windows app log, 2026-12-08): lookups from two of our sessions that reach the HomeBase in
+    the same millisecond are answered with the same session port, which only one session can have. The other answered
+    it with P2P_RDY, waited out the 500 ms fallback, sent CHECK_CAM to a dead port and looked up again, sometimes
+    colliding again: a grid of four ready at 0.1, 1.7 and 2.2 s; a player opened with no control session had its
+    control session ready at 0.9–1.4 s (once 7.6 s) against ~0.2 s alone. After answering a lookup the HomeBase seems
+    to leave others unanswered for ~0.5 s (**inferred** from log timing, not probed: a session started ~0.2 s after
+    another always had its answer 361–371 ms in). So our sessions to a station take turns at the LAN lookup
+    (`LanTurnstile.kt`, Windows `lan_turn.rs`): one at a time until it has its answer; live views first, then the
+    control session, then the spare (a control session or spare waits 20 ms before taking a free turn, so a live view
+    started alongside goes first). A turn ends when the session gets its answer, connects any other way or closes,
+    when it stops asking for 250 ms, or after 800 ms while others wait (back in line). Only the LAN lookup waits: the
+    cloud lookup, punch and relay never do. As a backstop, an answer naming a port another of our sessions has is
+    ignored and the session keeps looking (no P2P_RDY, no fallback, still the fast cadence). The spare opens only once
+    no live view to the station is still connecting. Sessions to one station so connect ~0.5 s apart, and the grids
+    start all their tiles at once.
 - **DATA framing** (`buildCommandHeader` 16353, `buildRawCommandPayload` 16421): `[D1 dataType][seq u16 BE]"XZYH"
   [cmd u16 LE]` + `[len u16 LE][00 00][magic 2][channel][signCode][streamId][00]` + data. Inbound frames have a
   16-byte header `"XZYH"[cmd][len u32][version][?][channel][signCode][type][?]` (`parseDataFrameHeader` 16440).
@@ -142,8 +158,9 @@ Kotlin file it ports. Where they differ (push), it's said below.
   cameraType:0}]`; PTZ `camera_type:1, stitch_mode:1, chn_list:[{sensor:1,cameraType:1}]`; PiP wide main
   `stitch_mode:7, station_video_type:2, chn_list:[], pip_cord:{x1:650,y1:650,x2:1000,y2:1000}`; PiP PTZ main
   `stitch_mode:7, station_video_type:0, chn_list:[]`; both = the plain start, then `1350/6202 {camera_id:0,
-  channel_id, msgType:16}` (mValue3 0) on the same session after its first unit, the output held until a stacked
-  keyframe (2 s at most). Each keyframe's SPS gives the picture size. **HW** 2026-12-06 (night): both 2688×3040 →
+  channel_id, msgType:16}` (mValue3 0) on the same session after its first unit; for 2 s after it a unit is shown only
+  while the latest keyframe was stacked (the first unit too, when it is one: no waiting for the next), so a
+  single-lens keyframe holds the picture until the next stacked one. Each keyframe's SPS gives the picture size. **HW** 2026-12-06 (night): both 2688×3040 →
   1280×1440 after 443 ms, 1131 kbit/s; wide 1280×720 710–731 kbit/s; PTZ 1280×720 319 kbit/s (once opening with
   ~2 s of 2688×3040); PiP wide main 785 kbit/s; PiP PTZ main 561 kbit/s (opening with one 2688×1520 keyframe).
 - **Video** (`VideoFrameDecoder` 20216): 22-byte header (len, flags bit0 key, seq, width/height, 6-byte epoch-ms
@@ -189,7 +206,9 @@ Kotlin file it ports. Where they differ (push), it's said below.
   hold)` flushes the sink and shows one frame when holding; no audio off 1×; one playback per station (a new one
   ends the old with an error). The sink gets recorded epoch-ms stamps, in real time × speed.
 - Seeks: at most one play every 1.5 s (a seek waits its turn, the latest place wins); a far seek pauses and plays
-  elsewhere on the same connection, which cancels the search under way. The places a seek left are kept (6 places,
+  elsewhere on the same connection, which cancels the search under way. A seek to where the play under way already
+  goes (from its start to 2 s past it: the open, and the hold-seek the player sends right after it) asks nothing new
+  and takes that play's answer (holding on its first frame), so opening with "hold" is one play. The places a seek left are kept (6 places,
   24 MB) so going back is instant. Older footage takes 0.6–4.6 s to start, so a play unanswered for 8 s (12 s with
   "no footage") counts as stuck and the player reopens it on a fresh connection; a play on a fresh connection right
   after giving one up never answers, so it isn't tried sooner. **HW** 2026-12-08 (`research p2 pb`): the new place

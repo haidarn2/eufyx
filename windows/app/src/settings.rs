@@ -146,11 +146,11 @@ impl Settings {
     pub fn notify_muted(&self) -> Vec<String> { self.str_list("notifyMuted") }
     pub fn set_notify_muted(&mut self, v: &[String]) { self.set("notifyMuted", json!(v)) }
 
-    /// Notifications carry the event's picture (off: text only). On by default on a PC.
     /// Look for a new release at start and twice a day (updates.rs).
     pub fn auto_update(&self) -> bool { self.v.get("autoUpdate").and_then(Value::as_bool).unwrap_or(true) }
     pub fn set_auto_update(&mut self, v: bool) { self.set("autoUpdate", json!(v)) }
 
+    /// Notifications carry the event's picture (off: text only). On by default on a PC.
     pub fn notify_picture(&self) -> bool { self.v.get("notifyPicture").and_then(Value::as_bool).unwrap_or(true) }
     pub fn set_notify_picture(&mut self, v: bool) { self.set("notifyPicture", json!(v)) }
 

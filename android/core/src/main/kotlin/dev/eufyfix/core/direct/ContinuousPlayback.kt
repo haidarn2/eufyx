@@ -76,6 +76,12 @@ private const val QUEUE_MAX_BYTES = 48L * 1024 * 1024
     private const val CACHE_BYTES = 24L * 1024 * 1024
     private const val SEGMENT_BYTES = 16L * 1024 * 1024
 
+    /**
+     * Whether a seek to `t` is answered by the seek play starting at `from`: its first keyframe is at or after
+     * `from`, and a seek's own play would start [PRE_ROLL_S] before `t`, so anything from there to `t` is the same place.
+     */
+    internal fun feedGoesTo(from: Long, t: Long): Boolean = t >= from && t - from <= PRE_ROLL_S * 1000L
+
     /** stationSn → the playback running there (the station serves one at a time). */
     private val active = ConcurrentHashMap<String, Player>()
 
@@ -311,8 +317,9 @@ private const val QUEUE_MAX_BYTES = 48L * 1024 * 1024
             // A search still under way is simply replaced: the pause and the new play cancel it. (Measured 2026-12-08:
             // sent 0.3–3 s into a slow search on the same connection, the new place played 0.5–1.9 s later, 8 of 8; a play
             // on a fresh connection right after giving a search up never answered, 0 of 3.) Never more than one play every
-            // MIN_FEED_GAP_MS, though, the latest place winning: three in as many seconds wedged it.
-            if (seek && gate != null && now - lastFeedAt < MIN_FEED_GAP_MS) {
+            // MIN_FEED_GAP_MS, though, the latest place winning: three in as many seconds wedged it. (Whether or not
+            // the play before has landed: a quick one lands in half a second.)
+            if (seek && feed != 0 && now - lastFeedAt < MIN_FEED_GAP_MS) {
                 deferredFeed = fromTs
                 gate = Gate(fromTs, now, true)
                 awaitingSince = now
@@ -591,6 +598,11 @@ private const val QUEUE_MAX_BYTES = 48L * 1024 * 1024
                     setQueue(ArrayList(all.subList(k, all.size)))
                     lastReleased = null
                     throttle()
+                } else if (gate?.let { it.seek && feedGoesTo(it.from, t) } == true) {
+                    // The play under way (or waiting its turn) is already for this place, e.g. the open a hold-seek
+                    // follows at once: its answer is this seek's. Asking again would wait out MIN_FEED_GAP_MS, drop
+                    // that answer meanwhile and play twice (~1.8 s later).
+                    log("$tag seek ${java.time.Instant.ofEpochMilli(t)}: the play under way is for there")
                 } else {
                     log("$tag seek ${java.time.Instant.ofEpochMilli(t)}: refeed from the HomeBase")
                     keep(all)

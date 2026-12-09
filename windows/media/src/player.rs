@@ -519,6 +519,10 @@ impl Inner {
             self.set_speed_value(s as f64);
         }
         self.reset_pacers(); // new timeline: the first frame shows at once
+        // The old stream's pictures still queued go too (the last one shown stays up). A recording arrives ahead of
+        // real time, so seconds of it wait here scheduled for later; left in, they played out before the new
+        // stream's pictures (Android drew the two interleaved: going live flickered).
+        self.video.flush();
         self.audio.flush();
         // A play() or stop since has closed the candidate: the swap mustn't close the newer stream.
         let weak = self.me.clone();

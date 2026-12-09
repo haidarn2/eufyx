@@ -83,6 +83,7 @@ mod event_playback;
 mod faces;
 mod json;
 mod keys;
+mod lan_turn;
 mod live;
 mod locks;
 mod media;

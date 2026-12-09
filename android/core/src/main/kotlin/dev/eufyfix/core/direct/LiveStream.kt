@@ -27,8 +27,10 @@ import java.util.concurrent.TimeUnit
  * gives it to starts that don't say, so every start says. One lens or picture-in-picture are start fields
  * ([lensFields]); both lenses stacked need the plain start followed by `1350/6202 {camera_id:0, channel_id,
  * msgType:16}` once its media flows (~0.35 s later the stacked picture comes, often 2688×3040 for ~2 s, then
- * 1280×1440). Until a stacked keyframe has come after that switch, nothing is passed on, so the picture doesn't show
- * one lens and then jump to two (after 2 s without one, the next keyframe of any shape opens it).
+ * 1280×1440). For 2 s after the switch a unit is passed on only while the latest keyframe was stacked, the unit that
+ * answered the start included: a stacked one is the first picture at once, the remembered single lens waits for the
+ * stacked keyframe, and a single-lens keyframe after a stacked one holds the picture until the next stacked one, so it
+ * doesn't jump between one lens and two (after 2 s without one, the next keyframe of any shape opens it).
  */
 internal class LiveStream(
     private val session: P2PSession,
@@ -69,8 +71,21 @@ internal class LiveStream(
 
         const val SWITCH_CMD = 6202
         const val RECORD_VIEW_CMD = 1025
-        /** How long to wait for the stacked picture after asking for it before showing whatever comes. */
+        /** How long after asking for the stacked picture only what follows a stacked keyframe is shown, before whatever comes. */
         const val BOTH_WAIT_MS = 2_000L
+
+        /**
+         * BOTH after the switch: a unit is shown while the latest keyframe was stacked (`showing`), `waited` ms after
+         * asking. The start's answer can be the recording's stacked keyframe with the remembered single lens right
+         * behind it, so a single-lens keyframe closes the gate again until the next stacked one. Past [BOTH_WAIT_MS]
+         * any keyframe opens it.
+         */
+        fun bothVerdict(showing: Boolean, keyframe: Boolean, w: Int, h: Int, waited: Long): BothGate {
+            val late = waited >= BOTH_WAIT_MS
+            if (!keyframe) return if (!showing) BothGate.HOLD else if (late) BothGate.OPEN else BothGate.SHOW
+            return if (stacked(w, h)) (if (late) BothGate.OPEN else BothGate.SHOW) else if (late) BothGate.LATE else BothGate.HOLD
+        }
+
         /** How long PTZ / picture-in-picture wait out recording keyframes before showing whatever comes. */
         const val PIP_WAIT_MS = 3_000L
 
@@ -95,11 +110,25 @@ internal class LiveStream(
         fun ownSessionStop(channel: Int): ByteArray = byteArrayOf(channel.toByte(), (channel shr 8).toByte(), (channel shr 16).toByte(), (channel shr 24).toByte())
     }
 
+    /** What the BOTH gate does with one unit ([bothVerdict]). */
+    enum class BothGate {
+        /** Not shown. */
+        HOLD,
+        /** Shown, and the gate stays (before [BOTH_WAIT_MS]). */
+        SHOW,
+        /** Shown, and the gate is done: a stacked picture past the wait. */
+        OPEN,
+        /** Shown, and the gate is done: the wait passed without a stacked keyframe. */
+        LATE,
+    }
+
     /** BOTH: the 6202 is due at the next video unit (after each start). */
     @Volatile private var switchDue = false
-    /** BOTH: output held until a stacked keyframe after the switch; `switchSentAt` 0 = not asked yet. */
+    /** BOTH: output gated (see [bothVerdict]) until 2 s after the switch; `switchSentAt` 0 = not asked yet. */
     @Volatile private var bothGate = lens == Lens.BOTH
     private var switchSentAt = 0L
+    /** BOTH: the latest keyframe since the switch was stacked, so the units after it are shown. */
+    private var bothShowing = false
     /**
      * PTZ and picture-in-picture: a start can open with a keyframe of the recording stream (both lenses stacked, or the
      * wide lens at 3840×2160): the wrong picture for these (PTZ: only the latter). Held back until a live-sized one-lens keyframe,
@@ -209,7 +238,7 @@ internal class LiveStream(
         if (lens == Lens.BOTH) {
             // A (re)start goes back to the remembered lens: ask for both again once it flows, and hold the output.
             switchDue = true
-            synchronized(this) { bothGate = true; switchSentAt = 0L }
+            synchronized(this) { bothGate = true; switchSentAt = 0L; bothShowing = false }
         }
         if (lens == Lens.PTZ || lens == Lens.PIP_WIDE || lens == Lens.PIP_PTZ) synchronized(this) { pipGate = true; pipGateSince = System.currentTimeMillis() }
         if (!session.sendMediaPayloadLevel2(Cmd.START_REALTIME_MEDIA, channel, payload)) log("[live ch$channel] start not sent (no level-2 key)")
@@ -239,22 +268,20 @@ internal class LiveStream(
         return true
     }
 
-    /** BOTH: whether this unit opens (or is past) the gate; logs how it opened. */
+    /** BOTH: whether this unit is shown (see [bothVerdict]); logs the picture coming and going. */
     private fun passesBothGate(keyframe: Boolean, w: Int, h: Int): Boolean = synchronized(this) {
         if (!bothGate) return true
-        if (switchSentAt == 0L || !keyframe) return false
+        if (switchSentAt == 0L) return false
         val waited = System.currentTimeMillis() - switchSentAt
-        if (stacked(w, h)) {
-            bothGate = false
-            log("[live ch$channel] both lenses on screen ${w}x$h, $waited ms after asking")
-            return true
+        val verdict = bothVerdict(bothShowing, keyframe, w, h, waited)
+        when (verdict) {
+            BothGate.HOLD -> if (bothShowing) log("[live ch$channel] a ${w}x$h keyframe after both lenses: held until the next stacked one")
+            BothGate.SHOW, BothGate.OPEN -> if (!bothShowing) log("[live ch$channel] both lenses on screen ${w}x$h, $waited ms after asking")
+            BothGate.LATE -> log("[live ch$channel] no stacked picture $waited ms after asking: showing ${w}x$h")
         }
-        if (waited >= BOTH_WAIT_MS) {
-            bothGate = false
-            log("[live ch$channel] no stacked picture $waited ms after asking: showing ${w}x$h")
-            return true
-        }
-        false
+        bothShowing = verdict != BothGate.HOLD
+        if (verdict == BothGate.OPEN || verdict == BothGate.LATE) bothGate = false
+        verdict != BothGate.HOLD
     }
 
     private fun onFrame(f: P2PFrame) {
@@ -310,10 +337,10 @@ internal class LiveStream(
             }
         }
         val u = assembler.push(f.raw) { annexbOf(it, f.signCode) } ?: return
-        // BOTH: the unit that asks for both lenses is from before the switch (often the recording's stacked keyframe,
-        // followed by one-lens frames): never shown, so the gate opens on a stacked keyframe that comes after it.
-        val switchUnit = switchDue
-        if (switchUnit) sendSwitch()
+        // BOTH: the unit that asks for both lenses is the start's answer, from before the switch (the remembered single
+        // lens, or a stacked keyframe: the recording's, followed by single-lens frames, or both lenses already). The
+        // gate shows it only if it is a stacked keyframe.
+        if (switchDue) sendSwitch()
         if (awaitingKeyframe) {
             if (!u.keyframe) return
             awaitingKeyframe = false
@@ -334,7 +361,7 @@ internal class LiveStream(
         var h = spsSize?.second ?: u.height
         if (w <= 0 || h <= 0) { w = u.width; h = u.height }
         flowing = true
-        if (switchUnit || !passesBothGate(u.keyframe, w, h) || !passesPipGate(u.keyframe, w, h)) { gatedUnits++; return }
+        if (!passesBothGate(u.keyframe, w, h) || !passesPipGate(u.keyframe, w, h)) { gatedUnits++; return }
         width = w; height = h
         if (firstFrameMs == null) {
             firstFrameMs = System.currentTimeMillis() - startedAt
@@ -372,7 +399,7 @@ internal class LiveStream(
         val c = Audio.codecOf(frame) ?: return
         val body = if (Audio.isSealed(frame) && decoder.mediaKey != null) decoder.openAudio(frame) else if (frame.size > Audio.HEADER) frame.copyOfRange(Audio.HEADER, frame.size) else null
         if (body == null || body.isEmpty()) return
-        if (params == null || bothGate || pipGate) return
+        if (params == null || (bothGate && !bothShowing) || pipGate) return
         audioFrames++
         sink.onAudio(if (lastVideoTs > 0) lastVideoTs else System.currentTimeMillis(), body, c)
     }

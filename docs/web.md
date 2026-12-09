@@ -60,7 +60,9 @@ browser ──HTTP/WS──► server.mjs (EufyMega) ──P2P──► HomeBase
 ```
 
 - The server holds **one** long-lived eufy session. Wired stations (the HomeBase) keep a warm P2P
-  connection, so opening a live view skips the cold handshake the phone app pays every time.
+  connection, so opening a live view skips the cold handshake the phone app pays every time. The device and its
+  cloud record are served from memory too (refreshed in the background once a minute old), so no cloud round trip
+  comes before a start.
 - **Live view, low-latency mode (default):** `cam.live()` → every access unit forwarded as it arrives
   (`/ws/live?mode=frames&sn=…`, 16-byte header + Annex-B) → WebCodecs `VideoDecoder` → canvas. Frames are
   paced by the camera's own millisecond clock through an adaptive jitter buffer (95th-percentile lateness,
@@ -230,7 +232,9 @@ frames newer than the last one sent, paced like 24/7 playback. Details in
   played footage it's instant: ~20–75 ms to a picture. Otherwise the feed is stopped and restarted at the new
   time. Frames still in flight from the old feed are filtered out. `hold` shows one frame and stays paused;
   that's how scrub previews work. The HomeBase serves one 24/7 playback at a time, so a new one replaces the old.
-  A new play goes out at most every 1.5 s (a seek waits its turn and the latest place wins); the pause and new play
+  A new play goes out at most every 1.5 s (a seek waits its turn and the latest place wins), and a seek to where the
+  play under way already goes (within 2 s after its start, like the hold-seek the page sends right after opening)
+  takes that play's answer (holding on its first frame) instead of asking again; the pause and new play
   cancel a search still under way (the new place answers in 0.5–1.9 s), while older footage can take up to ~4.6 s
   to start.
 - The stretch not saved yet can't be played (a 6001 there is accepted but sends nothing). Resting on an event

@@ -55,7 +55,9 @@ moves under it. Its right end today is live; everything left of it is the record
 **Live grid.** Up to 8 cameras live at once, sound off. Tiles are placed by a best-fit layout
 (`app/src/grid_layout.rs`, a port of the Android app's): each tile keeps its picture shape, PTZ cameras get their own
 block, and the arrangement that shows the most picture wins. Pick which cameras to show; click a tile to open its
-player.
+player. The tiles start together; the core gives their handshakes to the HomeBase one at a time, live views before
+the control session and the spare (lookups that arrive together get the same session port, which only one session
+can have; see `android/core/PROTOCOL.md`).
 
 **Events tab.** Every camera's events, newest first, as one feed across days. Filter by camera and by what was
 detected. Click one to play it. Each event has a download button (the one playing also has delete), and "Choose

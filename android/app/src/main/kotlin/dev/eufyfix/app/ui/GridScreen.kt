@@ -181,7 +181,6 @@ private class Tile(val sn: String, private val model: AppModel, /** The lens ask
         /** A start with no picture by then is tried again (battery cameras wake in 1.5–3.3 s, ~5 s with others
          *  streaming over the HomeBase's radio; the start itself is re-sent every 3 s meanwhile). */
         const val START_DEADLINE_MS = 10_000L
-        const val STAGGER_MS = 350L
     }
 
     fun release() {
@@ -243,17 +242,12 @@ fun GridScreen(model: AppModel, onOpen: (sn: String) -> Unit, onClose: () -> Uni
     LaunchedEffect(cams.map { it.sn }) {
         val want = cams.map { it.sn }.toSet()
         for (sn in tiles.keys.toList()) if (sn !in want) tiles.remove(sn)?.release()
-        // One after another, a moment apart: four handshakes at the same instant collided on the HomeBase (two
-        // sessions given the same port), and four battery cameras waking at once over its radio left one with no
-        // video until it was asked again. The first starts at once.
+        // All at once: the core gives their handshakes to the HomeBase one at a time (lookups that arrive together
+        // get the same port), so the starts, and battery cameras waking over its radio, still come apart.
         // Battery cameras first: they take longest to wake (2–3 s against ~1 s for a wired one).
-        var first = true
         for (sn in want.sortedBy { sn -> cams.firstOrNull { it.sn == sn }?.battery == null }) {
             val t = tiles.getOrPut(sn) { Tile(sn, model, lensFor(sn)) }
-            if (t.running) continue
-            if (!first) delay(Tile.STAGGER_MS)
-            first = false
-            t.start()
+            if (!t.running) t.start()
         }
     }
     // Lenses shown apart need both in the frame (together again: the camera's own choice).
@@ -272,7 +266,7 @@ fun GridScreen(model: AppModel, onOpen: (sn: String) -> Unit, onClose: () -> Uni
         val goBackground = Runnable { tiles.values.forEach { it.stop() } }
         val obs = androidx.lifecycle.LifecycleEventObserver { _, e ->
             if (e == androidx.lifecycle.Lifecycle.Event.ON_STOP) main.postDelayed(goBackground, BACKGROUND_GRACE_MS)
-            else if (e == androidx.lifecycle.Lifecycle.Event.ON_START) { main.removeCallbacks(goBackground); if (!leaving) tiles.values.toList().forEachIndexed { i, t -> main.postDelayed({ if (!leaving && tiles[t.sn] === t) t.start() }, i * Tile.STAGGER_MS) } }
+            else if (e == androidx.lifecycle.Lifecycle.Event.ON_START) { main.removeCallbacks(goBackground); if (!leaving) tiles.values.toList().forEach { it.start() } }
         }
         lifecycle.addObserver(obs)
         onDispose { main.removeCallbacks(goBackground); lifecycle.removeObserver(obs) }

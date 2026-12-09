@@ -3,7 +3,8 @@
 //!
 //! Each frame's lateness is how far behind the earliest-ever mapping it arrived. The buffer delay tracks the
 //! 95th percentile of recent lateness (+30 ms), rising fast and decaying slowly, so a clean link runs with
-//! ~60 ms of delay and a Wi-Fi hiccup buys more slack only while it's needed.
+//! ~60 ms of delay and a Wi-Fi hiccup buys more slack only while it's needed. The decay (3% a frame) brings the
+//! delay back under 200 ms about 10 s after a 1 s stall; at 1% it lingered 15–20 s, a long time spent behind live.
 //!
 //! `speed` divides timestamp deltas (24/7 playback at 2x arrives with 2 s of footage per second).
 //! Not thread safe: callers hold a lock.
@@ -114,7 +115,7 @@ impl Pacer {
             self.scratch[..n].sort_unstable();
             let p95 = self.scratch[((n as f64 * 0.95) as usize).min(n - 1)] as f64 / 1e6;
             let target = (p95 + 30.0).clamp(self.min_jitter_ms, 1500.0);
-            self.jitter_ms += (target - self.jitter_ms) * if target > self.jitter_ms { 0.2 } else { 0.01 };
+            self.jitter_ms += (target - self.jitter_ms) * if target > self.jitter_ms { 0.2 } else { 0.03 };
             // Every full window: if even the best frame arrived late, the mapping is stale (a stall or clock
             // drift); move it later so lateness measures jitter again, not a permanent offset.
             self.since_shift += 1;

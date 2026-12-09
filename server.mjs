@@ -657,9 +657,20 @@ async function deviceList({ fresh = false } = {}) {
   }
   return listLoad.job;
 }
+/**
+ * One device's cloud record. A held one is served whatever its age, and refreshed in the background once it is a
+ * minute old: live starts read it, and waiting on the cloud there put a round trip in front of every start after a
+ * minute idle. Only a device not held yet (first use, or after a rename) waits for the list.
+ */
 async function deviceRecord(sn) {
   const hit = recordCache.get(sn);
-  if (hit && Date.now() - hit.at < 60_000) return hit.rec;
+  if (hit) {
+    if (Date.now() - hit.at >= 60_000) {
+      hit.at = Date.now(); // (a failed refresh is tried again a minute later, not on every call)
+      deviceList().catch((e) => logger.warn("[eufy] device list refresh:", errMsg(e)));
+    }
+    return hit.rec;
+  }
   const list = await deviceList();
   const rec = list.find((d) => d.sn === sn);
   if (!rec) throw httpError(404, `no device ${sn}`);

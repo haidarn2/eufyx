@@ -176,6 +176,10 @@ struct Item { ts: i64, video: bool, key: bool, data: Arc<Vec<u8>>, codec: VideoC
 #[derive(Clone, Copy)]
 struct Gate { from: i64, at: i64, seek: bool }
 
+/// Whether a seek to `t` is answered by the seek play starting at `from`: its first keyframe is at or after `from`, and
+/// a seek's own play would start `PRE_ROLL_S` before `t`, so anything from there to `t` is the same place.
+fn feed_goes_to(from: i64, t: i64) -> bool { t >= from && t - from <= PRE_ROLL_S * 1000 }
+
 struct Segment { items: Vec<Item>, bytes: usize }
 
 struct St {
@@ -403,8 +407,9 @@ impl Player {
         // A search still under way is simply replaced: the pause and the new play cancel it. (Measured 2026-12-08:
         // sent 0.3–3 s into a slow search on the same connection, the new place played 0.5–1.9 s later, 8 of 8; a play
         // on a fresh connection right after giving a search up never answered, 0 of 3.) Never more than one play every
-        // MIN_FEED_GAP_MS, though, the latest place winning: three in as many seconds wedged it.
-        if seek && st.gate.is_some() && now - st.last_feed_at < MIN_FEED_GAP_MS {
+        // MIN_FEED_GAP_MS, though, the latest place winning: three in as many seconds wedged it. (Whether or not the
+        // play before has landed: a quick one lands in half a second.)
+        if seek && st.feed != 0 && now - st.last_feed_at < MIN_FEED_GAP_MS {
             st.deferred_feed = Some(from_ts);
             st.gate = Some(Gate { from: from_ts, at: now, seek: true });
             st.awaiting_since = now;
@@ -636,6 +641,11 @@ impl Player {
                 st.history_bytes = st.history.iter().map(|i| i.data.len()).sum();
                 st.last_released = None;
                 self.throttle(st);
+            } else if st.gate.map(|g| g.seek && feed_goes_to(g.from, t)).unwrap_or(false) {
+                // The play under way (or waiting its turn) is already for this place, e.g. the open a hold-seek
+                // follows at once: its answer is this seek's. Asking again would wait out MIN_FEED_GAP_MS, drop that
+                // answer meanwhile and play twice (~1.8 s later).
+                (self.log)(&format!("{} seek: the play under way is for there", self.tag));
             } else {
                 (self.log)(&format!("{} seek: refeed from the HomeBase", self.tag));
                 st.keep(&all);
@@ -678,5 +688,22 @@ impl Player {
         (self.log)(&format!("{} stopped after {} s: first frame {:?} ms, {v} video, {au} audio, {dropped} dropped, {feeds} feeds{}",
             self.tag, (now_ms() - self.t0) / 1000, first, error.as_ref().map(|e| format!(", {e}")).unwrap_or_default()));
         if notify { self.sink.on_end(error); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_seek_to_where_the_play_under_way_goes_asks_nothing_new() {
+        let t = 1_765_000_123_456;
+        // The open asks for whole seconds (begin_time), and a hold-seek to the same time follows at once.
+        assert!(feed_goes_to(t / 1000 * 1000, t));
+        // A seek's own play starts 2 s early: a second seek anywhere in that pre-roll is the same place.
+        assert!(feed_goes_to(t - 2_000, t));
+        assert!(!feed_goes_to(t - 2_001, t));
+        // Before where the play starts: its first keyframe would be past the time asked for.
+        assert!(!feed_goes_to(t + 1, t));
     }
 }

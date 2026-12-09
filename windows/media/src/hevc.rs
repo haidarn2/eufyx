@@ -280,7 +280,7 @@ impl Sps {
 }
 
 pub fn parse_sps(nal: &[u8]) -> ParseResult<Sps> {
-    let data = rbsp(&nal[2..], 4096);
+    let data = rbsp(nal.get(2..).unwrap_or(&[]), 4096);
     let mut r = BitReader::new(&data);
     r.skip(4); // vps id
     let max_sub_layers_minus1 = r.u(3);
@@ -390,6 +390,11 @@ pub fn parse_sps(nal: &[u8]) -> ParseResult<Sps> {
     if width == 0 || height == 0 || width > 8192 || height > 8192 {
         return Err(format!("bad picture size {width}x{height}"));
     }
+    // (Checked sums: each offset is a parsed value of any size.)
+    let crop_fits = |a: u32, b: u32, unit: u32, size: u32| a.checked_add(b).and_then(|s| s.checked_mul(unit)).is_some_and(|s| s < size);
+    if !crop_fits(cl, cr, sub_w, width) || !crop_fits(ct, cb, sub_h, height) {
+        return Err("bad cropping window".into());
+    }
     Ok(Sps {
         id,
         profile_idc,
@@ -476,7 +481,7 @@ pub struct Pps {
 }
 
 pub fn parse_pps(nal: &[u8]) -> ParseResult<Pps> {
-    let data = rbsp(&nal[2..], 4096);
+    let data = rbsp(nal.get(2..).unwrap_or(&[]), 4096);
     let mut r = BitReader::new(&data);
     let id = r.ue();
     let sps_id = r.ue();
@@ -599,7 +604,7 @@ pub struct SliceHeader {
 pub fn parse_slice_header(nal: &[u8], sps_of_pps: impl Fn(u32) -> Option<(Arc<Sps>, Arc<Pps>)>) -> ParseResult<(SliceHeader, Arc<Sps>, Arc<Pps>)> {
     let t = nal_type(nal);
     // The header is short: unescape only its start.
-    let data = rbsp(&nal[2..], 512);
+    let data = rbsp(nal.get(2..).unwrap_or(&[]), 512);
     let mut r = BitReader::new(&data);
     let mut h = SliceHeader { first_slice_in_pic: r.u1(), pic_output: true, ..Default::default() };
     if is_irap(t) {

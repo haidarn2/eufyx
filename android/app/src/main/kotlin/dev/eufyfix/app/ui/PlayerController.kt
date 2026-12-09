@@ -159,7 +159,10 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
      */
     fun headSec(st: StreamPlayer.State): Int? {
         val seeking = st.seekingTo
-        if (st.handingOver && pending == "cont" && seeking != null) return ((seeking / 1000) - dayStartSec()).toInt()
+        // A 24/7 seek under way: where it's going, until a picture from there is on screen. The picture's clock
+        // would show the stream being left: from live, "now" for a moment between the recording taking over and
+        // its first picture.
+        if (seeking != null && tab == "playback" && (mode == "cont" || pending == "cont")) return ((seeking / 1000) - dayStartSec()).toInt()
         if (st.handingOver && pending == "clip") clip?.let { return it.startSec }
         // Left live for the past, live's picture still up and the switch not under way yet (the player's state lags
         // the tap by a frame): where it's going. Live's own clock would put the playhead on "now" for a moment.
@@ -1237,8 +1240,12 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
             // A seek the HomeBase never answered: a fresh connection at once gets no answer either (measured
             // 2026-12-08, 0 of 3), so give it a few seconds first.
             if (unanswered) showHint("The HomeBase is busy. Trying again in a moment…")
+            val (askedMs, askedDay) = targetMs to day
             kotlinx.coroutines.delay(if (unanswered) 8_000 else 150)
             if (tab != "playback" || mode != "cont" || backgrounded) return@collect
+            // Meanwhile the user went elsewhere (another place, another day) or it plays again: leave that alone.
+            val phase = player.state.value.phase
+            if (targetMs != askedMs || day != askedDay || (phase != StreamPlayer.Phase.ERROR && phase != StreamPlayer.Phase.ENDED)) return@collect
             android.util.Log.d("eufy-app", "24/7 stream ${if (st.phase == StreamPlayer.Phase.ERROR) "failed (${scrubIds(st.error)})" else "ended"} at ${clock12(sec, seconds = true)}: opening it again")
             showHint("Reconnecting to the recording…")
             stopPlayback()

@@ -9,10 +9,12 @@
 //! picture-in-picture). Both lenses have no start fields that work on this firmware, and the camera's last lens
 //! choice is sticky, so "both" is the plain start followed, at the first video of that start, by 1350/6202
 //! `{camera_id:0, channel_id, msgType:16}` on the same session (both lenses within ~0.35 s; the first ~2 s may be
-//! 2688×3040). The unit that answered the start isn't shown (it is the sticky lens, or the recording's 2688×3040 keyframe
-//! with the sticky lens behind it); then nothing until a stacked keyframe (or 2 s), so the picture doesn't flip from one
-//! lens to two and back. The PTZ lens and picture-in-picture likewise wait (≤ 3 s) past a leading recording keyframe. Frame sizes come from each
-//! keyframe's own SPS.
+//! 2688×3040). For 2 s after the 6202 a unit is shown only while the latest keyframe was stacked, the unit that answered
+//! the start included: a stacked one (the recording's 2688×3040, or both lenses already) is the first picture at once,
+//! the sticky single lens waits for the next stacked keyframe, and a single-lens keyframe after a stacked one holds the
+//! picture until the next stacked one, so it doesn't flip from two lenses to one and back. The PTZ lens and
+//! picture-in-picture likewise wait (≤ 3 s) past a leading recording keyframe. Frame sizes come from each keyframe's
+//! own SPS.
 //!
 //! A camera that is its own station (no HomeBase: `own_session`) takes the SDK's own-session start instead
 //! (`startLiveMedia` / `startLiveJson`, index.js ~18100–18245): outer 1700 `{commandType: 1000, data: {…, encryptkey}}`
@@ -79,18 +81,43 @@ pub(crate) fn own_session_start(channel: u8, account_id: &str, encrypt_key: &str
 /// Both lenses stacked (wide over PTZ): a frame clearly taller than wide.
 pub(crate) fn stacked(w: i32, h: i32) -> bool { w > 0 && h as f32 > w as f32 * 0.9 }
 
-#[derive(Debug, PartialEq)]
-enum Gate { Hold, Open, Late }
-
-/// The layout gate on one unit: (deadline, stacked wanted). Opens on a keyframe of the layout wanted (stacked, or
-/// a live-sized single picture: not a 2688×3040 / 3840×2160 recording keyframe), or on any keyframe once the
-/// deadline has passed; holds everything else.
-fn gate_verdict(g: (Instant, bool), keyframe: bool, w: i32, h: i32, now: Instant) -> Gate {
-    let wanted = if g.1 { stacked(w, h) } else { !stacked(w, h) && w <= 1920 };
-    if !keyframe { Gate::Hold } else if wanted { Gate::Open } else if now >= g.0 { Gate::Late } else { Gate::Hold }
+/// Showing nothing (or, for both lenses, only what follows a stacked keyframe) until the layout asked for arrives.
+#[derive(Clone, Copy)]
+struct ShapeGate {
+    /// Past this, the next keyframe is shown whatever its layout and the gate is done.
+    until: Instant,
+    /// Both lenses wanted (a stacked picture); else one live-sized lens.
+    stacked: bool,
+    /// Both lenses: the latest keyframe was stacked, so the units after it are shown.
+    showing: bool,
 }
 
-/// How long after the 6202 the "both" stream waits for a stacked keyframe before showing whatever comes.
+#[derive(Debug, PartialEq)]
+enum Gate {
+    /// Not shown.
+    Hold,
+    /// Shown, and the gate stays: both lenses, before the deadline.
+    Show,
+    /// Shown, and the gate is done: the layout asked for.
+    Open,
+    /// Shown, and the gate is done: the deadline passed without the layout asked for.
+    Late,
+}
+
+/// The layout gate on one unit. One lens opens on a live-sized single-picture keyframe (not a 2688×3040 / 3840×2160
+/// recording keyframe). Both lenses show a unit while the latest keyframe was stacked, until the deadline: the start's
+/// answer can be a stacked recording keyframe with the camera's sticky single lens right behind it, so a single-lens
+/// keyframe closes the gate again until the next stacked one. Past the deadline any keyframe opens it.
+fn gate_verdict(g: ShapeGate, keyframe: bool, w: i32, h: i32, now: Instant) -> Gate {
+    let late = now >= g.until;
+    if !keyframe {
+        return if !g.showing { Gate::Hold } else if late { Gate::Open } else { Gate::Show };
+    }
+    let wanted = if g.stacked { stacked(w, h) } else { !stacked(w, h) && w <= 1920 };
+    if wanted { if g.stacked && !late { Gate::Show } else { Gate::Open } } else if late { Gate::Late } else { Gate::Hold }
+}
+
+/// How long after the 6202 the "both" stream shows only what follows a stacked keyframe before showing whatever comes.
 const BOTH_WAIT: Duration = Duration::from_secs(2);
 /// How long after a PTZ / picture-in-picture start a recording keyframe is held back.
 const ONE_WAIT: Duration = Duration::from_secs(3);
@@ -123,8 +150,8 @@ struct State {
     sps_size: Option<(i32, i32)>,
     /// "Both": a start went out and its first video hasn't come yet (then the 6202 is sent).
     want_6202: bool,
-    /// Showing nothing until a keyframe of the layout asked for (deadline, stacked wanted), or the deadline passes.
-    shape_gate: Option<(Instant, bool)>,
+    /// Holding back what isn't the layout asked for (see [`gate_verdict`]).
+    shape_gate: Option<ShapeGate>,
 }
 
 pub(crate) struct LiveStream {
@@ -244,7 +271,9 @@ impl LiveStream {
             // A start can open with a recording keyframe (2688×3040 both lenses, or 3840×2160 wide): for the PTZ lens
             // or a picture-in-picture that's the wrong picture, so wait for the live one (the wide lens is right
             // either way: a stacked frame is cropped to its top).
-            if matches!(self.lens, Some(Lens::Ptz | Lens::PipWide | Lens::PipPtz)) { st.shape_gate = Some((Instant::now() + ONE_WAIT, false)); }
+            if matches!(self.lens, Some(Lens::Ptz | Lens::PipWide | Lens::PipPtz)) {
+                st.shape_gate = Some(ShapeGate { until: Instant::now() + ONE_WAIT, stacked: false, showing: false });
+            }
             ko
         };
         if self.own_session {
@@ -345,21 +374,37 @@ impl LiveStream {
             let ch = self.channel;
             if self.session.send_control_level2(6202, ch, j::json!({"camera_id": 0, "channel_id": ch, "msgType": 16}), 0) {
                 (self.log)(&format!("[live ch{ch}] both lenses asked for (6202) after the first frame ({w}x{h}, {} ms)", self.started.elapsed().as_millis()));
-                st.shape_gate = Some((Instant::now() + BOTH_WAIT, true));
-                // This unit is the start's answer: the camera's sticky lens, or the recording's stacked keyframe
-                // (2688×3040) with that lens right behind it. Both lenses come with the next keyframe (~0.35 s).
-                return None;
+                // This unit is the start's answer: the camera's sticky lens, or a stacked keyframe (the recording's
+                // 2688×3040 with that lens right behind it, or both lenses already). The gate below shows a stacked
+                // one at once; the single lens waits for both lenses, which come with a keyframe ~0.35 s later.
+                st.shape_gate = Some(ShapeGate { until: Instant::now() + BOTH_WAIT, stacked: true, showing: false });
             }
         }
         if let Some(g) = st.shape_gate {
-            // Show nothing until the layout asked for arrives (from a keyframe), so the picture doesn't jump from one
-            // layout to another and back.
+            // Show only the layout asked for (as each keyframe says), so the picture doesn't jump from one layout to
+            // another and back.
+            let what = if g.stacked { "both-lens" } else { "live" };
             match gate_verdict(g, u.keyframe, w, h, Instant::now()) {
-                Gate::Hold => return None,
-                Gate::Open => (self.log)(&format!("[live ch{}] {} picture ({w}x{h}) at {} ms", self.channel, if g.1 { "both-lens" } else { "live" }, self.started.elapsed().as_millis())),
-                Gate::Late => (self.log)(&format!("[live ch{}] the layout asked for didn't come in time: showing {w}x{h} as it comes", self.channel)),
+                Gate::Hold => {
+                    if g.showing {
+                        (self.log)(&format!("[live ch{}] a {w}x{h} keyframe after both lenses: held until the next stacked one", self.channel));
+                        st.shape_gate = Some(ShapeGate { showing: false, ..g });
+                    }
+                    return None;
+                }
+                Gate::Show => if !g.showing {
+                    (self.log)(&format!("[live ch{}] {what} picture ({w}x{h}) at {} ms", self.channel, self.started.elapsed().as_millis()));
+                    st.shape_gate = Some(ShapeGate { showing: true, ..g });
+                },
+                Gate::Open => {
+                    if !g.showing { (self.log)(&format!("[live ch{}] {what} picture ({w}x{h}) at {} ms", self.channel, self.started.elapsed().as_millis())); }
+                    st.shape_gate = None;
+                }
+                Gate::Late => {
+                    (self.log)(&format!("[live ch{}] the layout asked for didn't come in time: showing {w}x{h} as it comes", self.channel));
+                    st.shape_gate = None;
+                }
             }
-            st.shape_gate = None;
         }
         st.width = w;
         st.height = h;
@@ -487,13 +532,20 @@ mod tests {
     #[test]
     fn layout_gate() {
         let now = Instant::now();
-        let both = (now + BOTH_WAIT, true);
+        let both = ShapeGate { until: now + BOTH_WAIT, stacked: true, showing: false };
         assert_eq!(gate_verdict(both, false, 1280, 1440, now), Gate::Hold); // never from a P-frame
         assert_eq!(gate_verdict(both, true, 1280, 720, now), Gate::Hold); // the sticky single lens
-        assert_eq!(gate_verdict(both, true, 1280, 1440, now), Gate::Open);
-        assert_eq!(gate_verdict(both, true, 2688, 3040, now), Gate::Open);
+        assert_eq!(gate_verdict(both, true, 1280, 1440, now), Gate::Show);
+        assert_eq!(gate_verdict(both, true, 2688, 3040, now), Gate::Show); // the start's answer, stacked: shown at once
         assert_eq!(gate_verdict(both, true, 1280, 720, now + BOTH_WAIT), Gate::Late);
-        let one = (now + ONE_WAIT, false);
+        assert_eq!(gate_verdict(both, true, 1280, 1440, now + BOTH_WAIT), Gate::Open);
+        // After a stacked keyframe: its P-frames are shown, a single-lens keyframe holds until the next stacked one.
+        let showing = ShapeGate { showing: true, ..both };
+        assert_eq!(gate_verdict(showing, false, 2688, 3040, now), Gate::Show);
+        assert_eq!(gate_verdict(showing, true, 1280, 720, now), Gate::Hold);
+        assert_eq!(gate_verdict(showing, true, 1280, 1440, now), Gate::Show);
+        assert_eq!(gate_verdict(showing, false, 1280, 1440, now + BOTH_WAIT), Gate::Open);
+        let one = ShapeGate { until: now + ONE_WAIT, stacked: false, showing: false };
         assert_eq!(gate_verdict(one, true, 2688, 3040, now), Gate::Hold); // the recording's keyframes
         assert_eq!(gate_verdict(one, true, 3840, 2160, now), Gate::Hold);
         assert_eq!(gate_verdict(one, true, 1280, 720, now), Gate::Open);

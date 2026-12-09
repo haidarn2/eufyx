@@ -143,7 +143,8 @@ internal object EventPlayback {
                     var passed = false
                     var newFrames = 0
                     var any = false
-                    val roundStart = System.currentTimeMillis()
+                    // (Set when this round's turn on the station comes: the wait in its queue isn't the file's silence.)
+                    var roundStart = 0L
                     val roundSink = object : MediaSink {
                         override fun onVideo(codec: VideoCodec, keyframe: Boolean, timestampMs: Long, width: Int, height: Int, data: ByteArray) {
                             any = true
@@ -160,6 +161,7 @@ internal object EventPlayback {
                     b.db.queued(stationSn) {
                         if (h.closed) return@queued
                         val session = b.controlSession(sn)
+                        roundStart = System.currentTimeMillis()
                         // An empty file (or one the station is slow to open) is let go after a while and asked again.
                         download(session, channel, path, 0, roundSink, { h.closed || (!any && System.currentTimeMillis() - roundStart > FOLLOW_FIRST_FRAME_MS) }, log)
                     }

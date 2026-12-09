@@ -149,7 +149,7 @@ pub struct Controller {
     wait_job: Job,
     cont_recoveries: VecDeque<i64>,
     cont_recover_at: i64,
-    cont_recover_pending: Option<(i32, Instant)>,
+    cont_recover_pending: Option<(i32, Instant, i64, NaiveDate)>,
     clip_end_pending: Option<(String, Instant)>,
     last_phase: Phase,
     check_at: Instant,
@@ -1504,10 +1504,12 @@ impl Controller {
                 self.on_clip_end(&c);
             }
         }
-        if let Some((sec, at)) = self.cont_recover_pending {
+        if let Some((sec, at, asked_ms, asked_day)) = self.cont_recover_pending {
             if now >= at {
                 self.cont_recover_pending = None;
-                if self.tab == "playback" && self.mode == Some("cont") && !self.backgrounded {
+                // (Not when the user went elsewhere meanwhile, another place or another day, or it plays again.)
+                let still = self.target_ms == asked_ms && self.day == asked_day && matches!(self.state().phase, Phase::Error | Phase::Ended);
+                if still && self.tab == "playback" && self.mode == Some("cont") && !self.backgrounded {
                     m.log(&format!("[player] 24/7 stream stopped at {}: opening it again", clock12(sec, true)));
                     self.show_hint("Reconnecting to the recording…");
                     self.stop_playback();
@@ -1588,7 +1590,7 @@ impl Controller {
                     // 2026-12-08, 0 of 3), so give it a few seconds first.
                     let wait = if unanswered { 8_000 } else { 150 };
                     if unanswered { self.show_hint("The HomeBase is busy. Trying again in a moment…"); }
-                    self.cont_recover_pending = Some((sec, Instant::now() + Duration::from_millis(wait)));
+                    self.cont_recover_pending = Some((sec, Instant::now() + Duration::from_millis(wait), self.target_ms, self.day));
                 }
             }
         }

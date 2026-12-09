@@ -6,7 +6,8 @@ package dev.eufyfix.app.media
  *
  * Each frame's lateness is how far behind the earliest-ever mapping it arrived. The buffer delay tracks the
  * 95th percentile of recent lateness (+30 ms), rising fast and decaying slowly, so a clean link runs with
- * ~60 ms of delay and a Wi-Fi hiccup buys more slack only while it's needed.
+ * ~60 ms of delay and a Wi-Fi hiccup buys more slack only while it's needed. The decay (3% a frame) brings the
+ * delay back under 200 ms about 10 s after a 1 s stall; at 1% it lingered 15–20 s, a long time spent behind live.
  *
  * `speed` divides timestamp deltas (24/7 playback at 2x arrives with 2 s of footage per second).
  * Not thread safe: call from one thread.
@@ -82,7 +83,7 @@ class Pacer(
             java.util.Arrays.sort(scratch, 0, lateCount)
             val p95 = scratch[(lateCount * 0.95).toInt().coerceAtMost(lateCount - 1)] / 1_000_000.0
             val target = (p95 + 30).coerceIn(minJitterMs, 1500.0)
-            jitterMs += (target - jitterMs) * (if (target > jitterMs) 0.2 else 0.01)
+            jitterMs += (target - jitterMs) * (if (target > jitterMs) 0.2 else 0.03)
             // Every full window: if even the best frame arrived late, the mapping is stale (a stall or clock
             // drift); move it later so lateness measures jitter again, not a permanent offset.
             if (++sinceShift >= lateness.size && lateCount == lateness.size) {

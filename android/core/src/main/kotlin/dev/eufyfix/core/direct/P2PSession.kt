@@ -66,6 +66,9 @@ internal class StationKeyUnavailableException(message: String) : Exception(messa
  * vendor's relay handshake (ListReq_DSK, RLY_HELLO, RLY_PORT, RLY_REQ, then RLY_TO/RLY_PKT and RLY_RDY) routes the
  * session through a eufy relay. The cloud path starts a moment after the LAN one, so at home the LAN wins.
  *
+ * Our sessions to one station take turns at the LAN lookup ([lanTurn], [LanTurnstile]): the HomeBase gives lookups
+ * that arrive together the same session port, which only one session can have.
+ *
  * Threading: one "pump" thread per session receives datagrams, runs timers between reads and calls the frame
  * listeners in order. Listeners must be quick. Sending is safe from any thread.
  */
@@ -80,6 +83,8 @@ internal class P2PSession(
     val label: String = stationSn.takeLast(4),
     private val broadcast: Boolean = true,
     private val cloud: CloudLookup? = null,
+    /** This session's place in the station's LAN lookup line (null: it looks whenever it likes). */
+    private val lanTurn: LanTurnstile.Turn? = null,
 ) : AutoCloseable {
     private val level1Key = P2PWire.level1Key(stationSn, p2pDid)
     private val socket = DatagramSocket(null as java.net.SocketAddress?).apply {
@@ -179,6 +184,8 @@ internal class P2PSession(
     // Pump
 
     private var nextLookupNs = 0L
+    /** When this session first had its LAN lookup turn (the fast lookup cadence counts from then). */
+    private var lanSinceNs: Long? = null
     private var nextPingNs = 0L
     private var nextTimersNs = 0L
     private var connectDeadlineNs = 0L
@@ -233,11 +240,17 @@ internal class P2PSession(
     private fun timers(now: Long) {
         val p = peer
         if (p == null) {
-            if (now >= nextLookupNs) {
-                // Fast at first (a LAN answer takes ~0.3 s), then the SDK's 1 s cadence.
-                nextLookupNs = now + if (now < connectDeadlineNs - 43_000_000_000L) 100_000_000L else 1_000_000_000L
-                sendLookups()
+            // Asked on every tick, so a session that stops looking gives up its turn at once.
+            if (lanTurn?.mayLook(now) != false) {
+                val since = lanSinceNs ?: now.also { lanSinceNs = it }
+                if (now >= nextLookupNs) {
+                    // Fast at first (a LAN answer takes ~0.3 s), then the SDK's 1 s cadence.
+                    nextLookupNs = now + if (now - since < 2_000_000_000L) 100_000_000L else 1_000_000_000L
+                    sendLanLookups()
+                }
             }
+            // The remote path never waits for a turn.
+            sendCloudLookups(now)
             if (now > connectDeadlineNs) close("not reachable within 45 s (${lookupProgress()})")
             return
         }
@@ -280,7 +293,7 @@ internal class P2PSession(
         }
     }
 
-    private fun sendLookups() {
+    private fun sendLanLookups() {
         val payload = byteArrayOf(0, 0)
         val msg = P2PWire.frameMessage(P2PWire.LOCAL_LOOKUP, payload)
         if (broadcast) {
@@ -292,7 +305,6 @@ internal class P2PSession(
         localAddress?.let {
             sendTo(InetSocketAddress(it, P2PWire.LOCAL_LOOKUP_PORT), msg)
         }
-        sendCloudLookups(System.nanoTime())
     }
 
     private val subnetBroadcasts: List<InetAddress> by lazy {
@@ -521,6 +533,16 @@ internal class P2PSession(
                 val addr = InetSocketAddress(from, port)
                 // Only for this station's own answer (it carries its P2P id), from a LAN address, once.
                 val own = len >= 24 && b.copyOfRange(4, 24).contentEquals(didBuf)
+                if (own && lanTurn != null) {
+                    // Another of our sessions has this port (lookups answered together get the same one): answering
+                    // it would only lead to a 500 ms wait and CHECK_CAM to a dead port. Keep looking, at the fast cadence.
+                    if (!lanTurn.claim(addr)) {
+                        log("[p2p $label] lookup answer names a port another session has: looking again")
+                        lanSinceNs = System.nanoTime()
+                        return
+                    }
+                    lanTurn.done()
+                }
                 if (FAST_LAN && !fastTried && own && (from.isSiteLocalAddress || from.isLinkLocalAddress)) beginFast(addr)
                 else beginCheckCam(addr)
             }
@@ -571,6 +593,7 @@ internal class P2PSession(
     private fun onConnected(addr: InetSocketAddress) {
         if (path == null) path = if (addr.address.isSiteLocalAddress || addr.address.isLinkLocalAddress) "LAN" else "direct"
         peer = addr
+        lanTurn?.done()
         connectedAtMs = System.currentTimeMillis()
         lastPeerAnswerNs = System.nanoTime()
         log("[p2p $label] connected ($path) to ${if (path == "LAN") addr.address.hostAddress + ":" + addr.port else "a public address"} after ${System.currentTimeMillis() - createdAt} ms")
@@ -1101,6 +1124,7 @@ internal class P2PSession(
             try { socket.close() } catch (_: Exception) {}
         }, "p2p-close-$label").apply { isDaemon = true }.start()
         scope.cancel()
+        lanTurn?.leave()
         connectedSignal.complete(Unit)
         level2Signal.complete(false)
         log("[p2p $label] closed: $reason (connected: ${peer != null}, level-2: ${level2Key != null}, ${System.currentTimeMillis() - createdAt} ms after start)")

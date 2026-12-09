@@ -120,6 +120,7 @@ fn h264_sps_size(nal: &[u8]) -> Option<(u32, u32)> {
         r.se();
         r.se();
         let n = r.ue();
+        if n > 255 { return None; } // (a damaged SPS: the count is at most 255)
         for _ in 0..n { r.se(); }
     }
     r.ue();

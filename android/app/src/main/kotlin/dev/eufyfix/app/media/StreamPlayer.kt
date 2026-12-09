@@ -242,6 +242,10 @@ class StreamPlayer(compact: Boolean = false) {
         lastVideoNs = 0L
         feed.speed?.let { speed = it.toDouble() }
         resetPacers(speed) // new timeline: the first frame shows at once
+        // The old stream's pictures still queued go too (the last one shown stays up). A recording arrives ahead of
+        // real time, so seconds of it wait here scheduled for later; left in, they were drawn between the new
+        // stream's pictures, and going live flickered between the two until they ran out.
+        video.flush()
         audio.flush()
         runCatching {
             control.execute {

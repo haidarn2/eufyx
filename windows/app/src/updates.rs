@@ -92,7 +92,6 @@ impl Updater {
                 Msg::Installed(Ok(())) => {
                     m.log("[update] new exe in place and started: quitting");
                     self.state = State::Restarting;
-                    crate::tray::post(crate::UserEvent::Quit);
                 }
                 Msg::Installed(Err(e)) => {
                     m.log(&format!("[update] failed: {e}"));
@@ -131,7 +130,11 @@ impl Updater {
         self.state = State::Downloading(rel.clone(), 0.0);
         rt::spawn(async move {
             let r = download_and_swap(&rel, &tx).await;
+            // The new copy is waiting for this one to go. Quit from here, not from the frame that reads the message
+            // below: with the window hidden or minimised none is drawn, and the new copy would give up waiting.
+            let started = r.is_ok();
             tx.send(Msg::Installed(r));
+            if started { crate::tray::post(crate::UserEvent::Quit); }
         });
     }
 

@@ -851,7 +851,8 @@ export class Player {
     const pos = this.headSec();
     if (pos == null || this.tab !== "playback") return;
     const t = Math.min(Math.max(pos + seconds, 0), DAY - 1);
-    if (this.mode === "cont") return this.seekTo(t);
+    // (Into a hole in the footage: the next recording, as when the timeline is let go there.)
+    if (this.mode === "cont") return this.covered(t) ? this.seekTo(t) : this.seekNear(t);
     const c = this.clip;
     if (!c) return;
     const v = this.el.clipVideo;
