@@ -176,10 +176,10 @@ web (headless Chrome and Edge here can't decode H.265).
   the device's zone) for days and "today".
 - eufy keeps one session per account + openudid (clients with the same id kick each other out) and caps sessions by
   client kind; each app signs in with its own id. eufy keeps one push token per sign-in.
-- Older 24/7 footage takes 0.6–4.6 s to start (no-answer limit 8 s, 12 s for "no footage"). **Never ask for a new
-  place before the last one answered**: a pause + play sent while the HomeBase is still finding the last place
-  wedged 24/7 for that camera for over 25 s (fresh connections didn't help; fine again within 2.5 min). All three
-  apps hold the newer seek until the older one answers (latest wins). There is no cancel for a search under way.
+- Older 24/7 footage takes 0.6–4.6 s to start (no-answer limit 8 s, 12 s for "no footage"). A seek cancels the
+  search under way on the **same connection** (pause, then play elsewhere: the new place in 0.5–1.9 s, 8 of 8). A
+  play on a **fresh connection** right after giving a search up never answers (0 of 3, even 3 s later), so a stuck
+  24/7 stream waits ~8 s before it's reopened. At most one play every 1.5 s. (Probe: `research p2 pb`, 2026-12-08.)
 - SDK writes (RTSP, live quality) change the camera but not eufy's cloud copy, so a reboot reverts them. The native
   cores upload confirmed settings changes to the cloud copy themselves.
 - The PTZ can't tilt above about the wide lens's horizon line.

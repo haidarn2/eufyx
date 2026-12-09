@@ -219,10 +219,7 @@ private const val QUEUE_MAX_BYTES = 48L * 1024 * 1024
         private var lastFeedAt = 0L
         private var deferredFeed: Long? = null
         private var reasked = false
-        /**
-         * The feed last asked for has answered: video near [feedFrom] has come. Scrubbing waits for this before asking
-         * again (see startFeed); not tied to tracing.
-         */
+        /** The feed last asked for has answered: video near [feedFrom] has come (for the re-ask; not tied to tracing). */
         @Volatile private var gotAny = false
         /** Where the feed last asked for starts (epoch ms). */
         @Volatile private var feedFrom = 0L
@@ -311,12 +308,11 @@ private const val QUEUE_MAX_BYTES = 48L * 1024 * 1024
             // Scrubbing: a refeed right after another one waits a moment (the latest place wins), so the HomeBase
             // isn't restarted dozens of times a second and gets to answer the place the timeline came to rest on.
             val now = System.currentTimeMillis()
-            // It waits for the HomeBase to answer the play before (however long that takes, up to REASK_MS when it
-            // counts as stuck): asked again while it's still finding the last place (0.3–4.6 s for older footage), the
-            // HomeBase stopped answering 24/7 for this camera for minutes, on fresh connections too (2026-12-08).
-            // (And never more than one play every MIN_FEED_GAP_MS: three in as many seconds wedged it as well.)
-            if (seek && gate != null && (!gotAny || now - lastFeedAt < MIN_FEED_GAP_MS)) {
-                if (deferredFeed == null) log("$tag seek waits: the one before not answered yet (${now - lastFeedAt} ms ago)")
+            // A search still under way is simply replaced: the pause and the new play cancel it. (Measured 2026-12-08:
+            // sent 0.3–3 s into a slow search on the same connection, the new place played 0.5–1.9 s later, 8 of 8; a play
+            // on a fresh connection right after giving a search up never answered, 0 of 3.) Never more than one play every
+            // MIN_FEED_GAP_MS, though, the latest place winning: three in as many seconds wedged it.
+            if (seek && gate != null && now - lastFeedAt < MIN_FEED_GAP_MS) {
                 deferredFeed = fromTs
                 gate = Gate(fromTs, now, true)
                 awaitingSince = now
@@ -515,7 +511,7 @@ private const val QUEUE_MAX_BYTES = 48L * 1024 * 1024
                         if (lastQueuedTs > Long.MIN_VALUE) startFeed(lastQueuedTs + 1)
                     }
                     if (playDueAt != 0L && now >= playDueAt) sendPlay()
-                    deferredFeed?.let { f -> if (gotAny && now - lastFeedAt >= MIN_FEED_GAP_MS) { deferredFeed = null; startFeed(f, seek = true) } }
+                    deferredFeed?.let { f -> if (now - lastFeedAt >= MIN_FEED_GAP_MS) { deferredFeed = null; startFeed(f, seek = true) } }
                     if (feed != 0 && gate != null && playDueAt == 0L && !gotAny && !reasked && now - lastFeedAt > REASK_MS) {
                         // Still nothing: end here, and the player reopens it on a fresh connection, at the latest place
                         // asked for (a backstop for a session that went away, e.g. with the old network; a slow start

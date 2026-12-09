@@ -1234,7 +1234,10 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
             if (contRecoveries.size >= 3) return@collect
             contRecoveries.addLast(now)
             contRecoverAt = now
-            kotlinx.coroutines.delay(150)
+            // A seek the HomeBase never answered: a fresh connection at once gets no answer either (measured
+            // 2026-12-08, 0 of 3), so give it a few seconds first.
+            if (unanswered) showHint("The HomeBase is busy. Trying again in a moment…")
+            kotlinx.coroutines.delay(if (unanswered) 8_000 else 150)
             if (tab != "playback" || mode != "cont" || backgrounded) return@collect
             android.util.Log.d("eufy-app", "24/7 stream ${if (st.phase == StreamPlayer.Phase.ERROR) "failed (${scrubIds(st.error)})" else "ended"} at ${clock12(sec, seconds = true)}: opening it again")
             showHint("Reconnecting to the recording…")

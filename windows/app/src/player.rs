@@ -1584,7 +1584,11 @@ impl Controller {
                 if self.cont_recoveries.len() < 3 {
                     self.cont_recoveries.push_back(now);
                     self.cont_recover_at = now;
-                    self.cont_recover_pending = Some((sec, Instant::now() + Duration::from_millis(150)));
+                    // A seek the HomeBase never answered: a fresh connection at once gets no answer either (measured
+                    // 2026-12-08, 0 of 3), so give it a few seconds first.
+                    let wait = if unanswered { 8_000 } else { 150 };
+                    if unanswered { self.show_hint("The HomeBase is busy. Trying again in a moment…"); }
+                    self.cont_recover_pending = Some((sec, Instant::now() + Duration::from_millis(wait)));
                 }
             }
         }

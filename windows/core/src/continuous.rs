@@ -211,7 +211,7 @@ struct St {
     last_feed_at: i64,
     deferred_feed: Option<i64>,
     reasked: bool,
-    /// The feed last asked for has answered: video near `feed_from` has come. Scrubbing waits for this.
+    /// The feed last asked for has answered: video near `feed_from` has come (for the re-ask).
     got_any: bool,
     /// Where the feed last asked for starts (epoch ms).
     feed_from: i64,
@@ -400,12 +400,11 @@ impl Player {
 
     fn start_feed(&self, st: &mut St, from_ts: i64, seek: bool) {
         let now = now_ms();
-        // Scrubbing: a refeed waits for the HomeBase to answer the play before (the latest place wins), however long
-        // that takes up to REASK_MS, when it counts as stuck. Asked again while it was still finding the last place
-        // (0.3–4.6 s for older footage), it stopped answering 24/7 for that camera for minutes, on fresh connections
-        // too (2026-12-08). And never more than one play every MIN_FEED_GAP_MS.
-        if seek && st.gate.is_some() && (!st.got_any || now - st.last_feed_at < MIN_FEED_GAP_MS) {
-            if st.deferred_feed.is_none() { (self.log)(&format!("{} seek waits: the one before not answered yet ({} ms ago)", self.tag, now - st.last_feed_at)); }
+        // A search still under way is simply replaced: the pause and the new play cancel it. (Measured 2026-12-08:
+        // sent 0.3–3 s into a slow search on the same connection, the new place played 0.5–1.9 s later, 8 of 8; a play
+        // on a fresh connection right after giving a search up never answered, 0 of 3.) Never more than one play every
+        // MIN_FEED_GAP_MS, though, the latest place winning: three in as many seconds wedged it.
+        if seek && st.gate.is_some() && now - st.last_feed_at < MIN_FEED_GAP_MS {
             st.deferred_feed = Some(from_ts);
             st.gate = Some(Gate { from: from_ts, at: now, seek: true });
             st.awaiting_since = now;
@@ -572,7 +571,7 @@ impl Player {
                 }
                 if st.play_due_at != 0 && now >= st.play_due_at { self.send_play(st); }
                 if let Some(f) = st.deferred_feed {
-                    if st.got_any && now - st.last_feed_at >= MIN_FEED_GAP_MS { st.deferred_feed = None; self.start_feed(st, f, true); }
+                    if now - st.last_feed_at >= MIN_FEED_GAP_MS { st.deferred_feed = None; self.start_feed(st, f, true); }
                 }
                 if st.feed != 0 && st.gate.is_some() && st.play_due_at == 0 && !st.got_any && !st.reasked && now - st.last_feed_at > REASK_MS {
                     // Still nothing: end here, and the player reopens it on a fresh connection, at the latest place

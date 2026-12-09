@@ -327,6 +327,51 @@ sent (the stamps are the same in every round). It stops after 8 s with nothing n
 **Results.** North gate, 20 s clip, opened 4 s in: found in 0.77 s, first frame 1.5 s later, all 300 frames, the newest
 at most 4.5 s behind real time. S4, 11 s clip: found in 0.81 s, first frame 1.8 s later, all 157 frames.
 
+## 14. Ethernet link speed (100 Mb/s or gigabit)
+
+**Question.** Some people report a HomeBase 3 linking at 100 Mb/s instead of 1000 Mb/s. Which speed is this one using?
+
+**Public reports** (searched 2026-12-08). We found no eufy statement, support article or firmware note about it. The
+few user reports on the eufy/Anker forums (an amber router-port light, "100 Mb on a 1 Gb port") are mostly about
+older HomeBases, whose ports are 10/100 by design. Retailers list the HomeBase 3 with a gigabit port, so a 100 Mb/s
+link on it points to the usual causes. Gigabit needs all four wire pairs and 100 Mb/s only two, so a cable or plug
+with one bad pair quietly falls back to 100. Other causes: a 10/100 port on the router or switch, a port fixed at
+100, or an old switch, adapter or powerline link in between. There is no known firmware bug or fix.
+
+**What the HomeBase reports (read from code, not measured).** Nothing gives the link speed: not the cloud record,
+not the cloud param list, not eufy's plugin, not the SDK. The cloud param `1265 wanMode` is `1` here; it is the
+connection type (**G:** wired vs Wi-Fi), not a speed. `1268 GET_WAN_LINK_STATUS` is named `get_wifi_info` in the
+plugin, and it also answers the 1269 RSSI test. **G:** it is about the HomeBase's Wi-Fi/repeater link. It was not
+sent. There is no HTTP, SNMP or LLDP on the HomeBase (§12).
+
+**Measured** (2026-12-08). The PC is wired, with its adapter linked at 2.5 Gbit/s, so the PC's link isn't the
+limit. Test: the 24/7 fast feed from the S4, with `research c247` at `play_speed` 2 and 3, footage 4–7 h old,
+5–6 s per run. The bytes counted are video frame payload, without P2P/UDP/IP headers:
+
+| `play_speed` | payload | time, first → last frame | rate |
+| --- | --- | --- | --- |
+| 2 | 77.2 MiB | 5.0 s | 129 Mbit/s |
+| 2 | 67.1 MiB | 5.0 s | 112 Mbit/s |
+| 2 | 83.0 MiB | 5.0 s | 139 Mbit/s |
+| 3 | 112.2 MiB | 6.0 s | 157 Mbit/s |
+
+During the last run, the PC's own receive counter (`Get-NetAdapterStatistics`) read 165 Mbit/s averaged over 4 s,
+and 178 Mbit/s for the best second.
+
+A 100 Mb/s link carries at most about 95 Mbit/s of UDP payload, and no switch can buffer 5 s of the excess. Every
+run went well past that. So the HomeBase's port, and every hop between it and the PC, was running at gigabit (the
+only speed above 100 for its port). Confidence: high, for the time of the test. The "network-bound" fast feed in §11
+is limited by the P2P flow, not by a 100 Mb/s link. The 24–100 Mbit/s clip transfers in §3 are short bursts and
+don't test the link.
+
+**Re-checking.** A link renegotiates whenever either end restarts or the cable is replugged, so a marginal cable can
+come up at 100 another time. To check again, run
+`./gradlew -q :core:run --args="research c247 <S4 sn> <begin>,<begin> 2 5000"` with begin times a few hours old.
+Any rate clearly above about 95 Mbit/s means gigabit. Without the probe, check the router's or switch's port-status
+page (it should say 1000 full duplex). The port LED also tells on many switches, but the colours depend on the
+model. The eufy app doesn't show the speed. If the link shows 100, swap in a known-good Cat5e or better cable, try
+another port, and take any 10/100 device out of the path. Then power-cycle the HomeBase so it negotiates again.
+
 ---
 
 ## Tested, no gain
