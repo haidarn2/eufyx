@@ -51,18 +51,21 @@ fn card_actions(on: bool, continuous: bool) -> Vec<CardAction> {
     }
 }
 
-/// The Other devices order: as dragged, then HomeBases, locks, others, by name.
-fn sort_others(devices: &[Device], order: &[String]) -> Vec<Device> {
+/// The Other devices order: as dragged, then HomeBases, locks, others, by name. Indices into `devices`: it runs every
+/// frame, so no copies of the devices, and each name is lowercased once.
+fn sort_others(devices: &[Device], order: &[String]) -> Vec<usize> {
     let rank = |k: DeviceKind| match k { DeviceKind::HomeBase => 0, DeviceKind::Lock => 1, DeviceKind::Other => 2, DeviceKind::Camera => 3 };
-    let mut v = devices.to_vec();
-    v.sort_by_key(|d| (order.iter().position(|s| s == &d.sn).unwrap_or(usize::MAX), rank(d.kind), d.name.to_lowercase()));
+    let mut v: Vec<usize> = (0..devices.len()).collect();
+    v.sort_by_cached_key(|&i| (order.iter().position(|s| s == &devices[i].sn).unwrap_or(usize::MAX), rank(devices[i].kind), devices[i].name.to_lowercase()));
     v
 }
 
-fn sorted_cameras(m: &Model) -> Vec<Device> {
+/// The cameras in their order, as indices into `m.home.cameras`.
+fn sorted_cameras(m: &Model) -> Vec<usize> {
     let order = m.settings.camera_order();
-    let mut v = m.home.cameras.clone();
-    v.sort_by_key(|d| (order.iter().position(|s| s == &d.sn).unwrap_or(usize::MAX), d.name.to_lowercase()));
+    let cams = &m.home.cameras;
+    let mut v: Vec<usize> = (0..cams.len()).collect();
+    v.sort_by_cached_key(|&i| (order.iter().position(|s| s == &cams[i].sn).unwrap_or(usize::MAX), cams[i].name.to_lowercase()));
     v
 }
 
@@ -133,22 +136,27 @@ pub fn show(ui: &mut Ui, m: &mut Model) -> Option<HomeAction> {
         let rects = grid(ui, cams.len(), ch);
         // Drag to reorder: the card under the pointer takes the dragged card's place.
         let pointer = ui.ctx().pointer_latest_pos();
-        for (d, r) in cams.iter().zip(rects.iter()) {
+        for (&i, r) in cams.iter().zip(rects.iter()) {
+            let Some(d) = m.home.cameras.get(i) else { continue };
             let dragging = drag.key.as_deref() == Some(d.sn.as_str());
             let resp = ui.interact(*r, Id::unique(("card-drag", &d.sn)), Sense::drag());
             if resp.drag_started() {
                 drag.key = Some(d.sn.clone());
             }
             if ui.is_rect_visible(*r) {
-                if let Some(a) = camera_card(ui, m, d, *r, dragging) {
+                // A copy of only the cards on screen: the card's controls can change the model.
+                let d = d.clone();
+                if let Some(a) = camera_card(ui, m, &d, *r, dragging) {
                     action = Some(a);
                 }
             }
         }
         if let (Some(key), Some(p)) = (drag.key.clone(), pointer) {
-            if cams.iter().any(|c| c.sn == key) {
-                if let Some(over) = cams.iter().zip(rects.iter()).find(|(c, r)| c.sn != key && r.contains(p)).map(|(c, _)| c.sn.clone()) {
-                    let mut order: Vec<String> = cams.iter().map(|c| c.sn.clone()).collect();
+            let cs = &m.home.cameras;
+            let sn = |i: usize| cs.get(i).map_or("", |d| d.sn.as_str());
+            if cams.iter().any(|&i| sn(i) == key) {
+                if let Some(over) = cams.iter().zip(rects.iter()).find(|(&i, r)| sn(i) != key && r.contains(p)).map(|(&i, _)| sn(i).to_string()) {
+                    let mut order: Vec<String> = cams.iter().map(|&i| sn(i).to_string()).collect();
                     let i = order.iter().position(|s| *s == key).unwrap();
                     let j = order.iter().position(|s| *s == over).unwrap();
                     let k = order.remove(i);
@@ -164,7 +172,9 @@ pub fn show(ui: &mut Ui, m: &mut Model) -> Option<HomeAction> {
             text(ui, Pos2::new(r.left() + pad, r.center().y), Align2::LEFT_CENTER, "Other devices", bold(15.0), TEXT);
             ui.add_space(gap);
             let rects = grid(ui, others.len(), 62.0);
-            for (d, r) in others.iter().zip(rects.iter()) {
+            let os = &m.home.others;
+            for (&i, r) in others.iter().zip(rects.iter()) {
+                let Some(d) = os.get(i) else { continue };
                 let k = format!("o{}", d.sn);
                 let resp = ui.interact(*r, Id::unique(("tile-drag", &d.sn)), Sense::drag());
                 if resp.drag_started() {
@@ -176,8 +186,9 @@ pub fn show(ui: &mut Ui, m: &mut Model) -> Option<HomeAction> {
             }
             if let (Some(key), Some(p)) = (drag.key.clone(), pointer) {
                 if let Some(sn) = key.strip_prefix('o') {
-                    if let Some(over) = others.iter().zip(rects.iter()).find(|(c, r)| c.sn != sn && r.contains(p)).map(|(c, _)| c.sn.clone()) {
-                        let mut order: Vec<String> = others.iter().map(|c| c.sn.clone()).collect();
+                    let osn = |i: usize| os.get(i).map_or("", |d| d.sn.as_str());
+                    if let Some(over) = others.iter().zip(rects.iter()).find(|(&i, r)| osn(i) != sn && r.contains(p)).map(|(&i, _)| osn(i).to_string()) {
+                        let mut order: Vec<String> = others.iter().map(|&i| osn(i).to_string()).collect();
                         let i = order.iter().position(|s| s == sn).unwrap();
                         let j = order.iter().position(|s| *s == over).unwrap();
                         let k = order.remove(i);
@@ -258,6 +269,12 @@ fn camera_card(ui: &mut Ui, m: &mut Model, d: &Device, r: Rect, dragging: bool) 
         let br = Rect::from_min_size(pic.min + Vec2::new(10.0, 10.0), Vec2::new(tw + 16.0, 20.0));
         p.rect_filled(br, 6, Color32::from_rgba_unmultiplied(0x14, 0x16, 0x1C, 0xBF));
         text(ui, br.center(), Align2::CENTER_CENTER, label, bold(11.0), col);
+    } else if crate::settings_device::detection_off(&d.sn) {
+        // Detection switched off from the card (or the camera's page): the camera is on but won't record events.
+        let tw = text_width(ui, "Detection off", bold(11.0));
+        let br = Rect::from_min_size(pic.min + Vec2::new(10.0, 10.0), Vec2::new(tw + 16.0, 20.0));
+        p.rect_filled(br, 6, WARN);
+        text(ui, br.center(), Align2::CENTER_CENTER, "Detection off", bold(11.0), Color32::from_rgb(0x1A, 0x13, 0x00));
     }
     if d.can_switch_power() && state != CameraState::Offline {
         power_switch(ui, m, d, Pos2::new(pic.right() - 10.0, pic.top() + 22.0), state == CameraState::On);
@@ -296,6 +313,10 @@ fn camera_card(ui: &mut Ui, m: &mut Model, d: &Device, r: Rect, dragging: bool) 
     }
     // Snooze this camera's notifications (a bell; struck through while snoozed).
     if state != CameraState::Offline && crate::settings_device::snooze_bell(ui, m, &d.sn, Pos2::new(right - 11.0, y)) {
+        right -= 28.0;
+    }
+    // Motion detection on/off in one click (a walking figure; amber and struck through while off).
+    if state != CameraState::Offline && crate::settings_device::motion_button(ui, m, &d.sn, Pos2::new(right - 11.0, y), r) {
         right -= 28.0;
     }
     let name_x = r.left() + 28.0;
@@ -355,9 +376,8 @@ struct PowerUi {
     confirming_since: Option<f64>,
 }
 
-/// Android's PowerSwitch: a capsule over the picture's top-right corner; turning on is one click, turning off asks
-/// first (a red "Turn off" pill beside it; clicking the switch again or waiting 4 s cancels). A spinner while the
-/// HomeBase works on it; "Couldn't switch" for a few seconds after a failure.
+/// Android's PowerSwitch: a capsule over the picture's top-right corner; one click switches it either way. A spinner
+/// while the HomeBase works on it; "Couldn't switch" in a pill beside it for a few seconds after a failure.
 fn power_switch(ui: &mut Ui, m: &mut Model, d: &Device, right_center: Pos2, on: bool) {
     let id = Id::unique(("power", &d.sn));
     let mut st: PowerUi = ui.data(|x| x.get_temp(id)).unwrap_or_default();
@@ -392,13 +412,9 @@ fn power_switch(ui: &mut Ui, m: &mut Model, d: &Device, right_center: Pos2, on: 
         icons::paint_at(ui.painter(), Icon::Power, kc, 13.0, glyph);
     }
     if resp.clicked() {
-        if st.confirming_since.is_some() {
-            st.confirming_since = None;
-        } else if on {
-            st.confirming_since = Some(now);
-        } else {
-            m.set_power(&d.sn, true);
-        }
+        // One click either way (no "Turn off" question).
+        st.confirming_since = None;
+        m.set_power(&d.sn, !on);
     }
     // The pill to its left.
     if (st.confirming_since.is_some() || failed) && !busy {
@@ -432,14 +448,17 @@ fn device_tile(ui: &Ui, d: &Device, r: Rect, dragging: bool) -> bool {
     ui.painter().rect_filled(r, 12, if clickable && resp.hovered() { Color32::from_rgb(0x1A, 0x1E, 0x25) } else { PANEL });
     ui.painter().rect_stroke(r, 12, Stroke::new(if dragging { 2.0 } else { 1.0 }, if dragging { ACCENT } else { LINE }), StrokeKind::Inside);
     let ib = Rect::from_min_size(Pos2::new(r.left() + 14.0, r.center().y - 18.0), Vec2::splat(36.0));
-    ui.painter().rect_filled(ib, 10, PANEL2);
-    let (ic, tint) = match (d.kind, d.lock_state()) {
-        (DeviceKind::Lock, Some(false)) => (Icon::Unlock, WARN),
-        (DeviceKind::Lock, Some(true)) => (Icon::Lock, OK),
-        (DeviceKind::Lock, None) => (Icon::Lock, Color32::from_rgb(0xB9, 0xC0, 0xCD)),
-        _ => (Icon::Base, Color32::from_rgb(0xB9, 0xC0, 0xCD)),
-    };
-    icons::paint_at(ui.painter(), ic, ib.center(), 19.0, tint);
+    // eufy's picture of the device when there's one for its model, else the generic icon in a box.
+    if !crate::device_pics::paint(ui, &d.model, ib.expand(2.0)) {
+        ui.painter().rect_filled(ib, 10, PANEL2);
+        let (ic, tint) = match (d.kind, d.lock_state()) {
+            (DeviceKind::Lock, Some(false)) => (Icon::Unlock, WARN),
+            (DeviceKind::Lock, Some(true)) => (Icon::Lock, OK),
+            (DeviceKind::Lock, None) => (Icon::Lock, Color32::from_rgb(0xB9, 0xC0, 0xCD)),
+            _ => (Icon::Base, Color32::from_rgb(0xB9, 0xC0, 0xCD)),
+        };
+        icons::paint_at(ui.painter(), ic, ib.center(), 19.0, tint);
+    }
     let x = ib.right() + 12.0;
     let maxw = r.right() - x - 34.0;
     text_clipped(ui, Pos2::new(x, r.center().y - 9.0), Align2::LEFT_CENTER, &d.name, bold(13.5), TEXT, maxw);

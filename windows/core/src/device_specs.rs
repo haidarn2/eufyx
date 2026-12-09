@@ -34,7 +34,7 @@ pub struct SettingOption { pub value: i64, pub label: &'static str }
 #[derive(Clone, Debug, PartialEq)]
 pub struct CameraSetting {
     pub key: &'static str,
-    /// "Detection" | "Recording" | "Indicators" | "Notifications".
+    /// "Detection" | "Recording" | "Video" | "Indicators" | "Notifications".
     pub group: &'static str,
     pub label: &'static str,
     pub kind: SettingKind,
@@ -87,8 +87,9 @@ pub(crate) enum Wire {
 #[derive(Clone, Debug)]
 pub(crate) struct Plan { pub wires: Vec<Wire>, pub cloud: Vec<CloudParam>, pub table: Vec<(i32, String)> }
 
-/// What a write needs to know besides the value.
-pub(crate) struct Ctx { pub model: String, pub channel: i32, pub now_sec: i64 }
+/// What a write needs to know besides the value; `params`: the camera's current ones (a write that rewrites a stored
+/// JSON, the S4's 2730, keeps the rest of it).
+pub(crate) struct Ctx { pub model: String, pub channel: i32, pub now_sec: i64, pub params: BTreeMap<i32, String> }
 
 type Read = fn(&BTreeMap<i32, String>) -> Option<i64>;
 type Build = fn(&Ctx, i64) -> Plan;
@@ -140,6 +141,9 @@ pub(crate) const CONTINUOUS: i32 = 6010;
 pub(crate) const LED: i32 = 1045; // SET_LED_STATUS {ledStatus}
 pub(crate) const NOTIFY_ALL: i32 = 6027; // INDOOR_NOTIFY_ALL
 pub(crate) const SNOOZE: i32 = 1271;
+pub(crate) const LIVE_QUALITY_S4: i32 = 2730; // APP_CMD_MULTICAM_SET_VIDEO_QUAILTY: 1350 {quality, mode: -1, primary_view: -1}
+pub(crate) const LIVE_QUALITY_OTHER: i32 = 1705; // STREAMING_QUALITY_OTHER (T8160): direct {quality}
+pub(crate) const SNAPSHOT: i32 = 6453; // APP_CMD_SET_SNAPSHOT ("Smart Snapshot"): 1350 {enable, interval (s)}
 
 static SENSITIVITY: [SettingOption; 7] = [o(1, "1 (lowest)"), o(2, "2"), o(3, "3"), o(4, "4 (default)"), o(5, "5"), o(6, "6"), o(7, "7 (highest)")];
 static CLIP_LENGTHS: [SettingOption; 8] = [o(10, "10 s"), o(20, "20 s"), o(30, "30 s"), o(45, "45 s"), o(60, "1 min"), o(90, "1.5 min"), o(120, "2 min"), o(180, "3 min")];
@@ -150,6 +154,54 @@ static DETECTION: [SettingOption; 4] = [o(3, "Person"), o(4, "Vehicle"), o(8, "P
 static NOTIFY_TYPES_S4: [SettingOption; 6] = [o(2, "Person"), o(512, "Vehicle"), o(4, "Pet"), o(1, "Other motion"), o(16, "Sound"), o(65536, "Face")];
 /// The plugin clears a bit with `a &= 524287 ^ bit`.
 const NOTIFY_MASK: i64 = 524287;
+/// The S4's live view resolutions: eufy's own thing description (`get_things_list`, `live_streaming_resolution`).
+static LIVE_S4: [SettingOption; 5] = [o(0, "Auto"), o(4, "4K Ultra"), o(3, "2K HD"), o(2, "Full HD (1080p)"), o(1, "720p")];
+/// Battery cameras (v16): 1705, eufy's values 5 Auto, 6 Low, 7 Medium, 8 High, 10 4K.
+static LIVE_1705: [SettingOption; 5] = [o(5, "Auto"), o(10, "4K Ultra"), o(8, "High"), o(7, "Medium"), o(6, "Low")];
+static SNAPSHOTS: [SettingOption; 5] = [o(0, "Off"), o(600, "Every 10 min"), o(900, "Every 15 min"), o(1800, "Every 30 min"), o(3600, "Every hour")];
+
+/// A JSON param that may be base64 (the cloud's copy) or plain (the station table's).
+fn json_param(v: Option<&String>) -> Option<serde_json::Map<String, Value>> {
+    let t = v?.trim();
+    if t.is_empty() { return None; }
+    let text = if t.starts_with('{') { t.to_string() } else { String::from_utf8(base64_lenient(t)?).ok()?.replace('\0', "") };
+    match j::parse(text.trim())? { Value::Object(o) => Some(o), _ => None }
+}
+
+/// The 6453 value as the snapshot setting: 0 when off, else the interval (s).
+pub(crate) fn snapshot_of(v: Option<&String>) -> Option<i64> {
+    let o = json_param(v)?;
+    let on = j::l(o.get("enable"))?;
+    Some(if on == 0 { 0 } else { j::l(o.get("interval")).unwrap_or(1800) })
+}
+
+/// 2730's active view mode: mode_0's when cur_mode is 0, 1, -1 or missing, else mode_1's (`_assignLive2730`).
+fn active_mode_2730(o: &serde_json::Map<String, Value>) -> &'static str {
+    match j::l(o.get("cur_mode")) { None | Some(0) | Some(1) | Some(-1) => "mode_0", _ => "mode_1" }
+}
+
+pub(crate) fn quality_2730(v: Option<&String>) -> Option<i64> {
+    let o = json_param(v)?;
+    j::l(o.get(active_mode_2730(&o))?.get("quality"))
+}
+
+/// The S4's 2730 write; the upload (and held value) is the stored JSON with only the active mode's quality changed.
+fn live_s4_plan(c: &Ctx, v: i64) -> Plan {
+    let wire = Wire::Payload { cmd: LIVE_QUALITY_S4, payload: j::json!({"quality": v, "mode": -1, "primary_view": -1}), channel: c.channel, m_value3: 0 };
+    let Some(mut cur) = json_param(c.params.get(&LIVE_QUALITY_S4)) else { return Plan { wires: vec![wire], cloud: vec![], table: vec![] } };
+    let mode = active_mode_2730(&cur);
+    let mut inner = match cur.get(mode) { Some(Value::Object(m)) => m.clone(), _ => serde_json::Map::new() };
+    inner.insert("quality".into(), j::json!(v));
+    cur.insert(mode.into(), Value::Object(inner));
+    let text = Value::Object(cur).to_string();
+    Plan { wires: vec![wire], cloud: vec![cp(LIVE_QUALITY_S4, b64(text.as_bytes()))], table: vec![(LIVE_QUALITY_S4, text)] }
+}
+
+fn snapshot_plan(c: &Ctx, v: i64) -> Plan {
+    let body = j::json!({"enable": (v > 0) as i64, "interval": if v > 0 { v } else { 1800 }});
+    let text = body.to_string();
+    Plan { wires: vec![Wire::Payload { cmd: SNAPSHOT, payload: body, channel: c.channel, m_value3: 0 }], cloud: vec![cp(SNAPSHOT, b64(text.as_bytes()))], table: vec![(SNAPSHOT, text)] }
+}
 
 const MOTION_6040: Spec = Spec {
     key: "motionDetection", group: "Detection", label: "Motion detection", kind: SettingKind::Switch, options: &[], help: Some("Detect and record motion"),
@@ -218,6 +270,27 @@ const CONTINUOUS_SPEC: Spec = Spec {
     read: |p| num(p.get(&CONTINUOUS)).map(|v| (v == 1 || v == 2) as i64),
     plan: |c, v| one(Wire::Control { command_type: CONTINUOUS, data: j::json!({"enable": v}), channel: c.channel }, vec![cp(CONTINUOUS, v)], CONTINUOUS, v),
 };
+/// "Smart Snapshot" (CameraSnapshotSettingParser): a still every N seconds, stored on the HomeBase. 6453 is JSON
+/// (base64 in the cloud) `{enable, interval}`; eufy's default is `{enable: 0, interval: 1800}`.
+const SNAPSHOT_SPEC: Spec = Spec {
+    key: "snapshot", group: "Recording", label: "Timed snapshots", kind: SettingKind::Choice, options: &SNAPSHOTS, help: Some("A still picture on the HomeBase every so often"),
+    read: |p| snapshot_of(p.get(&SNAPSHOT)),
+    plan: snapshot_plan,
+};
+/// Live view resolution, S4 (LiveStreamingResolutionParser v6): 2730 holds base64 JSON
+/// `{mode_0: {quality}, mode_1: {quality}, cur_mode}`; the write changes only the active mode's quality.
+const LIVE_RESOLUTION_S4: Spec = Spec {
+    key: "liveResolution", group: "Video", label: "Live view resolution", kind: SettingKind::Choice, options: &LIVE_S4, help: None,
+    read: |p| quality_2730(p.get(&LIVE_QUALITY_S4)),
+    plan: live_s4_plan,
+};
+/// Live view resolution, battery cameras: direct 1705; 0–3 are the same steps without high compression (the plugin
+/// shows them as Auto), read as their match.
+const LIVE_RESOLUTION_1705: Spec = Spec {
+    key: "liveResolution", group: "Video", label: "Live view resolution", kind: SettingKind::Choice, options: &LIVE_1705, help: None,
+    read: |p| num(p.get(&LIVE_QUALITY_OTHER)).map(|v| if (0..=3).contains(&v) { v + 5 } else { v }),
+    plan: |c, v| one(Wire::Direct { cmd: LIVE_QUALITY_OTHER as u16, value: v as i32, channel: c.channel }, vec![cp(LIVE_QUALITY_OTHER, v)], LIVE_QUALITY_OTHER, v),
+};
 /// HomeBase branch of LedOnOffParser: 1045 `{ledStatus}`.
 const STATUS_LED: Spec = Spec {
     key: "statusLed", group: "Indicators", label: "Status light", kind: SettingKind::Switch, options: &[], help: Some("The light on the camera"),
@@ -237,8 +310,8 @@ const NOTIFY_GARAGE: Spec = Spec {
     plan: |c, v| one(Wire::Payload { cmd: NOTIFY_ALL, payload: j::json!({"value": v}), channel: c.channel, m_value3: 0 }, vec![cp(NOTIFY_ALL, v)], NOTIFY_ALL, v),
 };
 
-static S4_SPECS: [Spec; 11] = [MOTION_6040, SENSITIVITY_S4, DETECTION_TYPES, CLIP_LENGTH, RETRIGGER_SPEC, END_CLIP_EARLY, PRE_RECORD_SPEC, AUDIO_RECORDING_SPEC, CONTINUOUS_SPEC, STATUS_LED, NOTIFY_TYPES];
-static BATTERY_SPECS: [Spec; 9] = [MOTION_1011, SENSITIVITY_BATTERY, DETECTION_TYPES, CLIP_LENGTH, RETRIGGER_SPEC, END_CLIP_EARLY, PRE_RECORD_SPEC, AUDIO_RECORDING_SPEC, STATUS_LED];
+static S4_SPECS: [Spec; 13] = [MOTION_6040, SENSITIVITY_S4, DETECTION_TYPES, CLIP_LENGTH, RETRIGGER_SPEC, END_CLIP_EARLY, PRE_RECORD_SPEC, AUDIO_RECORDING_SPEC, CONTINUOUS_SPEC, SNAPSHOT_SPEC, LIVE_RESOLUTION_S4, STATUS_LED, NOTIFY_TYPES];
+static BATTERY_SPECS: [Spec; 10] = [MOTION_1011, SENSITIVITY_BATTERY, DETECTION_TYPES, CLIP_LENGTH, RETRIGGER_SPEC, END_CLIP_EARLY, PRE_RECORD_SPEC, AUDIO_RECORDING_SPEC, LIVE_RESOLUTION_1705, STATUS_LED];
 static GARAGE_SPECS: [Spec; 9] = [MOTION_6040, SENSITIVITY_GARAGE, DETECTION_TYPES, CLIP_LENGTH, RETRIGGER_SPEC, END_CLIP_EARLY, AUDIO_RECORDING_SPEC, STATUS_LED, NOTIFY_GARAGE];
 
 pub(crate) const S4: &str = "T8172";
@@ -313,7 +386,7 @@ pub(crate) fn snooze_of(v: Option<&str>, now_sec: i64) -> Option<Snooze> {
 mod tests {
     use super::*;
 
-    fn ctx(model: &str, ch: i32) -> Ctx { Ctx { model: model.into(), channel: ch, now_sec: 1_700_000_000 } }
+    fn ctx(model: &str, ch: i32) -> Ctx { Ctx { model: model.into(), channel: ch, now_sec: 1_700_000_000, params: BTreeMap::new() } }
     fn cloud(p: &Plan) -> Vec<(i32, String)> { p.cloud.iter().map(|c| (c.ty, c.value.clone())).collect() }
     fn params(pairs: &[(i32, &str)]) -> BTreeMap<i32, String> { pairs.iter().map(|(k, v)| (*k, v.to_string())).collect() }
 
@@ -406,5 +479,43 @@ mod tests {
         assert_eq!(snooze_of(Some(&b64(br#"{"snooze_time":1800,"startTime":1700000000}"#)), now).unwrap().until_sec(), 1_700_001_800);
         assert_eq!(snooze_of(Some(r#"{"snooze_time":1700007200,"startTime":1700000000}"#), now).unwrap().until_sec(), 1_700_007_200);
         assert_eq!(snooze_of(Some(&b64(br#"{"snooze_time":60,"startTime":1700000000}"#)), now), None);
+    }
+
+    fn value(model: &str, p: &BTreeMap<i32, String>, key: &str) -> Option<i64> { settings(model, p).into_iter().find(|s| s.key == key).and_then(|s| s.value) }
+
+    #[test]
+    fn live_resolution_s4() {
+        // The S4's 2730 as it holds it: cur_mode 9 = the dual view, whose quality is mode_1's.
+        let stored = b64(br#"{"mode_0":{"quality":0},"mode_1":{"quality":2},"cur_mode":9}"#);
+        assert_eq!(value("T8172", &params(&[(2730, &stored)]), "liveResolution"), Some(2));
+        let c = Ctx { model: "T8172".into(), channel: 6, now_sec: 1_700_000_000, params: params(&[(2730, &stored)]) };
+        let p = plan("liveResolution", 3, &c).unwrap();
+        assert_eq!(p.wires, vec![Wire::Payload { cmd: 2730, payload: j::json!({"quality": 3, "mode": -1, "primary_view": -1}), channel: 6, m_value3: 0 }]);
+        // Only the active mode's quality changes in the upload.
+        let up = String::from_utf8(base64_lenient(&p.cloud[0].value).unwrap()).unwrap();
+        assert!(up.contains(r#""mode_1":{"quality":3}"#) && up.contains(r#""mode_0":{"quality":0}"#) && up.contains(r#""cur_mode":9"#), "{up}");
+        assert_eq!(p.table, vec![(2730, up)]);
+        assert!(plan("liveResolution", 7, &ctx("T8172", 6)).is_err());
+    }
+
+    #[test]
+    fn live_resolution_battery() {
+        assert_eq!(value("T8160", &params(&[(1705, "7")]), "liveResolution"), Some(7));
+        assert_eq!(value("T8160", &params(&[(1705, "0")]), "liveResolution"), Some(5));
+        let p = plan("liveResolution", 10, &ctx("T8160", 3)).unwrap();
+        assert_eq!(p.wires, vec![Wire::Direct { cmd: 1705, value: 10, channel: 3 }]);
+        assert_eq!(cloud(&p), vec![(1705, "10".into())]);
+    }
+
+    #[test]
+    fn snapshot() {
+        assert_eq!(value("T8172", &params(&[(6453, r#"{"enable":1,"interval":600}"#)]), "snapshot"), Some(600));
+        assert_eq!(snapshot_of(Some(&r#"{"enable":0,"interval":1800}"#.to_string())), Some(0));
+        assert_eq!(snapshot_of(Some(&b64(br#"{"enable":1,"interval":900}"#))), Some(900));
+        let p = plan("snapshot", 1800, &ctx("T8172", 6)).unwrap();
+        assert_eq!(p.wires, vec![Wire::Payload { cmd: 6453, payload: j::json!({"enable": 1, "interval": 1800}), channel: 6, m_value3: 0 }]);
+        assert_eq!(cloud(&p), vec![(6453, b64(br#"{"enable":1,"interval":1800}"#))]);
+        let p = plan("snapshot", 0, &ctx("T8172", 6)).unwrap();
+        assert_eq!(p.table, vec![(6453, r#"{"enable":0,"interval":1800}"#.to_string())]);
     }
 }

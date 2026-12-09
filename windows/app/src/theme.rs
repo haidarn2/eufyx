@@ -55,13 +55,19 @@ pub fn apply(ctx: &egui::Context) {
     });
     // Segoe UI Variable / Segoe UI (Windows' own) when present, for native-looking text.
     let mut fonts = egui::FontDefinitions::default();
-    for (name, path) in [("segoe", r"C:\Windows\Fonts\segoeui.ttf"), ("segoe-sb", r"C:\Windows\Fonts\seguisb.ttf")] {
+    for (name, path) in [("segoe", r"C:\Windows\Fonts\segoeui.ttf"), ("segoe-sb", r"C:\Windows\Fonts\seguisb.ttf"), ("consolas", r"C:\Windows\Fonts\consola.ttf")] {
         if let Ok(bytes) = std::fs::read(path) {
             fonts.font_data.insert(name.into(), egui::FontData::from_owned(bytes).into());
         }
     }
     if fonts.font_data.contains_key("segoe") {
         fonts.families.get_mut(&FontFamily::Proportional).unwrap().insert(0, "segoe".into());
+    }
+    // Monospace (raw values, ids): Consolas, then Segoe for anything it lacks. Without a face of its own that family
+    // drew every character as a box.
+    let mono = fonts.families.entry(FontFamily::Monospace).or_default();
+    for (i, f) in ["consolas", "segoe"].into_iter().filter(|f| fonts.font_data.contains_key(*f)).enumerate() {
+        mono.insert(i, f.into());
     }
     if fonts.font_data.contains_key("segoe-sb") {
         fonts.families.insert(FontFamily::Name("semibold".into()), vec!["segoe-sb".into(), "segoe".into()]);

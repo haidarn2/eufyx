@@ -123,11 +123,11 @@ impl HomeBaseUi {
                 para(ui, &format!("Couldn't load the cloud details: {e}"), 13.0, BAD);
             }
             if !facts.status.is_empty() {
-                section(ui, "Status", |ui| rows(ui, &facts.status, false));
+                section_icon(ui, Some(Icon::Pulse), "Status", |ui| fact_rows(ui, &facts.status, false, None));
             }
-            section(ui, "Connection", |ui| self.connection(ui, &attached));
+            section_icon(ui, Some(Icon::Link), "Connection", |ui| self.connection(ui, &attached));
             let mut retry = false;
-            section(ui, "Storage", |ui| retry = self.storage_card(ui));
+            section_icon(ui, Some(Icon::Drive), "Storage", |ui| retry = self.storage_card(ui));
             if retry {
                 self.storage_error = None;
                 self.storage_loading = true;
@@ -139,13 +139,13 @@ impl HomeBaseUi {
                 network.push(fact("Reached at", format!("{} ({})", s.peer.clone().unwrap(), path_name(s.path.as_deref()))));
             }
             if !network.is_empty() {
-                section(ui, "Network", |ui| rows(ui, &network, false));
+                section_icon(ui, Some(Icon::Network), "Network", |ui| fact_rows(ui, &network, false, None));
             }
             if !facts.hardware.is_empty() {
-                section(ui, "Hardware and firmware", |ui| rows(ui, &facts.hardware, false));
+                section_icon(ui, Some(Icon::Chip), "Hardware and firmware", |ui| fact_rows(ui, &facts.hardware, false, None));
             }
             let title = if attached.is_empty() { "Devices on this HomeBase".to_string() } else { format!("Devices on this HomeBase ({})", attached.len()) };
-            section(ui, &title, |ui| {
+            section_icon(ui, Some(Icon::Cams), &title, |ui| {
                 if attached.is_empty() {
                     ui.add_space(14.0);
                     para(ui, "None", 14.0, MUTED);
@@ -160,7 +160,7 @@ impl HomeBaseUi {
                     }
                 }
             });
-            section(ui, "All info", |ui| all_info(ui, &mut self.all_open, &facts.raw_params, &facts.raw_record, self.storage.as_ref().map(|s| s.raw.iter().map(|(k, v)| fact(k, v.clone())).collect()).unwrap_or_default()));
+            section_icon(ui, Some(Icon::List), "All info", |ui| all_info(ui, &mut self.all_open, &facts.raw_params, &facts.raw_record, self.storage.as_ref().map(|s| s.raw.iter().map(|(k, v)| fact(k, v.clone())).collect()).unwrap_or_default()));
             ui.add_space(14.0);
             para(ui, "Read-only: this page shows what the eufy cloud and the HomeBase report; it changes nothing.", 12.0, MUTED);
         });
@@ -171,13 +171,18 @@ impl HomeBaseUi {
         card(ui, |ui| {
             egui::Frame::new().inner_margin(16).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 52.0), Sense::hover());
-                let ib = Rect::from_min_size(r.min, Vec2::splat(52.0));
-                ui.painter().rect_filled(ib, 14, Color32::from_rgb(0x22, 0x28, 0x34));
-                icons::paint_at(ui.painter(), Icon::Base, ib.center(), 28.0, Color32::from_rgb(0xCD, 0xD3, 0xDE));
-                text_clipped(ui, Pos2::new(ib.right() + 14.0, r.top() + 15.0), Align2::LEFT_CENTER, name, bold(19.0), TEXT, r.width() - 170.0);
-                let sub = [f.model_name.clone(), f.model.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
-                text(ui, Pos2::new(ib.right() + 14.0, r.top() + 38.0), Align2::LEFT_CENTER, if sub.is_empty() { "HomeBase".into() } else { sub }, font(13.0), MUTED);
+                // eufy's picture of the HomeBase when there's one for its model, else the generic icon in a box.
+                let model = f.model.as_deref().unwrap_or("");
+                let ps = if crate::device_pics::has(model) { 72.0 } else { 52.0 };
+                let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ps), Sense::hover());
+                let ib = Rect::from_min_size(r.min, Vec2::splat(ps));
+                if !crate::device_pics::paint(ui, model, ib) {
+                    ui.painter().rect_filled(ib, 14, Color32::from_rgb(0x22, 0x28, 0x34));
+                    icons::paint_at(ui.painter(), Icon::Base, ib.center(), 28.0, Color32::from_rgb(0xCD, 0xD3, 0xDE));
+                }
+                text_clipped(ui, Pos2::new(ib.right() + 14.0, r.center().y - 11.0), Align2::LEFT_CENTER, name, bold(19.0), TEXT, r.width() - ps - 118.0);
+                let sub = model_label(f.model.as_deref()).unwrap_or_default();
+                text(ui, Pos2::new(ib.right() + 14.0, r.center().y + 12.0), Align2::LEFT_CENTER, if sub.is_empty() { "HomeBase".into() } else { sub }, font(13.0), MUTED);
                 route_chip(ui, Pos2::new(r.right(), r.center().y), self.route.as_deref());
                 ui.add_space(12.0);
                 let (t, c) = match self.route.as_deref() {
@@ -223,15 +228,17 @@ impl HomeBaseUi {
         };
         ui.add_space(4.0);
         let l = self.link.as_ref();
-        info_row(ui, "Path", &path, Some(tint), false);
-        info_row(ui, "Round trip", &l.and_then(|l| l.rtt_ms).map(|v| format!("{v} ms")).unwrap_or("—".into()), None, false);
-        info_row(ui, "Sessions", &l.map(|l| l.sessions.to_string()).unwrap_or("0".into()), None, false);
-        info_row(ui, "Received", &l.map(|l| format!("{} packets · {}", l.datagrams, bytes(l.bytes))).unwrap_or("—".into()), None, false);
-        info_row(ui, "Lost packets", &l.map(|l| l.gaps.to_string()).unwrap_or("—".into()), l.filter(|l| l.gaps > 0).map(|_| WARN), false);
+        let local = self.route.as_deref() == Some("local");
+        let ic = |label: &str| fact_icon(label, "", false, local);
+        info_row_icon(ui, ic("Path"), true, "Path", &path, Some(tint), false);
+        info_row_icon(ui, ic("Round trip"), true, "Round trip", &l.and_then(|l| l.rtt_ms).map(|v| format!("{v} ms")).unwrap_or("—".into()), None, false);
+        info_row_icon(ui, ic("Sessions"), true, "Sessions", &l.map(|l| l.sessions.to_string()).unwrap_or("0".into()), None, false);
+        info_row_icon(ui, ic("Received"), true, "Received", &l.map(|l| format!("{} packets · {}", l.datagrams, bytes(l.bytes))).unwrap_or("—".into()), None, false);
+        info_row_icon(ui, ic("Lost packets"), true, "Lost packets", &l.map(|l| l.gaps.to_string()).unwrap_or("—".into()), l.filter(|l| l.gaps > 0).map(|_| WARN), false);
         if !self.sessions.is_empty() {
             let n2 = self.sessions.iter().filter(|s| s.level2).count();
             let enc = if n2 == self.sessions.len() { "Level 2 (AES-GCM session key)".to_string() } else if n2 > 0 { format!("Level 2 on {n2} of {}", self.sessions.len()) } else { "Level 1".into() };
-            info_row(ui, "Encryption", &enc, None, false);
+            info_row_icon(ui, ic("Encryption"), true, "Encryption", &enc, None, false);
         }
         egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 6)).show(ui, |ui| {
             let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 16.0), Sense::hover());
@@ -317,10 +324,63 @@ pub fn rows(ui: &mut Ui, facts: &[Fact], mono: bool) {
     ui.add_space(4.0);
 }
 
-pub fn sub_head(ui: &mut Ui, s: &str) {
+/// [`rows`] (not mono) with each fact's icon ([`fact_icon`]); when any has one, all keep the slot so the labels line
+/// up. `camera`: a camera's page (its Model is a camera); `route`: the live route ("local" picks home over globe).
+pub fn fact_rows(ui: &mut Ui, facts: &[Fact], camera: bool, route: Option<&str>) {
+    let icons: Vec<Option<Icon>> = facts.iter().map(|f| fact_icon(&f.label, &f.value, camera, route == Some("local"))).collect();
+    let slot = icons.iter().any(Option::is_some);
+    ui.add_space(4.0);
+    for (f, i) in facts.iter().zip(icons) {
+        info_row_icon(ui, i, slot, &f.label, &f.value, f.color, false);
+    }
+    ui.add_space(4.0);
+}
+
+/// The icon of an info row, by its label (the same table as Android's and the web's `factIcon`).
+pub fn fact_icon(label: &str, value: &str, camera: bool, local: bool) -> Option<Icon> {
+    use Icon::*;
+    if label.starts_with("Version (") {
+        return Some(Chip);
+    }
+    Some(match label {
+        "State" => Power,
+        "Power" => if value == "Wired" { Plug } else { Battery },
+        "Model" => if camera { Cams } else { Base },
+        "Reached" | "Path" => if local { Home } else { Globe },
+        "Signal" | "Wi-Fi signal" | "Wi-Fi network" | "Wi-Fi MAC" | "Wifi rssi" => Wifi,
+        "Firmware update" | "Received" => Download,
+        "Added to the account" | "Bound" | "Firmware released" | "Secondary firmware released" => Calendar,
+        "Cloud record updated" => Refresh,
+        "Reached at" | "IP address" | "LAN address" | "IP address (reported)" | "IP address (record)" | "Local IP (record)" => Network,
+        "Channel on the HomeBase" | "HomeBase" => Base,
+        "Bluetooth MAC" => Bluetooth,
+        "WAN mode" => Globe,
+        "Serial number" | "Device type" | "SKU" | "Lot" | "Cloud device id" => Tag,
+        "Firmware" | "Secondary firmware" | "System version" | "Hardware version" | "Secondary hardware" | "WebRTC SDK" => Chip,
+        "Guard mode" | "Current mode" => Shield,
+        "Alarm tone" | "Alarm volume" | "Prompt volume" => Sound,
+        "Cloud connection" => Cloud,
+        "Time zone" => Clock,
+        "Round trip" => Timer,
+        "Sessions" => Link,
+        "Lost packets" => Alert,
+        "Encryption" => Lock,
+        "Health" => Pulse,
+        "Drive status" | "Work status" => Drive,
+        // Readings (labels from the property keys).
+        "Battery" => Battery,
+        "Night vision" => Moon,
+        "Motion detection" => Walk,
+        "Status led" | "Led status" => Bulb,
+        _ => return None,
+    })
+}
+
+pub fn sub_head(ui: &mut Ui, icon: Icon, s: &str) {
     row_divider(ui);
     let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::hover());
-    text(ui, Pos2::new(r.left() + 14.0, r.bottom() - 8.0), Align2::LEFT_CENTER, s.to_uppercase(), bold(11.5), MUTED);
+    icons::paint_at(ui.painter(), icon, Pos2::new(r.left() + 23.0, r.bottom() - 9.0), 18.0, MUTED);
+    text(ui, Pos2::new(r.left() + 42.0, r.bottom() - 9.0), Align2::LEFT_CENTER, s.to_uppercase(), bold(11.5), MUTED);
 }
 
 /// The "show everything else" expander.
@@ -331,24 +391,25 @@ pub fn all_info(ui: &mut Ui, open: &mut bool, params: &[Fact], record: &[Fact], 
     if resp.hovered() {
         ui.painter().rect_filled(r.shrink(1.0), 14, white(0x08));
     }
-    text(ui, Pos2::new(r.left() + 14.0, r.center().y - 9.0), Align2::LEFT_CENTER, if *open { "Hide the rest" } else { "Show everything else" }, font(15.0), TEXT);
-    text(ui, Pos2::new(r.left() + 14.0, r.center().y + 11.0), Align2::LEFT_CENTER, format!("{count} more fields from the cloud and the HomeBase"), font(12.5), MUTED);
-    icons::paint_at(ui.painter(), if *open { Icon::Up } else { Icon::Down }, Pos2::new(r.right() - 24.0, r.center().y), 20.0, MUTED);
+    icons::paint_at(ui.painter(), Icon::List, Pos2::new(r.left() + 23.0, r.center().y), 18.0, MUTED);
+    text(ui, Pos2::new(r.left() + 42.0, r.center().y - 9.0), Align2::LEFT_CENTER, if *open { "Hide the rest" } else { "Show everything else" }, font(15.0), TEXT);
+    text(ui, Pos2::new(r.left() + 42.0, r.center().y + 11.0), Align2::LEFT_CENTER, format!("{count} more fields from the cloud and the HomeBase"), font(12.5), MUTED);
+    icons::paint_at(ui.painter(), if *open { Icon::Up } else { Icon::Down }, Pos2::new(r.right() - 22.0, r.center().y), 18.0, MUTED);
     if resp.clicked() {
         *open = !*open;
     }
     if *open {
         if !params.is_empty() {
-            sub_head(ui, "Cloud params");
-            rows(ui, params, true);
+            sub_head(ui, Icon::Cloud, "Cloud params");
+            rows(ui, params, false);
         }
         if !record.is_empty() {
-            sub_head(ui, "Device record");
-            rows(ui, record, true);
+            sub_head(ui, Icon::List, "Device record");
+            rows(ui, record, false);
         }
         if !extra.is_empty() {
-            sub_head(ui, "Storage answer");
-            rows(ui, &extra, true);
+            sub_head(ui, Icon::Drive, "Storage answer");
+            rows(ui, &extra, false);
         }
         egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| para(ui, "Passwords, keys, P2P ids and account details are never shown.", 12.0, MUTED));
     }
@@ -383,12 +444,13 @@ fn disk(ui: &mut Ui, d: &StorageDisk) {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 4.0;
         let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 20.0), Sense::hover());
-        text(ui, Pos2::new(r.left(), r.center().y), Align2::LEFT_CENTER, title, font(15.0), TEXT);
+        icons::paint_at(ui.painter(), Icon::Drive, Pos2::new(r.left() + 9.0, r.center().y), 18.0, MUTED);
+        text(ui, Pos2::new(r.left() + 28.0, r.center().y), Align2::LEFT_CENTER, title, font(15.0), TEXT);
         if total > 0.0 {
             text(ui, Pos2::new(r.right(), r.center().y), Align2::RIGHT_CENTER, format!("{} free of {}", size(free), size(total)), font(13.0), MUTED);
         }
         if let Some(m) = &d.model {
-            para(ui, m, 12.5, MUTED);
+            egui::Frame::new().inner_margin(egui::Margin { left: 28, ..Default::default() }).show(ui, |ui| para(ui, m, 12.5, MUTED));
         }
         if total > 0.0 {
             let (b, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 10.0), Sense::hover());
@@ -410,7 +472,10 @@ fn disk(ui: &mut Ui, d: &StorageDisk) {
         }
         let mini = |ui: &mut Ui, l: &str, v: String, c: Color32| {
             let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 18.0), Sense::hover());
-            text(ui, Pos2::new(r.left(), r.center().y), Align2::LEFT_CENTER, l, font(13.0), MUTED);
+            if let Some(i) = fact_icon(l, "", false, false) {
+                icons::paint_at(ui.painter(), i, Pos2::new(r.left() + 9.0, r.center().y), 18.0, MUTED);
+            }
+            text(ui, Pos2::new(r.left() + 28.0, r.center().y), Align2::LEFT_CENTER, l, font(13.0), MUTED);
             text(ui, Pos2::new(r.right(), r.center().y), Align2::RIGHT_CENTER, v, font(13.0), c);
         };
         if let Some(h) = d.health {
@@ -433,8 +498,10 @@ fn attached_row(ui: &mut Ui, d: &Device) -> bool {
         ui.painter().rect_filled(r, 0, white(0x08));
     }
     let ib = Rect::from_min_size(Pos2::new(r.left() + 14.0, r.center().y - 18.0), Vec2::splat(36.0));
-    ui.painter().rect_filled(ib, 10, PANEL2);
-    icons::paint_at(ui.painter(), if camera { Icon::Cams } else if d.kind == DeviceKind::Lock { Icon::Lock } else { Icon::Base }, ib.center(), 19.0, Color32::from_rgb(0xB9, 0xC0, 0xCD));
+    if !crate::device_pics::paint(ui, &d.model, ib.expand(2.0)) {
+        ui.painter().rect_filled(ib, 10, PANEL2);
+        icons::paint_at(ui.painter(), if camera { Icon::Cams } else if d.kind == DeviceKind::Lock { Icon::Lock } else { Icon::Base }, ib.center(), 19.0, Color32::from_rgb(0xB9, 0xC0, 0xCD));
+    }
     let mut x = ib.right() + 12.0;
     if camera {
         let c = match d.state() { CameraState::On => OK, CameraState::Off => Color32::from_rgb(0x59, 0x60, 0x6E), CameraState::Offline => BAD };
@@ -520,8 +587,7 @@ impl HbFacts {
         push(&mut status, "Alarm volume", k.p(1508));
         push(&mut status, "Prompt volume", k.p(1292));
         push(&mut status, "Cloud connection", k.p(1182).map(|v| yes_no(&v, "Connected", "Not connected")));
-        let upd = k.r(&["needUpdate", "need_update"]).or_else(|| k.p(1133));
-        push(&mut status, "Firmware update", upd.map(|v| yes_no(&v, "Available", "Up to date")));
+        push(&mut status, "Firmware update", update_text(&[k.r(&["needUpdate", "need_update"]), k.p(1133)]));
         let tz = k.r(&["time_zone"]).or_else(|| k.p(1215));
         push(&mut status, "Time zone", tz.map(|v| v.split('|').next().unwrap_or("").split(',').next().unwrap_or("").to_string()));
         push(&mut status, "Added to the account", k.r(&["create_time"]).filter(|v| v.parse::<i64>().map(|n| n > 0).unwrap_or(true)).map(|v| date_text(&v)));
@@ -543,7 +609,7 @@ impl HbFacts {
         push(&mut network, "Bluetooth MAC", k.r(&["bt_mac", "station_conn.bt_mac"]));
         let mut hardware = vec![];
         let mn = model_name(model.as_deref());
-        push(&mut hardware, "Model", Some([mn.clone(), model.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ")).filter(|s| !s.is_empty()));
+        push(&mut hardware, "Model", model_label(model.as_deref()));
         push(&mut hardware, "Serial number", Some(d.map(|d| d.sn.clone()).unwrap_or_else(|| sn.to_string())));
         push(&mut hardware, "Firmware", firmware.clone());
         push(&mut hardware, "Firmware released", k.r(&["main_sw_time"]).map(|v| date_text(&v)));
@@ -565,13 +631,67 @@ impl HbFacts {
     }
 }
 
+/// eufy's own product names by model code (from its app's device plugins).
+const MODEL_NAMES: &[(&str, &str)] = &[
+    ("T8001", "HomeBase"), ("T8002", "HomeBase E"), ("T8010", "HomeBase 2"), ("T8020", "Wi-Fi Doorbell Chime"),
+    ("T8021", "Wi-Fi Bridge & Doorbell Chime"), ("T8023", "MiniBase Chime"), ("T8024", "Video Doorbell Chime (WiFi Repeater)"), ("T8025", "HomeBase Mini"),
+    ("T8026", "Wi-Fi Doorbell Chime 2"), ("T8028", "eufy Doorbell Chime mini"), ("T8030", "HomeBase 3"), ("T8111", "eufyCam"),
+    ("T8112", "eufyCam E"), ("T8113", "eufyCam 2C"), ("T8114", "eufyCam 2"), ("T8115", "eufyCam C38"),
+    ("T8119", "eufyCam C33"), ("T8122", "SoloCam L20"), ("T8123", "SoloCam L40"), ("T8124", "SoloCam S40"),
+    ("T8124R", "SoloCam S230"), ("T8126", "eufy 4G LTE Cam E10"), ("T8130", "SoloCam E20"), ("T8131", "SoloCam E40"),
+    ("T8134", "SoloCam C20"), ("T8140", "eufyCam 2 Pro"), ("T8142", "eufyCam 2C Pro"), ("T8144", "eufyCam E40"),
+    ("T814X", "eufyCam C37"), ("T8150", "4G Starlight Camera"), ("T8151", "4G Starlight Camera"), ("T8160", "eufyCam 3"),
+    ("T8161", "eufyCam 3C"), ("T8162", "eufyCam S3 Pro"), ("T8165", "eufyCam C39"), ("T8170E", "SoloCam S340"),
+    ("T8171", "eufy SoloCam E30"), ("T8172", "eufyCam S4"), ("T8173", "SoloCam E42"), ("T8174", "eufyCam E52"),
+    ("T817L", "eufyCam C31"), ("T8180", "SoloCam E50"), ("T8191", "SoloCam E60"), ("T81A0", "Solar Wall Light Cam S120"),
+    ("T8200", "Video Doorbell 2K"), ("T8200X", "Video Doorbell 2K"), ("T8201", "Video Doorbell 1080p"), ("T8201X", "Video Doorbell 1080p"),
+    ("T8202", "Video Doorbell 2C"), ("T8203", "Video Doorbell Dual (Wired)"), ("T8210", "Video Doorbell 2K"), ("T8210C", "Video Doorbell 2K"),
+    ("T8213", "Video Doorbell Dual S330"), ("T8214", "Video Doorbell E340"), ("T8215", "Video Doorbell S4"), ("T8217", "Video Doorbell C45"),
+    ("T8220", "Video Doorbell 1080p slim"), ("T8221", "Video Doorbell 2E"), ("T8222", "Video Doorbell 1080p"), ("T8223", "Video Doorbell C31"),
+    ("T8224", "Video Doorbell C30"), ("T8400", "Indoor Cam 2K"), ("T8401", "Indoor Cam 1080p"), ("T8404", "Window Camera E10"),
+    ("T8410", "Indoor Cam Pan&Tilt 2K"), ("T8410C", "Indoor Cam Pan&Tilt 2K"), ("T8411", "Indoor Cam Pan&Tilt 1080p"), ("T8414", "Indoor Cam Mini"),
+    ("T8416", "4K Indoor Cam Dual"), ("T8417", "Indoor Cam Pan&Tilt 4K"), ("T8419", "IndoorCam C210"), ("T8420", "Floodlight Cam 1080p"),
+    ("T8420X", "Floodlight Cam 1080p"), ("T8422", "Floodlight Cam E"), ("T8423", "Floodlight Cam 2 Pro"), ("T8424", "Floodlight Cam 2K"),
+    ("T8425", "Floodlight Cam E340"), ("T8426", "Floodlight Cam E30"), ("T8441", "Outdoor Cam Pro"), ("T8442", "Outdoor Cam"),
+    ("T8450", "Garage Door Sensor"), ("T8452", "Floodlight Cam 2 Pro"), ("T8453", "Garage-Control Cam Plus"), ("T8480", "Things Cam X7"),
+    ("T84A1", "Wall Light Cam S100"), ("T8500", "Smart Lock C100"), ("T8501", "Smart Lock C110"), ("T8502", "Smart Lock C210"),
+    ("T8503", "Retrofit Smart Lock R10"), ("T8504", "Retrofit Smart Lock R20"), ("T8506", "Smart Lock C220"), ("T8510", "Smart Lock E130"),
+    ("T8520", "Smart Lock S230"), ("T8520P", "Smart Lock S231"), ("T8530", "Video Smart Lock S330"), ("T8531", "Video Smart Lock E330"),
+    ("T8532", "Smart Lock E38"), ("T853A", "Video Smart Lock S330"), ("T85D0", "Smart Lock C30"), ("T85D2", "Smart Lock C34"),
+    ("T85F0", "Smart Lock E31"), ("T85F1", "Smart Lock E30"), ("T85F3", "Smart Lock E33"), ("T85L0", "Lever Smart Lock C33"),
+    ("T85L1", "Smart Lock C32"), ("T85M0", "FamiLock E40"), ("T85M1", "Smart Lock S4 Max"), ("T85P0", "FamiLock E34"),
+    ("T85P1", "FamiLock E35"), ("T85V0", "FamiLock S3 Max"), ("T8600", "eufyCam Professional Solo"), ("T86C1", "eufy Wall Light Cam S4"),
+    ("T86P2", "4G&Wi-Fi Spotlight Cam"), ("T87A0", "eufy Smart Display E10"), ("T8900", "Entry Sensor"), ("T8910", "Motion Sensor"),
+    ("T8920", "Water and Freeze Sensor"), ("T8931", "Smoke Alarm Listener"), ("T8960", "Keypad"), ("T8970", "Siren"),
+    ("T8B00", "SoloCam C210"), ("T8L60", "eufy TrackLight Cam S1"), ("T8W11", "IndoorCam C220"), ("T8W11C", "IndoorCam C220"),
+    ("T9000", "HomeBase Professional S1"), ("T90E0", "eufy Entry Sensor E20"), ("T90F0", "eufy Flood&Freeze Sensor E20"), ("T90G0", "eufy Glass Break Sensor E10"),
+    ("T90K0", "eufy Key Fob E10"), ("T90M0", "eufy Motion Sensor E20"), ("T90P0", "eufy Panic Button E10"), ("T90R0", "eufy Indoor Siren E20"),
+    ("T90R1", "Outdoor Siren E20"), ("T90S0", "eufy Smoke Sensor E10"),
+];
+
+/// "T8172" → "eufyCam S4"; None when eufy has no name for it. A longer code falls back to its first five characters.
 pub fn model_name(model: Option<&str>) -> Option<String> {
-    let m = model?.to_uppercase();
-    Some(match m.get(..5)? { "T8030" => "HomeBase 3", "T8010" => "HomeBase 2", "T8002" => "HomeBase E", "T8001" => "HomeBase", _ => return None }.into())
+    let m = model?.trim().to_uppercase();
+    let find = |c: &str| MODEL_NAMES.iter().find(|(k, _)| *k == c).map(|(_, v)| v.to_string());
+    find(&m).or_else(|| find(m.get(..5)?))
+}
+
+/// "eufyCam S4 (T8172)": the name people know, the code in brackets; just the code when there's no name.
+pub fn model_label(model: Option<&str>) -> Option<String> {
+    let m = model?.trim();
+    if m.is_empty() { return None; }
+    Some(match model_name(Some(m)) { Some(n) => format!("{n} ({m})"), None => m.to_string() })
 }
 
 fn guard_name(v: &str) -> String {
     match v.trim() { "0" => "Away", "1" => "Home", "2" => "Schedule", "3" => "Custom 1", "4" => "Custom 2", "5" => "Custom 3", "6" => "Off", "47" => "Geofencing", "63" => "Disarmed", o => return format!("Mode {o}") }.into()
+}
+
+/// The cloud's `needUpdate` and the HomeBase's own report (param 1133 for itself, 1134 for a camera): either can say so.
+pub fn update_text(vs: &[Option<String>]) -> Option<String> {
+    let got: Vec<&String> = vs.iter().flatten().collect();
+    if got.is_empty() { return None; }
+    Some(if got.iter().any(|v| yes_no(v, "1", "0") == "1") { "Available" } else { "Up to date" }.into())
 }
 
 pub fn yes_no(v: &str, yes: &str, no: &str) -> String {

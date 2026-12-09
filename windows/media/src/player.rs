@@ -49,7 +49,8 @@ pub struct PlayerState {
     pub jitter_ms: i32,
     pub fps: f64,
     pub dropped: u64,
-    pub decoder: String,
+    /// (Static names: the snapshot is taken several times a frame and copies no text.)
+    pub decoder: &'static str,
     pub error: Option<String>,
     /// A seek (or a stream start at a time) is on its way: the stream timestamp it's going to.
     pub seeking_to: Option<i64>,
@@ -79,7 +80,7 @@ struct Core {
     jitter_ms: i32,
     fps: f64,
     dropped: u64,
-    decoder: String,
+    decoder: &'static str,
     error: Option<String>,
     seeking_to: Option<i64>,
     handing_over: bool,
@@ -356,6 +357,7 @@ impl StreamPlayer {
                 Err(e) => {
                     crate::decoder::log(&format!("handover: the replacement stream didn't open: {}", panic_message(e)));
                     i.drop_pending(&feed);
+                    let _ = i.take_swallowed_end();
                     let active_ended = i.feeds.lock().unwrap().active.as_ref().is_some_and(|a| a.ended.load(Ordering::Relaxed));
                     if active_ended {
                         {
@@ -383,6 +385,10 @@ impl StreamPlayer {
         i.exec(|c| {
             if let Some(h) = c.candidate.take() { h.close(); }
         });
+        // The current stream ended while the replacement was awaited: show that end now.
+        if let Some(error) = i.take_swallowed_end() {
+            i.ended(error);
+        }
     }
 
     /// Playback: go to `timestamp_ms` (epoch ms); `hold` shows one frame and pauses. Back-to-back seeks collapse.
@@ -462,6 +468,12 @@ impl Inner {
         self.sound_pacer.lock().unwrap().reset(s);
     }
 
+    /// The active stream's end that a handover held back (see `Feed::on_end`), once.
+    fn take_swallowed_end(&self) -> Option<Option<String>> {
+        let active = self.feeds.lock().unwrap().active.clone();
+        active.and_then(|a| a.swallowed_end.lock().unwrap().take())
+    }
+
     fn is_active(&self, f: &Feed) -> bool { self.feeds.lock().unwrap().active.as_ref().is_some_and(|a| std::ptr::eq(a.as_ref(), f)) }
     fn is_pending(&self, f: &Feed) -> bool { self.feeds.lock().unwrap().pending.as_ref().is_some_and(|a| std::ptr::eq(a.as_ref(), f)) }
 
@@ -482,6 +494,8 @@ impl Inner {
 
     /// The replacement's first keyframe (network thread): make it the active stream.
     fn promote(&self, f: &Feed) -> bool {
+        // Read before taking the replacement, so a stop that clears it after this still counts as a change.
+        let gen = self.generation.load(Ordering::SeqCst);
         {
             let mut feeds = self.feeds.lock().unwrap();
             let Some(p) = feeds.pending.take_if(|p| std::ptr::eq(p.as_ref(), f)) else { return false };
@@ -506,7 +520,10 @@ impl Inner {
         }
         self.reset_pacers(); // new timeline: the first frame shows at once
         self.audio.flush();
-        self.exec(|c| {
+        // A play() or stop since has closed the candidate: the swap mustn't close the newer stream.
+        let weak = self.me.clone();
+        self.exec(move |c| {
+            if weak.upgrade().is_none_or(|i| i.generation.load(Ordering::SeqCst) != gen) { return; }
             let old = c.handle.take();
             c.handle = c.candidate.take();
             if let Some(h) = old { h.close(); }
@@ -665,6 +682,8 @@ impl DecoderListener for DecListener {
 struct Feed {
     player: Weak<Inner>,
     ended: AtomicBool,
+    /// An end (and its error) held back while a handover was under way: shown if the handover is given up.
+    swallowed_end: Mutex<Option<Option<String>>>,
     /// A handover's replacement: its pace, where it starts, and who hears how it went.
     speed: Mutex<Option<i32>>,
     seeking_to: Mutex<Option<i64>>,
@@ -673,7 +692,7 @@ struct Feed {
 
 impl Feed {
     fn new(player: Weak<Inner>) -> Arc<Feed> {
-        Arc::new(Feed { player, ended: AtomicBool::new(false), speed: Mutex::new(None), seeking_to: Mutex::new(None), on_result: Mutex::new(None) })
+        Arc::new(Feed { player, ended: AtomicBool::new(false), swallowed_end: Mutex::new(None), speed: Mutex::new(None), seeking_to: Mutex::new(None), on_result: Mutex::new(None) })
     }
 }
 
@@ -718,13 +737,20 @@ impl MediaSink for Feed {
         self.ended.store(true, Ordering::Relaxed);
         let Some(p) = self.player.upgrade() else { return };
         if p.is_active(self) {
-            // Being replaced: keep the last picture until the replacement arrives instead of an error.
+            // Being replaced: keep the last picture until the replacement arrives instead of an error. Kept first,
+            // so a handover given up meanwhile still finds it (whichever takes it shows it).
+            *self.swallowed_end.lock().unwrap() = Some(error);
             if p.feeds.lock().unwrap().pending.is_some() {
                 return;
             }
-            p.ended(error);
+            let held = self.swallowed_end.lock().unwrap().take();
+            if let Some(error) = held {
+                p.ended(error);
+            }
         } else if p.is_pending(self) {
             p.drop_pending(self);
+            // (The replacement's end is shown instead of one the active stream held back.)
+            let _ = p.take_swallowed_end();
             crate::decoder::log(&format!("handover: the replacement stream ended before its first picture: {error:?}"));
             let active_ended = p.feeds.lock().unwrap().active.as_ref().is_some_and(|a| a.ended.load(Ordering::Relaxed));
             if active_ended {

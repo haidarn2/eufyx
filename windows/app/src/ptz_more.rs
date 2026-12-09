@@ -6,7 +6,7 @@
 //! Values shown: what the camera reports in its params, else what was last set from here, else eufy's default (the
 //! S4 reports none of these, so mostly the last value set here).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,12 @@ const SPEEDS: [(&str, &str); 3] = [("1", "Slow"), ("3", "Mid"), ("5", "Fast")];
 enum MMsg {
     Presets(Result<Vec<PtzPreset>, String>),
     Picture(i32, Option<egui::ColorImage>),
+    /// A slot's picture as saved on disk last time (shown until the camera's fresh one comes).
+    Cached(i32, egui::ColorImage),
+    /// A slot was just saved: read its picture again.
+    Refetch(i32),
+    /// "Make this home" went: the camera is parked on its home now.
+    HomeSet(i32),
     Reported(PtzSettings),
     /// A setting write finished: (pref key, value) to remember on success, and what to say.
     Wrote { key: Option<(&'static str, i64)>, ok: Result<String, String> },
@@ -51,6 +57,11 @@ pub struct PtzMore {
     pictures: HashMap<i32, Option<TextureHandle>>,
     picture_queue: VecDeque<i32>,
     picture_busy: bool,
+    /// Slots whose picture was read from the camera during this visit (a picture from disk is read again once).
+    fresh: HashSet<i32>,
+    /// The pad has asked for the slots and their pictures (once per visit).
+    pad_loaded: bool,
+    cache: crate::cache::Cache,
     reported: PtzSettings,
     /// Values written but not confirmed yet (shown meanwhile).
     pending: HashMap<&'static str, i64>,
@@ -73,6 +84,9 @@ impl PtzMore {
             pictures: HashMap::new(),
             picture_queue: VecDeque::new(),
             picture_busy: false,
+            fresh: HashSet::new(),
+            pad_loaded: false,
+            cache: m.cache.clone(),
             reported: PtzSettings::default(),
             pending: HashMap::new(),
             confirm: None,
@@ -97,6 +111,51 @@ impl PtzMore {
             }
             tx.send(MMsg::Presets(b.ptz_preset_list(&sn).await.map_err(|e| e.to_string())));
         });
+    }
+
+    /// The pad opened: once per visit, the slots' pictures saved last time at once, then the camera's list and fresh
+    /// pictures (one at a time, as for the panel).
+    pub fn load_pad(&mut self) {
+        if self.pad_loaded {
+            return;
+        }
+        self.pad_loaded = true;
+        let (b, sn, tx, cache) = (self.backend.clone(), self.sn.clone(), self.tx.clone(), self.cache.clone());
+        rt::spawn(async move {
+            let (sn2, tx2) = (sn.clone(), tx.clone());
+            rt::blocking(move || {
+                for i in 0..4 {
+                    if let Some(img) = cache.preset_picture(&sn2, i).and_then(|j| crate::jpeg::decode(&j, 320, false)) {
+                        tx2.send(MMsg::Cached(i, img));
+                    }
+                }
+            })
+            .await;
+            tx.send(MMsg::Presets(b.ptz_preset_list(&sn).await.map_err(|e| e.to_string())));
+        });
+    }
+
+    /// Preset `slot` was just saved from the pad: it holds a position now, and its picture is read again once the
+    /// camera has stored it with the slot (~2 s).
+    pub fn saved(&mut self, slot: i32) {
+        if let Some(p) = self.presets.as_mut().and_then(|l| l.iter_mut().find(|p| p.id == slot)) {
+            p.enabled = true;
+        }
+        let tx = self.tx.clone();
+        rt::spawn(async move {
+            rt::sleep_ms(2000).await;
+            tx.send(MMsg::Refetch(slot));
+        });
+    }
+
+    /// The pad's tile for slot `i`: its picture (if any), and whether the slot is empty.
+    pub fn pad_tile(&self, i: i32) -> (Option<&TextureHandle>, bool) {
+        let pic = self.pictures.get(&i).and_then(|t| t.as_ref());
+        let empty = match &self.presets {
+            Some(list) => !list.iter().any(|p| p.id == i && p.enabled),
+            None => pic.is_none(),
+        };
+        (pic, empty)
     }
 
     fn say(&mut self, s: impl Into<String>) { self.note = Some((s.into(), Instant::now())); }
@@ -129,24 +188,37 @@ impl PtzMore {
         }
         let Some(id) = self.picture_queue.pop_front() else { return };
         self.picture_busy = true;
-        let (b, sn, tx) = (self.backend.clone(), self.sn.clone(), self.tx.clone());
+        let (b, sn, tx, cache) = (self.backend.clone(), self.sn.clone(), self.tx.clone(), self.cache.clone());
         rt::spawn(async move {
             let img = match b.preset_picture(&sn, id).await {
-                Ok(Some(p)) => rt::blocking(move || crate::jpeg::decode(&p.jpeg, 320, false)).await.flatten(),
+                Ok(Some(p)) => rt::blocking(move || {
+                    // Kept on disk too, so the pad shows it at once next time.
+                    cache.save_preset_picture(&sn, id, &p.jpeg);
+                    crate::jpeg::decode(&p.jpeg, 320, false)
+                })
+                .await
+                .flatten(),
                 _ => None,
             };
             tx.send(MMsg::Picture(id, img));
         });
     }
 
-    fn poll(&mut self, ui: &Ui, m: &mut Model, ctl: &mut Controller) {
+    pub fn poll(&mut self, ui: &Ui, m: &mut Model, ctl: &mut Controller) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 MMsg::Presets(Ok(list)) => {
-                    // Pictures for the saved slots not fetched yet (one at a time; kept while the panel lives).
+                    // Pictures for the saved slots not read from the camera yet this visit (one at a time; kept while
+                    // the player lives). Slots now empty lose their old picture, here and on disk.
                     for p in list.iter().filter(|p| p.enabled) {
-                        if !self.pictures.contains_key(&p.id) && !self.picture_queue.contains(&p.id) {
+                        if !self.fresh.contains(&p.id) && !self.picture_queue.contains(&p.id) {
                             self.picture_queue.push_back(p.id);
+                        }
+                    }
+                    self.pictures.retain(|id, _| list.iter().any(|p| p.id == *id && p.enabled));
+                    for i in 0..4 {
+                        if !list.iter().any(|p| p.id == i && p.enabled) {
+                            self.cache.remove_preset_picture(&self.sn, i);
                         }
                     }
                     self.presets = Some(list);
@@ -155,8 +227,28 @@ impl PtzMore {
                 MMsg::Presets(Err(e)) => self.presets_error = Some(e),
                 MMsg::Picture(id, img) => {
                     self.picture_busy = false;
+                    self.fresh.insert(id);
                     let tex = img.map(|i| ui.ctx().load_texture(format!("preset-{}-{id}", self.sn), i, egui::TextureOptions::LINEAR));
-                    self.pictures.insert(id, tex);
+                    // (A read that failed keeps the picture from disk, if there is one.)
+                    if tex.is_some() || !matches!(self.pictures.get(&id), Some(Some(_))) {
+                        self.pictures.insert(id, tex);
+                    }
+                }
+                MMsg::Cached(id, img) => {
+                    if !self.fresh.contains(&id) {
+                        let tex = ui.ctx().load_texture(format!("preset-{}-{id}", self.sn), img, egui::TextureOptions::LINEAR);
+                        self.pictures.insert(id, Some(tex));
+                    }
+                }
+                MMsg::Refetch(id) => {
+                    self.fresh.remove(&id);
+                    if !self.picture_queue.contains(&id) {
+                        self.picture_queue.push_back(id);
+                    }
+                }
+                MMsg::HomeSet(id) => {
+                    ctl.mark_ptz_away(m, false); // parked on the new home
+                    self.say(format!("Preset {} is now home.", id + 1));
                 }
                 MMsg::Reported(s) => self.reported = s,
                 MMsg::Wrote { key, ok } => {
@@ -179,8 +271,9 @@ impl PtzMore {
                     });
                 }
                 MMsg::Refresh => {
-                    // The slots' pictures may have changed (a delete, a new home): fetch them again.
-                    self.pictures.clear();
+                    // The slots' pictures may have changed (a delete, a new home): fetch them again (the old ones
+                    // stay meanwhile; a deleted slot's goes with the fresh list).
+                    self.fresh.clear();
                     self.picture_queue.clear();
                     self.load();
                 }
@@ -237,19 +330,27 @@ impl PtzMore {
         }
     }
 
-    fn caption(ui: &mut Ui, s: &str) {
+    /// A section caption with its 18 px icon (the switch rows' icon column).
+    fn caption(ui: &mut Ui, icon: Icon, s: &str) {
         ui.add_space(8.0);
-        ui.add(egui::Label::new(egui::RichText::new(s).font(bold(12.0)).color(MUTED)).selectable(false));
+        let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 18.0), Sense::hover());
+        icons::paint_at(ui.painter(), icon, Pos2::new(r.left() + 9.0, r.center().y), 18.0, MUTED);
+        text(ui, Pos2::new(r.left() + 28.0, r.center().y), Align2::LEFT_CENTER, s, bold(12.0), MUTED);
         ui.add_space(2.0);
     }
 
-    /// A row with a label (and a note under it) and a switch; returns the new value when flipped.
-    fn switch_row(ui: &mut Ui, label: &str, sub: &str, on: bool, id: Id) -> Option<bool> {
+    /// A row with its icon (18 px; accent while on), a label (and a note under it) and a switch; returns the new
+    /// value when flipped.
+    fn switch_row(ui: &mut Ui, icon: Option<Icon>, label: &str, sub: &str, on: bool, id: Id) -> Option<bool> {
         let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), if sub.is_empty() { 34.0 } else { 44.0 }), Sense::hover());
         let ty = if sub.is_empty() { r.center().y } else { r.top() + 14.0 };
-        text(ui, Pos2::new(r.left(), ty), Align2::LEFT_CENTER, label, font(14.0), TEXT);
+        if let Some(i) = icon {
+            icons::paint_at(ui.painter(), i, Pos2::new(r.left() + 9.0, ty), 18.0, if on { ACCENT } else { MUTED });
+        }
+        let x = r.left() + if icon.is_some() { 28.0 } else { 0.0 };
+        text(ui, Pos2::new(x, ty), Align2::LEFT_CENTER, label, font(14.0), TEXT);
         if !sub.is_empty() {
-            text_clipped(ui, Pos2::new(r.left(), r.top() + 32.0), Align2::LEFT_CENTER, sub, font(11.5), MUTED, r.width() - 60.0);
+            text_clipped(ui, Pos2::new(x, r.top() + 32.0), Align2::LEFT_CENTER, sub, font(11.5), MUTED, r.right() - x - 60.0);
         }
         let sr = Rect::from_center_size(Pos2::new(r.right() - 26.0, r.center().y), Vec2::new(52.0, 30.0));
         if switch(ui, sr, on, id) { Some(!on) } else { None }
@@ -259,8 +360,8 @@ impl PtzMore {
         let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
         let resp = click_enabled(ui, r, id, enabled);
         ui.painter().rect_filled(r, 9, if resp.hovered() { Color32::from_rgb(0x2A, 0x2F, 0x3A) } else { PANEL2 });
-        icons::paint_at(ui.painter(), icon, Pos2::new(r.left() + 18.0, r.center().y), 17.0, if enabled { TEXT } else { MUTED });
-        text(ui, Pos2::new(r.left() + 36.0, r.center().y), Align2::LEFT_CENTER, label, font(14.0), if enabled { TEXT } else { MUTED });
+        icons::paint_at(ui.painter(), icon, Pos2::new(r.left() + 18.0, r.center().y), 18.0, if enabled { TEXT } else { MUTED });
+        text(ui, Pos2::new(r.left() + 37.0, r.center().y), Align2::LEFT_CENTER, label, font(14.0), if enabled { TEXT } else { MUTED });
         resp.clicked()
     }
 
@@ -270,7 +371,7 @@ impl PtzMore {
         let b = |v: Option<bool>| v.map(|x| x as i64);
 
         // Turn speed.
-        Self::caption(ui, "Turn speed");
+        Self::caption(ui, Icon::Gauge, "Turn speed");
         let (speed, _) = self.value(m, "speed", rep.speed.map(|v| v as i64), None);
         if let Some(v) = segmented(ui, &SPEEDS, &speed.map(|v| v.to_string()).unwrap_or_default(), Id::unique("ptz-speed")) {
             let n: i64 = v.parse().unwrap_or(3);
@@ -279,35 +380,38 @@ impl PtzMore {
         }
 
         // Tracking.
-        Self::caption(ui, "Tracking");
+        Self::caption(ui, Icon::Track, "Tracking");
         let (tracking, td) = self.value(m, "tracking", b(rep.tracking), Some(1));
         let (linkage, ld) = self.value(m, "linkage", b(rep.linkage), Some(0));
         let def = "eufy's default (the camera doesn't report it)";
-        if let Some(v) = Self::switch_row(ui, "Auto-tracking", if td { def } else { "Follows a person it detects on its own" }, tracking == Some(1), Id::unique("ptz-track")) {
+        if let Some(v) = Self::switch_row(ui, Some(Icon::Track), "Auto-tracking", if td { def } else { "Follows a person it detects on its own" }, tracking == Some(1), Id::unique("ptz-track")) {
             self.write(PtzOp::Tracking(v), Some(("tracking", v as i64)), format!("Auto-tracking {}.", if v { "on" } else { "off" }));
         }
-        if let Some(v) = Self::switch_row(ui, "Bullet → PTZ linkage", if ld { def } else { "Turns to what the wide lens detects" }, linkage == Some(1), Id::unique("ptz-link")) {
+        if let Some(v) = Self::switch_row(ui, Some(Icon::Linkage), "Bullet → PTZ linkage", if ld { def } else { "Turns to what the wide lens detects" }, linkage == Some(1), Id::unique("ptz-link")) {
             self.write(PtzOp::Linkage(v), Some(("linkage", v as i64)), format!("Bullet → PTZ linkage {}.", if v { "on" } else { "off" }));
         }
         let cal_label = if self.calibrating { "Calibrating…" } else { "Calibrate pan/tilt" };
-        if Self::action_button(ui, Icon::Target, cal_label, !self.calibrating, Id::unique("ptz-cal")) {
+        if Self::action_button(ui, Icon::Wrench, cal_label, !self.calibrating, Id::unique("ptz-cal")) {
             self.confirm = Some(Confirm::Calibrate);
         }
 
         // Cruise.
-        Self::caption(ui, "Cruise");
+        Self::caption(ui, Icon::Route, "Cruise");
         let (cruise, _) = self.value(m, "autoCruise", b(rep.auto_cruise), Some(0));
-        if let Some(v) = Self::switch_row(ui, "Auto-cruise", "Tours the saved views on its own", cruise == Some(1), Id::unique("ptz-cruise")) {
+        if let Some(v) = Self::switch_row(ui, Some(Icon::Route), "Auto-cruise", "Tours the saved views on its own", cruise == Some(1), Id::unique("ptz-cruise")) {
             self.write(PtzOp::AutoCruise(v), Some(("autoCruise", v as i64)), format!("Auto-cruise {}.", if v { "on" } else { "off" }));
         }
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             let w = (ui.available_width() - 6.0) / 2.0;
-            for (op, label, id) in [(PtzOp::CruiseOnce, "Play cruise route", "ptz-route"), (PtzOp::LookAround, "Look around 360°", "ptz-360")] {
+            for (op, icon, label, id) in [(PtzOp::CruiseOnce, Icon::Play, "Play cruise route", "ptz-route"), (PtzOp::LookAround, Icon::Rotate, "Look around 360°", "ptz-360")] {
                 let (r, _) = ui.allocate_exact_size(Vec2::new(w, 34.0), Sense::hover());
                 let resp = click(ui, r, Id::unique(id));
                 ui.painter().rect_filled(r, 9, if resp.hovered() { Color32::from_rgb(0x2A, 0x2F, 0x3A) } else { PANEL2 });
-                text(ui, r.center(), Align2::CENTER_CENTER, label, font(13.0), TEXT);
+                // The icon and the label, centred together.
+                let x = r.center().x - (28.0 + text_width(ui, label, font(13.0))) / 2.0;
+                icons::paint_at(ui.painter(), icon, Pos2::new(x + 9.0, r.center().y), 18.0, TEXT);
+                text(ui, Pos2::new(x + 28.0, r.center().y), Align2::LEFT_CENTER, label, font(13.0), TEXT);
                 if resp.clicked() {
                     ctl.ptz(op);
                     self.say(format!("{label}…"));
@@ -316,9 +420,9 @@ impl PtzMore {
         });
 
         // Return to the default angle.
-        Self::caption(ui, "Return to default angle");
+        Self::caption(ui, Icon::Home, "Return to default angle");
         let (back, _) = self.value(m, "defaultAngle", b(rep.default_angle), Some(0));
-        if let Some(v) = Self::switch_row(ui, "Return when idle", "Goes back to the home view after a while", back == Some(1), Id::unique("ptz-back")) {
+        if let Some(v) = Self::switch_row(ui, Some(Icon::Home), "Return when idle", "Goes back to the home view after a while", back == Some(1), Id::unique("ptz-back")) {
             self.write(PtzOp::DefaultAngle(v), Some(("defaultAngle", v as i64)), format!("Return to default angle {}.", if v { "on" } else { "off" }));
         }
         let (idle, _) = self.value(m, "idle", rep.idle_seconds.map(|v| v as i64), Some(60));
@@ -329,7 +433,7 @@ impl PtzMore {
         }
 
         // Saved views.
-        Self::caption(ui, "Saved views");
+        Self::caption(ui, Icon::Bookmark, "Saved views");
         match (&self.presets, &self.presets_error) {
             (None, Some(e)) => {
                 ui.add(egui::Label::new(egui::RichText::new(format!("Couldn't list the presets: {e}")).font(font(12.5)).color(BAD)).wrap());
@@ -405,7 +509,7 @@ impl PtzMore {
             }
             rt::sleep_ms(4000).await;
             match b.ptz(&sn, PtzOp::SetHomePreset(id)).await {
-                Ok(()) => tx.send(MMsg::Note(format!("Preset {} is now home.", id + 1))),
+                Ok(()) => tx.send(MMsg::HomeSet(id)),
                 Err(e) => tx.send(MMsg::Note(format!("Couldn't make preset {} home: {e}", id + 1))),
             }
             rt::sleep_ms(1500).await;

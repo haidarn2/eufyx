@@ -1,12 +1,12 @@
 //! The camera page's settings (Android's CameraSettingsSection.kt): what the HomeBase's param table says the camera is
-//! set to, grouped Detection · Recording · Indicators · Notifications, each one changeable; the notification snooze;
+//! set to, grouped Detection · Recording · Video · Indicators · Notifications, each one changeable; the notification snooze;
 //! and the S4's Wi-Fi signal test (read-only). A change is sent to the HomeBase and waits for its confirmation; the
 //! value shown goes back (with the error under the row) when it fails. The core stores a confirmed change in eufy's
-//! cloud copy too. Also the home card's snooze bell ([`snooze_bell`]).
+//! cloud copy too. Also the home card's snooze bell ([`snooze_bell`]) and motion-detection switch ([`motion_button`]).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, Id, Pos2, Rect, Sense, Ui, Vec2};
 use eufy_core::{Backend, CameraSetting, CameraSettings, SettingKind, Snooze};
@@ -17,7 +17,53 @@ use crate::rt::{self, Tx};
 use crate::theme::*;
 use crate::widgets::*;
 
-const GROUPS: [&str; 4] = ["Detection", "Recording", "Indicators", "Notifications"];
+const GROUPS: [&str; 5] = ["Detection", "Recording", "Video", "Indicators", "Notifications"];
+
+/// A setting's icon (the same map as Android's `settingIcon` and the web's `SETTING_ICON`).
+pub fn setting_icon(key: &str) -> Icon {
+    match key {
+        "motionDetection" => Icon::Walk,
+        "sensitivity" => Icon::Sliders,
+        "detectionTypes" => Icon::Eye,
+        "notifications" => Icon::Bell,
+        "notifyTypes" => Icon::Filter,
+        "clipLength" => Icon::Timer,
+        "retrigger" => Icon::Hourglass,
+        "endClipEarly" => Icon::Stop,
+        "preRecord" => Icon::Replay,
+        "audioRecording" => Icon::Mic,
+        "continuous" => Icon::Clock,
+        "snapshot" => Icon::Camera,
+        "liveResolution" => Icon::Resolution,
+        "statusLed" => Icon::Bulb,
+        _ => Icon::Settings,
+    }
+}
+
+/// A Flags setting's option icon (its event type), by value.
+fn flag_icon(key: &str, value: i64) -> Option<Icon> {
+    Some(match (key, value) {
+        ("detectionTypes", 3) | ("notifyTypes", 2) => Icon::Person,
+        ("detectionTypes", 4) | ("notifyTypes", 512) => Icon::Vehicle,
+        ("detectionTypes", 8) | ("notifyTypes", 4) => Icon::Pet,
+        ("detectionTypes", 32768) | ("notifyTypes", 1) => Icon::Motion,
+        ("notifyTypes", 16) => Icon::Sound,
+        ("notifyTypes", 65536) => Icon::Face,
+        _ => return None,
+    })
+}
+
+/// A settings group's (section title's) icon.
+fn group_icon(g: &str) -> Option<Icon> {
+    Some(match g {
+        "Detection" => Icon::Walk,
+        "Recording" => Icon::Record,
+        "Video" => Icon::Resolution,
+        "Indicators" => Icon::Bulb,
+        "Notifications" => Icon::Bell,
+        _ => return None,
+    })
+}
 
 /// Snooze lengths offered (minutes, label): the ones the eufy app offers.
 pub const SNOOZE_CHOICES: [(i64, &str); 6] = [(15, "15 minutes"), (30, "30 minutes"), (60, "1 hour"), (120, "2 hours"), (360, "6 hours"), (720, "12 hours")];
@@ -38,6 +84,10 @@ pub fn until_text(s: &Snooze) -> String {
 enum SnoozeMsg {
     Known { sn: String, can: bool, snooze: Option<Snooze> },
     Done { sn: String, r: Result<Option<Snooze>, String> },
+    /// The camera's motion detection as read.
+    Motion { sn: String, on: bool },
+    /// A switch from the home card finished; on failure it goes back to `prev`.
+    MotionDone { sn: String, prev: bool, err: Option<String> },
 }
 
 #[derive(Default)]
@@ -49,6 +99,12 @@ struct Book {
     errors: HashMap<String, String>,
     /// The home card whose snooze menu is open, and the frame it opened on.
     menu: Option<(String, u64)>,
+    /// Motion detection per camera as last read or set here: the home card's quick switch and its "Detection off"
+    /// badge. Turning detection off stops events (clips and alerts) but leaves the camera on.
+    motion: HashMap<String, bool>,
+    motion_busy: HashSet<String>,
+    /// Why the card's last switch failed, and when.
+    motion_failed: HashMap<String, (String, Instant)>,
     chan: Option<(Tx<SnoozeMsg>, Arc<Mutex<std::sync::mpsc::Receiver<SnoozeMsg>>>)>,
 }
 
@@ -84,8 +140,89 @@ fn poll_snoozes() {
                     Err(e) => { b.errors.insert(sn, e); }
                 }
             }
+            SnoozeMsg::Motion { sn, on } => {
+                if !b.motion_busy.contains(&sn) { b.motion.insert(sn, on); }
+            }
+            SnoozeMsg::MotionDone { sn, prev, err } => {
+                b.motion_busy.remove(&sn);
+                if let Some(e) = err {
+                    b.motion.insert(sn.clone(), prev);
+                    b.motion_failed.insert(sn, (format!("Couldn't turn motion detection {}: {e}", if prev { "off" } else { "on" }), Instant::now()));
+                }
+            }
         }
     }
+}
+
+/// Read the camera's settings once (per run) for its home card: whether it can be snoozed, its snooze, its motion
+/// detection.
+fn ask_once(ctx: &egui::Context, m: &Model, sn: &str) {
+    if !book().lock().unwrap().asked.insert(sn.to_string()) { return; }
+    let (tx, b, sn2) = (snooze_tx(ctx), m.backend.clone(), sn.to_string());
+    rt::spawn(async move {
+        if let Ok(Some(s)) = b.camera_settings(&sn2, false).await {
+            if let Some(v) = s.settings.iter().find(|x| x.key == "motionDetection").and_then(|x| x.value) {
+                tx.send(SnoozeMsg::Motion { sn: sn2.clone(), on: v != 0 });
+            }
+            tx.send(SnoozeMsg::Known { sn: sn2, can: s.can_snooze, snooze: s.snooze });
+        }
+    });
+}
+
+/// Whether this camera's motion detection is known to be off (the home card's badge).
+pub fn detection_off(sn: &str) -> bool { book().lock().unwrap().motion.get(sn) == Some(&false) }
+
+/// The home card's motion-detection switch, centred at `center` (beside the snooze bell): one click turns detection
+/// off (or back on) without switching the camera off: a walking figure, amber and struck through while off. Draws
+/// nothing until the camera's setting is known (or for one without it); returns whether it drew. A failure goes back
+/// and shows why in a pill above it (inside `card`) for a few seconds.
+pub fn motion_button(ui: &mut Ui, m: &Model, sn: &str, center: Pos2, card: Rect) -> bool {
+    poll_snoozes();
+    let (on, busy, failed) = {
+        let b = book().lock().unwrap();
+        let failed = b.motion_failed.get(sn).filter(|(_, t)| t.elapsed() < Duration::from_secs(4)).map(|(e, _)| e.clone());
+        (b.motion.get(sn).copied(), b.motion_busy.contains(sn), failed)
+    };
+    let Some(on) = on else {
+        ask_once(ui.ctx(), m, sn);
+        return false;
+    };
+    let r = Rect::from_center_size(center, Vec2::splat(26.0));
+    let tip = if on { "Motion detection is on: click to turn it off" } else { "Motion detection is off: click to turn it on" };
+    let resp = click(ui, r, Id::unique(("motion-btn", sn))).on_hover_text(tip);
+    if resp.hovered() && !busy { ui.painter().rect_filled(r, 13, white(0x10)); }
+    if busy {
+        spinner(ui, center, 6.0, ACCENT, 2.0);
+    } else if on {
+        icons::paint_at(ui.painter(), Icon::Walk, center, 17.0, MUTED);
+    } else {
+        icons::paint_at(ui.painter(), Icon::WalkOff, center, 17.0, WARN);
+    }
+    if resp.clicked() && !busy {
+        // Only ever from the user's click; shown at once, put back if the HomeBase refuses.
+        {
+            let mut b = book().lock().unwrap();
+            b.motion_busy.insert(sn.to_string());
+            b.motion.insert(sn.to_string(), !on);
+            b.motion_failed.remove(sn);
+        }
+        let (tx, b, sn2) = (snooze_tx(ui.ctx()), m.backend.clone(), sn.to_string());
+        rt::spawn(async move {
+            let err = b.set_camera_setting(&sn2, "motionDetection", if on { 0 } else { 1 }).await.err().map(|e| e.to_string());
+            tx.send(SnoozeMsg::MotionDone { sn: sn2, prev: on, err });
+        });
+    }
+    if let Some(e) = failed {
+        ui.ctx().request_repaint_after(Duration::from_millis(500));
+        let f = bold(12.0);
+        let w = (text_width(ui, &e, f.clone()) + 22.0).min(card.width() - 16.0);
+        let right = r.right().min(card.right() - 8.0);
+        let pr = Rect::from_min_max(Pos2::new((right - w).max(card.left() + 8.0), r.top() - 32.0), Pos2::new(right, r.top() - 6.0));
+        ui.painter().rect_filled(pr, 13, Color32::from_rgba_unmultiplied(0x14, 0x16, 0x1C, 0xE6));
+        ui.painter().rect_stroke(pr, 13, egui::Stroke::new(1.0, white(0x40)), egui::StrokeKind::Inside);
+        text_clipped(ui, pr.center(), Align2::CENTER_CENTER, &e, f, Color32::from_rgb(0xFF, 0x8A, 0x83), pr.width() - 22.0);
+    }
+    true
 }
 
 fn active_snooze(sn: &str) -> Option<Snooze> {
@@ -115,15 +252,7 @@ pub fn snooze_bell(ui: &mut Ui, m: &Model, sn: &str, center: Pos2) -> bool {
         let b = book().lock().unwrap();
         (b.can.get(sn).copied(), b.asked.contains(sn), b.busy.contains(sn))
     };
-    if can.is_none() && !asked {
-        book().lock().unwrap().asked.insert(sn.to_string());
-        let (tx, b, sn2) = (snooze_tx(ui.ctx()), m.backend.clone(), sn.to_string());
-        rt::spawn(async move {
-            if let Ok(Some(s)) = b.camera_settings(&sn2, false).await {
-                tx.send(SnoozeMsg::Known { sn: sn2, can: s.can_snooze, snooze: s.snooze });
-            }
-        });
-    }
+    if can.is_none() && !asked { ask_once(ui.ctx(), m, sn); }
     if can != Some(true) { return false; }
     let active = active_snooze(sn);
     let r = Rect::from_center_size(center, Vec2::splat(26.0));
@@ -223,6 +352,10 @@ impl DeviceSettingsUi {
                             if let Some(d) = &d {
                                 let tx = snooze_tx(ctx);
                                 tx.send(SnoozeMsg::Known { sn: self.sn.clone(), can: d.can_snooze, snooze: d.snooze });
+                                // (The home card's motion switch and badge follow the page.)
+                                if let Some(v) = d.settings.iter().find(|x| x.key == "motionDetection").and_then(|x| x.value) {
+                                    tx.send(SnoozeMsg::Motion { sn: self.sn.clone(), on: v != 0 });
+                                }
                             }
                             self.data = d;
                             self.error = None;
@@ -234,6 +367,10 @@ impl DeviceSettingsUi {
                     self.pending.remove(&key);
                     match err {
                         None => {
+                            if key == "motionDetection" {
+                                let mut b = book().lock().unwrap();
+                                if !b.motion_busy.contains(&self.sn) { b.motion.insert(self.sn.clone(), value != 0); }
+                            }
                             if let Some(d) = &mut self.data {
                                 for s in d.settings.iter_mut().filter(|s| s.key == key) { s.value = Some(value); }
                             }
@@ -272,13 +409,13 @@ impl DeviceSettingsUi {
         }
         let Some(d) = self.data.clone() else {
             if self.loading {
-                section(ui, "Settings", |ui| {
+                section_icon(ui, Some(Icon::Settings), "Settings", |ui| {
                     let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::hover());
                     spinner(ui, Pos2::new(r.left() + 22.0, r.center().y), 7.0, ACCENT, 2.0);
                     text(ui, Pos2::new(r.left() + 38.0, r.center().y), Align2::LEFT_CENTER, "Reading the camera's settings from the HomeBase…", font(13.0), MUTED);
                 });
             } else if let Some(e) = self.error.clone() {
-                section(ui, "Settings", |ui| { pad(ui, |ui| para(ui, &format!("Couldn't read the settings: {e}"), 13.0, BAD)); });
+                section_icon(ui, Some(Icon::Settings), "Settings", |ui| { pad(ui, |ui| para(ui, &format!("Couldn't read the settings: {e}"), 13.0, BAD)); });
             }
             return;
         };
@@ -286,7 +423,7 @@ impl DeviceSettingsUi {
             let items: Vec<CameraSetting> = d.settings.iter().filter(|s| s.group == g).cloned().collect();
             let snooze = g == "Notifications" && d.can_snooze;
             if items.is_empty() && !snooze { continue; }
-            section(ui, g, |ui| {
+            section_icon(ui, group_icon(g), g, |ui| {
                 if snooze { self.snooze_row(ui, m); }
                 for (i, s) in items.iter().enumerate() {
                     if i > 0 || snooze { row_divider(ui); }
@@ -295,23 +432,27 @@ impl DeviceSettingsUi {
             });
         }
         if d.signal_test {
-            section(ui, "Wi-Fi", |ui| self.signal_row(ui));
+            section_icon(ui, Some(Icon::Wifi), "Wi-Fi", |ui| self.signal_row(ui));
         }
         ui.add_space(10.0);
         para(ui, &format!("{} A change is sent to the camera through the HomeBase and kept in eufy's cloud too.",
             if d.from_station { "Values from the HomeBase." } else { "Values from eufy's cloud copy (the HomeBase's own table hasn't arrived)." }), 12.0, MUTED);
     }
 
-    /// A label (and a line under it) on the left, `h` tall; returns the row and where the right-hand control goes.
-    fn label_row(ui: &mut Ui, label: &str, sub: Option<&str>, indent: f32) -> Rect {
+    /// A label (and a line under it) on the left, `h` tall, after its 18 px icon in `tint` (the info rows' column);
+    /// returns the row and where the right-hand control goes.
+    fn label_row(ui: &mut Ui, icon: Option<(Icon, Color32)>, label: &str, sub: Option<&str>, indent: f32) -> Rect {
         let h = if sub.is_some() { 52.0 } else { 42.0 };
         let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::hover());
-        let x = r.left() + 14.0 + indent;
+        if let Some((i, tint)) = icon {
+            icons::paint_at(ui.painter(), i, Pos2::new(r.left() + 23.0 + indent, r.center().y), 18.0, tint);
+        }
+        let x = r.left() + 14.0 + indent + if icon.is_some() { 28.0 } else { 0.0 };
         if let Some(sub) = sub {
-            text_clipped(ui, Pos2::new(x, r.top() + 17.0), Align2::LEFT_CENTER, label, font(14.5), TEXT, r.width() - 150.0);
-            text_clipped(ui, Pos2::new(x, r.top() + 36.0), Align2::LEFT_CENTER, sub, font(12.0), MUTED, r.width() - 150.0);
+            text_clipped(ui, Pos2::new(x, r.top() + 17.0), Align2::LEFT_CENTER, label, font(14.5), TEXT, r.right() - x - 136.0);
+            text_clipped(ui, Pos2::new(x, r.top() + 36.0), Align2::LEFT_CENTER, sub, font(12.0), MUTED, r.right() - x - 136.0);
         } else {
-            text_clipped(ui, Pos2::new(x, r.center().y), Align2::LEFT_CENTER, label, font(14.5), TEXT, r.width() - 150.0);
+            text_clipped(ui, Pos2::new(x, r.center().y), Align2::LEFT_CENTER, label, font(14.5), TEXT, r.right() - x - 136.0);
         }
         r
     }
@@ -329,9 +470,10 @@ impl DeviceSettingsUi {
     fn setting_row(&mut self, ui: &mut Ui, s: &CameraSetting) {
         let busy = self.pending.contains_key(s.key);
         let v = self.shown(s);
+        let icon = setting_icon(s.key);
         match s.kind {
             SettingKind::Switch => {
-                let r = Self::label_row(ui, s.label, s.help, 0.0);
+                let r = Self::label_row(ui, Some((icon, if v.unwrap_or(0) != 0 { ACCENT } else { MUTED })), s.label, s.help, 0.0);
                 if v.is_some() && Self::switch_at(ui, r, v.unwrap_or(0) != 0, busy, Id::unique(("set-sw", &self.sn, s.key))) {
                     self.change(s, if v.unwrap_or(0) != 0 { 0 } else { 1 });
                 } else if v.is_none() {
@@ -339,7 +481,7 @@ impl DeviceSettingsUi {
                 }
             }
             SettingKind::Choice => {
-                let r = Self::label_row(ui, s.label, s.help, 0.0);
+                let r = Self::label_row(ui, Some((icon, MUTED)), s.label, s.help, 0.0);
                 let current = s.options.iter().find(|o| Some(o.value) == v).map(|o| o.label.to_string()).or(v.map(|x| x.to_string())).unwrap_or_else(|| "Unknown".into());
                 let tw = text_width(ui, &current, bold(13.5));
                 let br = Rect::from_min_max(Pos2::new(r.right() - tw - 46.0, r.center().y - 15.0), Pos2::new(r.right() - 10.0, r.center().y + 15.0));
@@ -367,11 +509,11 @@ impl DeviceSettingsUi {
                 }
             }
             SettingKind::Flags => {
-                let r = Self::label_row(ui, s.label, s.help, 0.0);
+                let r = Self::label_row(ui, Some((icon, MUTED)), s.label, s.help, 0.0);
                 if busy { spinner(ui, Pos2::new(r.right() - 40.0, r.center().y), 7.0, ACCENT, 2.0); }
                 for o in s.options.iter() {
                     let on = v.map(|x| x & o.value == o.value).unwrap_or(false);
-                    let rr = Self::label_row(ui, o.label, None, 16.0);
+                    let rr = Self::label_row(ui, Some(flag_icon(s.key, o.value).map(|i| (i, if on { ACCENT } else { MUTED })).unwrap_or((Icon::Motion, Color32::TRANSPARENT))), o.label, None, 16.0);
                     if v.is_some() && !busy && switch(ui, Rect::from_center_size(Pos2::new(rr.right() - 40.0, rr.center().y), Vec2::new(52.0, 30.0)), on, Id::unique(("set-flag", &self.sn, s.key, o.value))) {
                         let cur = v.unwrap_or(0);
                         self.change(s, if on { cur & !o.value } else { cur | o.value });
@@ -388,7 +530,7 @@ impl DeviceSettingsUi {
         let active = active_snooze(&self.sn);
         let (busy, err) = { let b = book().lock().unwrap(); (b.busy.contains(&self.sn), b.errors.get(&self.sn).cloned()) };
         let sub = active.as_ref().map(until_text).unwrap_or_else(|| "Pause this camera's notifications for a while".into());
-        let r = Self::label_row(ui, "Snooze notifications", Some(&sub), 0.0);
+        let r = Self::label_row(ui, Some((Icon::BellOff, MUTED)), "Snooze notifications", Some(&sub), 0.0);
         let label = if active.is_some() { "Cancel snooze" } else { "Snooze…" };
         let tw = text_width(ui, label, bold(13.5));
         let br = Rect::from_min_max(Pos2::new(r.right() - tw - 34.0, r.center().y - 15.0), Pos2::new(r.right() - 10.0, r.center().y + 15.0));
@@ -428,7 +570,7 @@ impl DeviceSettingsUi {
         } else {
             "Measures the camera's Wi-Fi signal (changes nothing)".into()
         };
-        let r = Self::label_row(ui, "Signal test", Some(&sub), 0.0);
+        let r = Self::label_row(ui, Some((Icon::Wifi, MUTED)), "Signal test", Some(&sub), 0.0);
         let label = if self.signal.result.is_some() { "Test again" } else { "Test" };
         let tw = text_width(ui, label, bold(13.5));
         let br = Rect::from_min_max(Pos2::new(r.right() - tw - 34.0, r.center().y - 15.0), Pos2::new(r.right() - 10.0, r.center().y + 15.0));

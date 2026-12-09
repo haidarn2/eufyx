@@ -156,7 +156,7 @@ impl VideoView {
         // Wheel zoom around the cursor; drag to pan when zoomed.
         if interact && !split && vw > 0 && response.hovered() {
             let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
-            let f = if pinch != 1.0 { pinch } else if scroll != 0.0 { (scroll / 300.0).exp() } else { 1.0 };
+            let f = if pinch != 1.0 { pinch } else if scroll != 0.0 { (scroll / (7.5 * crate::wheel::POINTS_PER_NOTCH)).exp() } else { 1.0 };
             if f != 1.0 {
                 let nz = (self.zoom * f).clamp(1.0, 8.0);
                 if let Some(p) = response.hover_pos() {

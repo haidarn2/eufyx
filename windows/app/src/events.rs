@@ -46,7 +46,24 @@ struct Feed {
     rows: Vec<Row>,
     counts: std::collections::HashMap<NaiveDate, usize>,
     paused: bool,
+    /// Each row's top, and the height of them all.
+    offs: Vec<f32>,
+    total: f32,
 }
+
+/// What the feed was built from: it's built again only when one of these changes (not every frame).
+struct FeedKey {
+    version: u64,
+    camera: Option<String>,
+    kind: Option<String>,
+    favourites: bool,
+    person: Option<String>,
+    seen: Vec<chrono::NaiveDateTime>,
+    resume_at: usize,
+}
+
+/// A camera's name (None: not one of the cameras).
+fn camera_name(m: &Model, sn: &str) -> Option<String> { m.home.cameras.iter().find(|c| c.sn == sn).map(|c| c.name.clone()) }
 
 /// The feed's filters beyond the camera: what was detected, favourites only, one person.
 #[derive(Clone, Copy, Default)]
@@ -126,7 +143,13 @@ fn build_feed(st: &EventsState, camera: Option<&str>, f: Filters, resume_at: usi
     if let (true, Some(l)) = (st.end, last) {
         rows.push(Row::End { day: l.day, next: l.day.pred_opt().unwrap_or(l.day) });
     }
-    Feed { rows, counts, paused }
+    let mut offs = Vec::with_capacity(rows.len());
+    let mut y = 4.0;
+    for r in &rows {
+        offs.push(y);
+        y += r.height();
+    }
+    Feed { rows, counts, paused, offs, total: y + 24.0 }
 }
 
 #[derive(Default)]
@@ -136,11 +159,14 @@ pub struct EventsUi {
     pending_day: Option<NaiveDate>,
     scroll_to: Option<f32>,
     seen_top: u64,
-    seen_key: String,
+    /// The filters last seen (camera, kind, favourites, person).
+    seen_key: Option<(Option<String>, Option<String>, bool, Option<String>)>,
     top_day: Option<NaiveDate>,
     camera_menu: Option<u64>,
     calendar: Option<(u64, NaiveDate)>,
     offset: f32,
+    /// The feed last built, and what from.
+    feed: Option<(FeedKey, Feed)>,
     /// Favourites only.
     favourites: bool,
     /// One person's events: (person id, how to call them), and when their face pictures were taken.
@@ -164,37 +190,42 @@ impl EventsUi {
             m.load_events(None);
         }
         let camera = m.events_camera.clone();
-        let filters = Filters { kind: self.kind.as_deref(), favourites: self.favourites, person: self.person.as_ref().map(|p| p.0.as_str()), seen: &self.person_seen };
-        let feed = build_feed(&m.events, camera.as_deref(), filters, self.resume_at);
+        let person = self.person.as_ref().map(|p| p.0.as_str());
+        // A filter change restarts the empty-day count.
+        let same_filters = self.seen_key.as_ref().is_some_and(|k| k.0 == camera && k.1 == self.kind && k.2 == self.favourites && k.3.as_deref() == person);
+        if !same_filters {
+            if self.seen_key.is_some() {
+                self.resume_at = 0;
+            }
+            self.seen_key = Some((camera.clone(), self.kind.clone(), self.favourites, person.map(str::to_string)));
+        }
+        // Built again only when the events or the filters changed: this runs every frame while scrolling.
+        let stale = !self.feed.as_ref().is_some_and(|(k, _)| {
+            k.version == m.events_version && k.camera == camera && k.kind == self.kind && k.favourites == self.favourites && k.person.as_deref() == person && k.seen == self.person_seen && k.resume_at == self.resume_at
+        });
+        if stale {
+            let filters = Filters { kind: self.kind.as_deref(), favourites: self.favourites, person, seen: &self.person_seen };
+            let feed = build_feed(&m.events, camera.as_deref(), filters, self.resume_at);
+            let key = FeedKey { version: m.events_version, camera: camera.clone(), kind: self.kind.clone(), favourites: self.favourites, person: person.map(str::to_string), seen: self.person_seen.clone(), resume_at: self.resume_at };
+            self.feed = Some((key, feed));
+        }
+        // (Taken out while the page is drawn, put back at the end.)
+        let (feed_key, feed) = self.feed.take().unwrap();
         // The chosen events still listed (a delete takes them out of the feed).
-        if self.selecting {
+        if self.selecting && stale {
             let had = !self.chosen.is_empty();
             self.chosen.retain(|(sn, id)| feed.rows.iter().any(|r| matches!(r, Row::Event { e, .. } if &e.sn == sn && &e.id == id)));
             if had && self.chosen.is_empty() {
                 self.selecting = false;
             }
         }
-        // A new feed starts at the top; a filter change restarts the empty-day count.
+        // A new feed starts at the top.
         if m.events_scroll_top != self.seen_top {
             self.seen_top = m.events_scroll_top;
             self.pending_day = None;
             self.scroll_to = Some(0.0);
         }
-        let key = format!("{:?}|{:?}|{}|{:?}", camera, self.kind, self.favourites, self.person.as_ref().map(|p| &p.0));
-        if key != self.seen_key {
-            if !self.seen_key.is_empty() {
-                self.resume_at = 0;
-            }
-            self.seen_key = key;
-        }
-        // Row offsets.
-        let mut offs = Vec::with_capacity(feed.rows.len() + 1);
-        let mut y = 4.0;
-        for r in &feed.rows {
-            offs.push(y);
-            y += r.height();
-        }
-        let total = y + 24.0;
+        let (offs, total) = (&feed.offs, feed.total);
         if let Some(p) = self.pending_day {
             if let Some(i) = feed.rows.iter().position(|r| matches!(r, Row::Day { day, .. } if *day == p)) {
                 self.pending_day = None;
@@ -280,8 +311,7 @@ impl EventsUi {
         let (fr, _) = ui.allocate_exact_size(Vec2::new(full, 40.0), Sense::hover());
         let mut fc = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(Pos2::new(x0 + 16.0, fr.top() + 3.0), Vec2::new(col - 32.0, 34.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
         fc.spacing_mut().item_spacing.x = 8.0;
-        let names: std::collections::HashMap<String, String> = m.home.cameras.iter().map(|c| (c.sn.clone(), c.name.clone())).collect();
-        let cam_label = camera.as_ref().map(|c| names.get(c).cloned().unwrap_or_else(|| c.clone())).unwrap_or_else(|| "All cameras".into());
+        let cam_label = camera.as_ref().map(|c| camera_name(m, c).unwrap_or_else(|| c.clone())).unwrap_or_else(|| "All cameras".into());
         let cam_resp = chip(&mut fc, &cam_label, camera.is_some(), None, true, Id::unique("ev-cam"));
         if cam_resp.clicked() {
             self.camera_menu = Some(ui.ctx().cumulative_pass_nr());
@@ -365,7 +395,8 @@ impl EventsUi {
                         }
                         Row::Event { e, .. } => {
                             let rr = Rect::from_min_size(r.min, Vec2::new(r.width(), 88.0));
-                            let clicked = event_row(ui, m, e, names.get(&e.sn).map(String::as_str).or(Some(e.sn.as_str())), rr, false);
+                            let name = camera_name(m, &e.sn);
+                            let clicked = event_row(ui, m, e, name.as_deref().or(Some(e.sn.as_str())), rr, false);
                             if self.selecting {
                                 let k = (e.sn.clone(), e.id.clone());
                                 let on = self.chosen.contains(&k);
@@ -473,6 +504,7 @@ impl EventsUi {
                 CalendarResult::None => {}
             }
         }
+        self.feed = Some((feed_key, feed));
         play
     }
 

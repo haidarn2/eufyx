@@ -1,6 +1,6 @@
 //! The home screen as it was last seen (Android's HomeCache): the device list and each card's latest picture, so the
 //! home screen draws at once on launch while the cloud and the HomeBase answer. Plus event pictures (they never
-//! change), the newest 500 kept. All under %LOCALAPPDATA%\eufyX\cache.
+//! change), the newest 500 kept, and the PTZ preset slots' pictures. All under %LOCALAPPDATA%\eufyX\cache.
 
 use std::path::PathBuf;
 
@@ -14,6 +14,7 @@ pub struct Cache {
     devices: PathBuf,
     cards: PathBuf,
     events: PathBuf,
+    presets: PathBuf,
 }
 
 fn kind_name(k: DeviceKind) -> &'static str {
@@ -42,9 +43,11 @@ impl Cache {
         let root = crate::store::cache_dir();
         let cards = root.join("cards");
         let events = root.join("events");
+        let presets = root.join("presets");
         let _ = std::fs::create_dir_all(&cards);
         let _ = std::fs::create_dir_all(&events);
-        Cache { devices: root.join("home-devices.json"), cards, events }
+        let _ = std::fs::create_dir_all(&presets);
+        Cache { devices: root.join("home-devices.json"), cards, events, presets }
     }
 
     pub fn devices(&self) -> Option<Vec<Device>> {
@@ -122,6 +125,14 @@ impl Cache {
 
     pub fn save_event_picture(&self, key: &str, jpeg: &[u8]) { let _ = write_atomic(&self.events.join(format!("{}.jpg", safe(key))), jpeg); }
 
+    /// A PTZ preset slot's picture as last read from the camera (the pad's tiles show it at once next time).
+    pub fn preset_picture(&self, sn: &str, slot: i32) -> Option<Vec<u8>> { std::fs::read(self.presets.join(format!("{}_{slot}.jpg", safe(sn)))).ok() }
+
+    pub fn save_preset_picture(&self, sn: &str, slot: i32, jpeg: &[u8]) { let _ = write_atomic(&self.presets.join(format!("{}_{slot}.jpg", safe(sn))), jpeg); }
+
+    /// The slot is empty now (deleted): its old picture mustn't come back.
+    pub fn remove_preset_picture(&self, sn: &str, slot: i32) { let _ = std::fs::remove_file(self.presets.join(format!("{}_{slot}.jpg", safe(sn)))); }
+
     /// Keep the newest 500 event pictures.
     pub fn trim_event_pictures(&self) {
         let Ok(rd) = std::fs::read_dir(&self.events) else { return };
@@ -135,7 +146,7 @@ impl Cache {
     /// Signed out: nothing of the account stays.
     pub fn clear(&self) {
         let _ = std::fs::remove_file(&self.devices);
-        for d in [&self.cards, &self.events] {
+        for d in [&self.cards, &self.events, &self.presets] {
             if let Ok(rd) = std::fs::read_dir(d) {
                 for e in rd.flatten() {
                     let _ = std::fs::remove_file(e.path());

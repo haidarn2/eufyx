@@ -8,7 +8,7 @@ use egui::{Align2, Color32, Id, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2}
 use eufy_core::{CameraState, Device, PropValue, StationDetails};
 
 use crate::app::Nav;
-use crate::homebase::{all_info, fact, model_name, page_column, push, rows, yes_no, Fact, Picker};
+use crate::homebase::{all_info, fact, fact_rows, model_label, model_name, page_column, push, Fact, Picker};
 use crate::icons::{self, Icon};
 use crate::model::Model;
 use crate::rt::{self, Tx};
@@ -68,7 +68,7 @@ impl CamFacts {
         push(&mut status, "State", device.map(|d| match d.state() { CameraState::On => "On", CameraState::Off => "Switched off", CameraState::Offline => "Offline (not connected to the HomeBase)" }.to_string()));
         push(&mut status, "Power", if wired { Some("Wired".into()) } else { device.and_then(|d| d.battery()).map(|b| format!("Battery, {b}%")) });
         push(&mut status, "Signal", device.and_then(|d| d.wifi_rssi()).filter(|r| *r > -100).map(|r| format!("{r} dBm ({})", if r >= -50 { "excellent" } else if r >= -60 { "good" } else if r >= -70 { "fair" } else { "weak" })));
-        push(&mut status, "Firmware update", k.r(&["needUpdate", "need_update"]).map(|v| yes_no(&v, "Available", "Up to date")));
+        push(&mut status, "Firmware update", crate::homebase::update_text(&[k.r(&["needUpdate", "need_update"]), k.p(1134)]));
         push(&mut status, "Added to the account", k.r(&["create_time"]).filter(|v| v.parse::<i64>().map(|n| n > 0).unwrap_or(true)).map(|v| date_text(&v)));
         push(&mut status, "Cloud record updated", k.r(&["update_time"]).filter(|v| v.parse::<i64>().map(|n| n > 0).unwrap_or(true)).map(|v| date_text(&v)));
         let mut network = vec![];
@@ -82,7 +82,7 @@ impl CamFacts {
             .unwrap_or_default();
         let mut hardware = vec![];
         let mn = model_name(model.as_deref());
-        push(&mut hardware, "Model", Some([mn.clone(), model.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ")).filter(|s| !s.is_empty()));
+        push(&mut hardware, "Model", model_label(model.as_deref()));
         push(&mut hardware, "Serial number", Some(d.map(|d| d.sn.clone()).unwrap_or_else(|| sn.to_string())));
         push(&mut hardware, "Firmware", firmware.clone());
         push(&mut hardware, "Firmware released", k.r(&["main_sw_time"]).map(|v| date_text(&v)));
@@ -171,15 +171,15 @@ impl CameraUi {
                 para(ui, &format!("Couldn't load the cloud details: {e}"), 13.0, BAD);
             }
             if !f.status.is_empty() {
-                section(ui, "Status", |ui| rows(ui, &f.status, false));
+                section_icon(ui, Some(Icon::Pulse), "Status", |ui| fact_rows(ui, &f.status, true, None));
             }
-            section(ui, "Connection", |ui| {
+            section_icon(ui, Some(Icon::Link), "Connection", |ui| {
                 let mut v = vec![fact("Reached", match self.route.as_deref() { Some("local") => "On your home network", Some("remote") => "Over the internet", Some("relay") => "Through a eufy relay", _ => "Not connected right now" })];
                 if let Some(c) = device.as_ref().and_then(|d| d.channel) {
                     v.push(fact("Channel on the HomeBase", c.to_string()));
                 }
                 v.extend(f.network.iter().map(|x| fact(&x.label, x.value.clone())));
-                rows(ui, &v, false);
+                fact_rows(ui, &v, true, self.route.as_deref());
                 if let Some(st) = &station {
                     row_divider(ui);
                     let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 56.0), Sense::hover());
@@ -187,7 +187,9 @@ impl CameraUi {
                     if resp.hovered() {
                         ui.painter().rect_filled(r.shrink(1.0), 14, white(0x08));
                     }
-                    icons::paint_at(ui.painter(), Icon::Base, Pos2::new(r.left() + 23.0, r.center().y), 18.0, MUTED);
+                    if !crate::device_pics::paint(ui, &st.model, Rect::from_center_size(Pos2::new(r.left() + 23.0, r.center().y), Vec2::splat(28.0))) {
+                        icons::paint_at(ui.painter(), Icon::Base, Pos2::new(r.left() + 23.0, r.center().y), 18.0, MUTED);
+                    }
                     text(ui, Pos2::new(r.left() + 42.0, r.center().y - 9.0), Align2::LEFT_CENTER, &st.name, font(14.5), TEXT);
                     text(ui, Pos2::new(r.left() + 42.0, r.center().y + 10.0), Align2::LEFT_CENTER, "The HomeBase it records to", font(12.5), MUTED);
                     icons::paint_at(ui.painter(), Icon::Right, Pos2::new(r.right() - 22.0, r.center().y), 18.0, MUTED);
@@ -199,12 +201,12 @@ impl CameraUi {
             // Detection · Recording · Indicators · Notifications (+ snooze) and the S4's signal test: changeable.
             self.settings.show(ui, m);
             if !f.hardware.is_empty() {
-                section(ui, "Hardware and firmware", |ui| rows(ui, &f.hardware, false));
+                section_icon(ui, Some(Icon::Chip), "Hardware and firmware", |ui| fact_rows(ui, &f.hardware, true, None));
             }
             if !f.readings.is_empty() {
-                section(ui, "Readings and settings", |ui| rows(ui, &f.readings, false));
+                section_icon(ui, Some(Icon::Stats), "Readings and settings", |ui| fact_rows(ui, &f.readings, true, None));
             }
-            section(ui, "All info", |ui| all_info(ui, &mut self.all_open, &f.raw_params, &f.raw_record, vec![]));
+            section_icon(ui, Some(Icon::List), "All info", |ui| all_info(ui, &mut self.all_open, &f.raw_params, &f.raw_record, vec![]));
             ui.add_space(14.0);
             para(ui, "The name and the settings above can be changed here; the rest shows what the camera, the HomeBase and the eufy cloud report.", 12.0, MUTED);
         });
@@ -252,7 +254,10 @@ impl CameraUi {
             if chip(ui, Icon::Bell, "Events", false, "events") {
                 nav = Some(Nav::Events { sn: self.sn.clone(), day: crate::util::today() });
             }
-            egui::Frame::new().inner_margin(egui::Margin { left: 16, right: 8, top: 12, bottom: 14 }).show(ui, |ui| {
+            // eufy's picture of the camera (when there's one for its model) to the left of the name and facts.
+            let pic_model = f.model.clone().or_else(|| device.map(|d| d.model.clone())).unwrap_or_default();
+            let with_pic = crate::device_pics::has(&pic_model);
+            let info = egui::Frame::new().inner_margin(egui::Margin { left: if with_pic { 104 } else { 16 }, right: 8, top: 12, bottom: 14 }).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::hover());
                 let dot = match state { Some(CameraState::On) => OK, Some(CameraState::Offline) => BAD, _ => Color32::from_rgb(0x59, 0x60, 0x6E) };
@@ -261,7 +266,7 @@ impl CameraUi {
                 if icon_button(ui, Pos2::new(nr.right() + 22.0, r.center().y), 36.0, Icon::Edit, 19.0, MUTED, Id::unique("cam-rename"), device.is_some()).on_hover_text("Rename").clicked() {
                     *rename = true;
                 }
-                let sub = [f.model_name.clone().or(f.model.clone()), state.map(|s| match s { CameraState::On => "On", CameraState::Off => "Switched off", CameraState::Offline => "Offline" }.to_string())].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+                let sub = [model_label(f.model.as_deref()), state.map(|s| match s { CameraState::On => "On", CameraState::Off => "Switched off", CameraState::Offline => "Offline" }.to_string())].into_iter().flatten().collect::<Vec<_>>().join(" · ");
                 let (sr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 20.0), Sense::hover());
                 text(ui, Pos2::new(sr.left() + 17.0, sr.center().y), Align2::LEFT_CENTER, sub, font(13.5), MUTED);
                 ui.add_space(8.0);
@@ -285,6 +290,10 @@ impl CameraUi {
                     text(ui, Pos2::new(x, cy), Align2::LEFT_CENTER, format!("Firmware {fw}"), font(13.0), MUTED);
                 }
             });
+            if with_pic {
+                let ir = info.response.rect;
+                crate::device_pics::paint(ui, &pic_model, Rect::from_center_size(Pos2::new(ir.left() + 56.0, ir.center().y), Vec2::splat(84.0)));
+            }
         });
         nav
     }

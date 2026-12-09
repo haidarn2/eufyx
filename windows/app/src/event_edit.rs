@@ -65,6 +65,7 @@ impl EventEdits {
 
     fn set_favorite_in_model(&mut self, m: &mut Model, sn: &str, id: &str, on: bool) {
         self.changes.push(Change::Favorite { sn: sn.to_string(), id: id.to_string(), on });
+        m.events_version += 1;
         for d in m.events.days.iter_mut() {
             if let Some(list) = d.events.as_mut() {
                 for e in list.iter_mut().filter(|e| e.sn == sn && e.id == id) {
@@ -114,6 +115,7 @@ impl EventEdits {
                             Ok(o) => {
                                 removed += o.removed.len();
                                 self.changes.push(Change::Removed { sn: sn.clone(), ids: o.removed.to_vec() });
+                                m.events_version += 1;
                                 for d in m.events.days.iter_mut() {
                                     if let Some(list) = d.events.as_mut() {
                                         list.retain(|e| !(e.sn == sn && o.removed.contains(&e.id)));

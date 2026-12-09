@@ -27,6 +27,8 @@
 //!   settings <snâ€¦> [fresh]               the camera page's settings as read (station table, else cloud copy)
 //!   signal <sn>                          the S4's Wi-Fi signal test (read-only 1405)
 //!   auth
+//!   push [seconds]                       Google check-in + registration (in memory) + token to eufy + MCS for a while.
+//!                                        Point EUFY_SESSION at the Windows app's own sign-in (never another app's).
 
 use std::io::Write;
 use std::sync::{Arc, Condvar, Mutex};
@@ -35,7 +37,7 @@ use std::time::{Duration, Instant};
 use eufy_core::*;
 
 fn session_store() -> Arc<dyn SessionStore> {
-    let path = std::env::var("EUFY_SESSION").unwrap_or_else(|_| "C:/Users/you/Documents/eufy-fix/.eufy-session.json".into());
+    let path = std::env::var("EUFY_SESSION").unwrap_or_else(|_| "../.eufy-session.json".into()); // the repo root, when run from windows/
     Arc::new(FileSessionStore::new(path, true)) // read-only: the file belongs to the running Node server
 }
 
@@ -64,6 +66,8 @@ struct Stats {
     last_ts: i64,
     arrivals: Vec<Instant>,
     max_gap: u128,
+    /// Gaps over 500 ms: (ms since start when the late frame came, gap ms, keyframe).
+    long_gaps: Vec<(u128, u128, bool)>,
     max_unit: usize,
     ended: Option<Option<String>>,
     vout: Option<std::io::BufWriter<std::fs::File>>,
@@ -102,6 +106,7 @@ impl CaptureSink {
             s.first_frame.map(|v| v as i64).unwrap_or(-1), s.first_key.map(|v| v as i64).unwrap_or(-1));
         println!("  video {} units ({} key), {fps:.1} fps by arrival, recorded span {ts_span} ms ({} fps by stamp), {} KiB, max unit {} KiB, max gap {} ms",
             s.video, s.keyframes, if ts_span > 0 { format!("{:.1}", (s.video - 1) as f64 * 1000.0 / ts_span as f64) } else { "-".into() }, s.bytes / 1024, s.max_unit / 1024, s.max_gap);
+        if !s.long_gaps.is_empty() { println!("  gaps over 500 ms (at ms, gap ms, ended by a keyframe): {:?}", s.long_gaps); }
         println!("  codec {:?} sizes {:?} audio {} ({:?}) flushes {}; first stamp {} (now-{} ms)", s.codec, s.sizes, s.audio, s.audio_codec, s.flushes, s.first_ts,
             chrono::Utc::now().timestamp_millis() - s.first_ts);
         let steady_ms = match (s.steady_first, s.steady_last) { (Some(a), Some(b)) => b.duration_since(a).as_millis().max(1), _ => 0 };
@@ -130,7 +135,11 @@ impl MediaSink for CaptureSink {
         let mut s = self.st.lock().unwrap();
         if s.video == 0 { s.first_frame = Some(now.duration_since(t0).as_millis()); }
         if keyframe && s.keyframes == 0 { s.first_key = Some(now.duration_since(t0).as_millis()); }
-        if let Some(l) = s.arrivals.last() { s.max_gap = s.max_gap.max(now.duration_since(*l).as_millis()); }
+        if let Some(l) = s.arrivals.last() {
+            let g = now.duration_since(*l).as_millis();
+            s.max_gap = s.max_gap.max(g);
+            if g > 500 { let at = now.duration_since(t0).as_millis(); s.long_gaps.push((at, g, keyframe)); }
+        }
         s.video += 1;
         if keyframe { s.keyframes += 1; }
         s.bytes += data.len() as u64;
@@ -493,6 +502,17 @@ fn main() {
             }
             b.close();
         }
+        "diag" => {
+            // Read-only diagnostics the eufy app itself uses (see diag.rs).
+            let sn = need(1, "sn");
+            let b = backend();
+            let _ = block(b.devices(false));
+            match block(b.diagnostics(&sn)) {
+                Ok(list) => for (label, lines) in list { println!("== {label}"); for l in lines { println!("  {l}"); } },
+                Err(e) => println!("diagnostics failed: {e}"),
+            }
+            b.close();
+        }
         "signal" => {
             // The S4's Wi-Fi signal test (read-only 1405).
             let sn = need(1, "sn");
@@ -501,6 +521,26 @@ fn main() {
             let r = block(b.wifi_signal_test(&sn, |v| println!("first answer: {v} dBm")));
             println!("measured: {r:?}");
             b.close();
+        }
+        "push" => {
+            // Event pushes: Google check-in + registration (kept only in memory), the token to eufy under the session
+            // given (EUFY_SESSION: use the Windows app's own sign-in, never another app's), then the MCS connection
+            // for [seconds]. Prints states and events (serials masked); the token is never printed.
+            struct H;
+            impl push::PushHandler for H {
+                fn state(&self, s: push::PushState) { println!("push state: {s:?}"); }
+                fn wanted(&self, _: &push::PushEvent, _: Option<&push::PushDevice>) -> bool { true }
+                fn event(&self, e: push::PushEvent, d: Option<push::PushDevice>, pic: Option<Vec<u8>>) {
+                    println!("push event: {} code {:?} from {} picture {:?} bytes", e.kind, e.code, push::mask_serials(e.device_sn.as_deref().unwrap_or("?")), pic.map(|p| p.len()));
+                    let _ = d;
+                }
+            }
+            let secs: u64 = arg(1).and_then(|s| s.parse().ok()).unwrap_or(60);
+            let creds: Arc<dyn SessionStore> = Arc::new(MemorySessionStore::default());
+            let mut p = push::PushService::start(session_store(), creds.clone(), log.clone(), Arc::new(H));
+            std::thread::sleep(Duration::from_secs(secs));
+            p.stop();
+            println!("registration kept in memory only: {}", creds.load().map(|t| t.len()).unwrap_or(0) > 0);
         }
         _ => println!("commands: devices | connect <sn> [times] | live <sn> [secs] [repeat] [lens] [out] | ranges <sn> <from> <to> | playback <sn> <unixSec> [script] [out] | events <sn> <yyyy-MM-dd> | thumb <sn> [out.jpg] | evpic <sn> <id> [out.jpg] | event <sn> <id> [out] | storage <sn> | people <sn> | presets <sn> | presetpic <sn> <id> [out.jpg] | ptzsettings <sn> | settings <snâ€¦> [fresh] | signal <sn> | auth"),
     }

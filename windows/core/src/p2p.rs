@@ -744,6 +744,16 @@ struct PumpState {
     fast_failed: bool,
     peer_answered: bool,
     wrong_id_logged: bool,
+    /// Video reorder measurements, logged every 30 s when anything happened (`EUFYX_REORDER_CAP` overrides the cap).
+    rs: ReorderStats,
+}
+
+#[derive(Default)]
+struct ReorderStats { since: Option<Instant>, holes: u32, filled: u32, wait_max_ms: u128, wait_sum_ms: u128, held_max: usize, by_cap: u32, by_deadline: u32, next_log: Option<Instant> }
+
+fn reorder_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| std::env::var("EUFYX_REORDER_CAP").ok().and_then(|v| v.parse().ok()).unwrap_or(128))
 }
 
 fn detect_self_host(towards: Ipv4Addr) -> Option<Ipv4Addr> {
@@ -781,6 +791,7 @@ fn run_pump(weak: Weak<P2PSession>, socket: UdpSocket) {
             fast_failed: false,
             peer_answered: false,
             wrong_id_logged: false,
+            rs: ReorderStats::default(),
         }
     };
     let mut buf = vec![0u8; 65536];
@@ -865,7 +876,17 @@ fn timers(s: &Arc<P2PSession>, st: &mut PumpState, now: Instant) {
         });
     }
     for d in resend { s.send_to(p, &d); }
-    for dt in 0..4 { if !st.reorder[dt].is_empty() && now >= st.reorder_deadline[dt] { abandon_hole(s, st, dt); } }
+    for dt in 0..4 { if !st.reorder[dt].is_empty() && now >= st.reorder_deadline[dt] { if dt == wire::DT_VIDEO as usize { st.rs.by_deadline += 1; } abandon_hole(s, st, dt); } }
+    if st.rs.holes > 0 && st.rs.next_log.is_none_or(|t| now >= t) {
+        let r = &st.rs;
+        if r.next_log.is_some() {
+            (s.log)(&format!("[p2p {}] video reorder (cap {}): {} holes, {} filled (avg {} ms, max {} ms), most held {}, given up {} at the cap, {} at the deadline",
+                s.label, reorder_cap(), r.holes, r.filled, if r.filled > 0 { r.wait_sum_ms / r.filled as u128 } else { 0 }, r.wait_max_ms, r.held_max, r.by_cap, r.by_deadline));
+            let keep = st.rs.since;
+            st.rs = ReorderStats { since: keep, ..Default::default() };
+        }
+        st.rs.next_log = Some(now + Duration::from_secs(30));
+    }
 }
 
 fn send_lookups(s: &Arc<P2PSession>, st: &mut PumpState, now: Instant) {
@@ -1110,7 +1131,11 @@ fn on_data(s: &Arc<P2PSession>, st: &mut PumpState, b: &[u8]) {
         return;
     }
     st.reorder[dt].entry(seq).or_insert_with(|| b[8..].to_vec());
-    if st.reorder[dt].len() > 128 { abandon_hole(s, st, dt); return; }
+    if dt == wire::DT_VIDEO as usize {
+        if st.rs.since.is_none() { st.rs.since = Some(Instant::now()); st.rs.holes += 1; }
+        st.rs.held_max = st.rs.held_max.max(st.reorder[dt].len());
+    }
+    if st.reorder[dt].len() > reorder_cap() { if dt == wire::DT_VIDEO as usize { st.rs.by_cap += 1; } abandon_hole(s, st, dt); return; }
     if st.reorder[dt].len() == 1 { st.reorder_deadline[dt] = Instant::now() + reorder_window(dt); }
 }
 
@@ -1123,6 +1148,14 @@ fn drain_reorder(s: &Arc<P2PSession>, st: &mut PumpState, dt: usize) {
         reassemble(s, st, dt, &body);
     }
     if !st.reorder[dt].is_empty() { st.reorder_deadline[dt] = Instant::now() + reorder_window(dt); }
+    else if dt == wire::DT_VIDEO as usize {
+        if let Some(t) = st.rs.since.take() {
+            let w = t.elapsed().as_millis();
+            st.rs.filled += 1;
+            st.rs.wait_sum_ms += w;
+            st.rs.wait_max_ms = st.rs.wait_max_ms.max(w);
+        }
+    }
 }
 
 fn abandon_hole(s: &Arc<P2PSession>, st: &mut PumpState, dt: usize) {
@@ -1133,7 +1166,10 @@ fn abandon_hole(s: &Arc<P2PSession>, st: &mut PumpState, dt: usize) {
     let last = st.last_seq[dt];
     let earliest = *st.reorder[dt].keys().min_by_key(|&&k| (k as i32 - last) & 0xffff).unwrap();
     st.last_seq[dt] = (earliest as i32 - 1) & 0xffff;
+    let video = dt == wire::DT_VIDEO as usize;
+    if video { st.rs.since = None; }
     drain_reorder(s, st, dt);
+    if video && !st.reorder[dt].is_empty() { st.rs.since = Some(Instant::now()); }
 }
 
 fn video_gap(s: &P2PSession) { for (_, l) in s.gap_listeners.snapshot().iter() { l(); } }

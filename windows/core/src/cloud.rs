@@ -375,6 +375,41 @@ impl EufyCloud {
         self.post_signed(&host, PARAM_UPLOAD_PATH, &param_upload_body(device_sn, station_sn, params), true, &[]).await.map(|_| ())
     }
 
+    /// Give eufy the push token to send this sign-in's event pushes to (Kotlin `registerPushToken`; eufy keeps one per
+    /// sign-in, the latest wins). Sent again on each start, as the eufy app does.
+    pub async fn register_push_token(&self, token: &str) -> CResult<()> {
+        let region = self.region();
+        self.post_signed(&format!("app-push-{region}.eufy.com"), "/app/push/register_push_token",
+            &j::json!({"is_notification_enable": true, "token": token, "voip_token": ""}), true, &[]).await?;
+        let host = self.security_app_host();
+        self.post_signed(&host, "/v1/apppush/register_push_token",
+            &j::json!({"is_notification_enable": true, "token": token, "transaction": now_ms().to_string()}), true, &[]).await?;
+        let _ = self.post_signed(&host, "/v1/app/review/app_push_check",
+            &j::json!({"app_type": "eufySecurity", "transaction": now_ms().to_string()}), true, &[]).await;
+        Ok(())
+    }
+
+    /// Download a push picture (only from eufy's media hosts), with the session's headers. None when refused.
+    pub async fn download_media(&self, url: &str) -> Option<Vec<u8>> {
+        let s = self.session()?;
+        let u = reqwest::Url::parse(url).ok()?;
+        let host = u.host_str()?.to_string();
+        let ok_host = regex_lite::Regex::new(r"^security-app(-(eu|ie))?\.eufylife\.com$").ok()?.is_match(&host)
+            || regex_lite::Regex::new(r"^zhixin-security-[a-z0-9-]+\.s3(\.[a-z0-9-]+)?\.amazonaws\.com$").ok()?.is_match(&host);
+        if u.scheme() != "https" || !ok_host { return None; }
+        let mut req = self.http.get(u);
+        // The session's token goes only to eufy's own hosts; the S3 links are presigned and need none.
+        if host.ends_with(".eufylife.com") {
+            let uid = if s.account_user_id.is_empty() { &s.user_id } else { &s.account_user_id };
+            req = req.header("x-auth-token", s.auth_token.as_str()).header("gtoken", crypto::md5_hex(uid))
+                .header("app-name", "eufy_mega").header("model-type", "PHONE");
+        }
+        let res = req.send().await.ok()?;
+        if !res.status().is_success() { return None; }
+        let b = res.bytes().await.ok()?;
+        if b.len() > 10 * 1024 * 1024 { None } else { Some(b.to_vec()) }
+    }
+
     // ---- password login (ported for completeness; never run implicitly) -------------------------
 
     pub async fn login(&self, email: &str, password: &str, country: &str, captcha_id: Option<&str>, answer: Option<&str>, verify_code: Option<&str>) -> CResult<LoginResult> {

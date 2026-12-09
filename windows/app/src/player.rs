@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::NaiveDate;
-use eufy_core::{Backend, CameraState, Device, Lens, MediaSink, PropValue, PtzOp, RecordedEvent, StreamHandle};
+use eufy_core::{Backend, CameraSetting, CameraState, Device, Lens, MediaSink, PropValue, PtzOp, RecordedEvent, StreamHandle};
 use eufy_media::{Phase, PlayerState, StreamPlayer};
 
 pub use crate::player_ui::PlayerScreen;
@@ -58,15 +58,23 @@ enum PMsg {
     EventsFresh { day: NaiveDate, events: Vec<RecordedEvent> },
     LatestDay { day: Option<NaiveDate> },
     Switch { seq: u64, ok: bool },
-    Message(String),
+    /// The recording looked for at `at` (unix seconds) is listed now: play it.
+    EventFound { day: NaiveDate, at: i64, events: Vec<RecordedEvent> },
+    /// The recording looked for at `at` didn't turn up.
+    EventNotFound { at: i64 },
     PresetSaved { slot: i32, ok: bool },
     /// A preset was reached at this zoom (its saved one).
     PresetZoom(i32),
+    /// A PTZ move went (true: turned away from home) or it went home (false).
+    PtzAway(bool),
     /// A message that goes away by itself (a PTZ error).
     Flash(String),
     /// A notice from the camera (`{cmd, payload}` on its channel).
     Notice { id: u16, cmd: i32, payload: String },
     NightVisionFailed { prev: Option<i64>, err: String },
+    /// The live view resolution setting, read when the menu opens.
+    Resolution(CameraSetting),
+    ResolutionFailed { prev: CameraSetting, err: String },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -99,6 +107,8 @@ pub struct Controller {
     pub route: Option<String>,
     route_at: Instant,
     pub night_vision: Option<i64>,
+    /// The live view resolution setting (eufy's options for this model), read when the menu opens; None: none.
+    pub resolution: Option<CameraSetting>,
     // ---- playback ----
     pub day: NaiveDate,
     pub ranges: Vec<(i32, i32)>,
@@ -109,6 +119,9 @@ pub struct Controller {
     /// None | "cont" | "clip"
     pub mode: Option<&'static str>,
     pub clip: Option<RecordedEvent>,
+    /// The event just clicked in a list: highlighted at once, before its picture arrives (None once it has, or
+    /// after going elsewhere).
+    pub picked: Option<String>,
     pub paused: bool,
     pub speed: i32,
     /// Timeline zoom: seconds shown across its width.
@@ -131,7 +144,8 @@ pub struct Controller {
     backgrounded: bool,
     target_ms: i64,
     target_hold: bool,
-    waiting_for_event: bool,
+    /// A notification's moment (unix seconds) whose recording is being looked for (see `wait_for_event_at`).
+    waiting_for_event: Option<i64>,
     wait_job: Job,
     cont_recoveries: VecDeque<i64>,
     cont_recover_at: i64,
@@ -152,6 +166,11 @@ pub struct Controller {
     zoom_send: Option<(i32, Instant)>,
     /// Preset slots being saved / just saved: slot → (0 saving, 1 saved, 2 failed, since).
     pub preset_state: std::collections::HashMap<i32, (u8, Instant)>,
+    /// Slots saved since last asked (their pictures are read again: see `take_saved_presets`).
+    saved_presets: Vec<i32>,
+    /// The PTZ lens is turned away from home, as far as this app knows: the camera can't be asked where it points,
+    /// so this follows the moves made here (kept per camera across visits). Home clears it.
+    pub ptz_away: bool,
     /// Opened at an event or a time: where playback is headed until it has a picture (the timeline shows it).
     aim_sec: Option<i32>,
     /// PTZ moves refused until then, and why ("still storing the preset", "calibrating"): as the web app does.
@@ -218,6 +237,7 @@ impl Controller {
             route: None,
             route_at: now,
             night_vision: nv,
+            resolution: None,
             day: util::today(),
             ranges: vec![],
             events: vec![],
@@ -226,6 +246,7 @@ impl Controller {
             loading: false,
             mode: None,
             clip: None,
+            picked: None,
             paused: false,
             speed: m.settings.playback_speed(),
             span: 3.0 * 3600.0,
@@ -246,7 +267,7 @@ impl Controller {
             backgrounded: false,
             target_ms: 0,
             target_hold: false,
-            waiting_for_event: false,
+            waiting_for_event: None,
             wait_job: Job::default(),
             cont_recoveries: VecDeque::new(),
             cont_recover_at: 0,
@@ -264,6 +285,8 @@ impl Controller {
             zoom_known: false,
             zoom_send: None,
             preset_state: Default::default(),
+            saved_presets: Vec::new(),
+            ptz_away: m.settings.ptz_away(sn),
             aim_sec: None,
             move_lock: None,
             flash: None,
@@ -352,10 +375,13 @@ impl Controller {
         self.hint_until = Some(Instant::now() + Duration::from_millis(3500));
     }
 
-    pub fn open(&mut self, m: &mut Model, start_tab: &str, event: Option<RecordedEvent>) {
+    /// `at`: opened at a moment (unix seconds, a notification): playback there.
+    pub fn open(&mut self, m: &mut Model, start_tab: &str, event: Option<RecordedEvent>, at: Option<i64>) {
         m.player_open.store(true, std::sync::atomic::Ordering::Relaxed);
         self.route = self.backend.route(&self.sn);
-        if start_tab == "playback" {
+        if let Some(at) = at {
+            self.show_playback_at(at)
+        } else if start_tab == "playback" {
             self.show_playback(event)
         } else {
             self.show_live()
@@ -382,6 +408,10 @@ impl Controller {
             None
         };
         self.resume_paused = self.tab == "playback" && self.paused;
+        // Still looking for a notification's recording: look again when back in front.
+        if let Some(at) = self.waiting_for_event {
+            self.autoplay = Some(Autoplay::At(at));
+        }
         self.stop_playback();
     }
 
@@ -427,6 +457,7 @@ impl Controller {
     /// To the live edge from wherever the view is (the recording stays until live has a picture). `band`: asked
     /// for a moment in the stretch not saved yet.
     pub fn go_live(&mut self, band: bool) {
+        self.picked = None;
         if !self.can_live() {
             let off = self.device.as_ref().map(|d| d.state() == CameraState::Offline).unwrap_or(false);
             self.message = Some(if off { "Live isn't available: the camera is offline." } else { "Live isn't available: the camera is off." }.into());
@@ -454,9 +485,8 @@ impl Controller {
         self.paused = false;
         self.resume_at = None;
         self.autoplay = None;
-        if self.waiting_for_event {
-            self.wait_job.cancel();
-            self.waiting_for_event = false;
+        if self.waiting_for_event.is_some() {
+            self.stop_waiting();
             self.message = None;
         }
         self.show_today(false);
@@ -663,22 +693,47 @@ impl Controller {
                 let _ = d.send(r.is_ok());
             }
             match r {
-                Ok(z) => tx.send(PMsg::PresetZoom(z)),
+                Ok(z) => {
+                    tx.send(PMsg::PresetZoom(z));
+                    tx.send(PMsg::PtzAway(preset.is_some()));
+                }
                 Err(e) => tx.send(PMsg::Flash(format!("PTZ: {e}"))),
             }
         });
         true
     }
 
+    /// Remember whether the PTZ lens is away from home (the floating Home button shows while it is).
+    pub fn mark_ptz_away(&mut self, m: &mut Model, away: bool) {
+        if self.ptz_away != away {
+            self.ptz_away = away;
+            m.settings.set_ptz_away(&self.sn, away);
+        }
+    }
+
+    /// The preset slots saved since the last call (the pad reads their new pictures).
+    pub fn take_saved_presets(&mut self) -> Vec<i32> { std::mem::take(&mut self.saved_presets) }
+
     pub fn ptz(&mut self, op: PtzOp) {
         let moves = matches!(op, PtzOp::Move(_) | PtzOp::Aim(..) | PtzOp::Preview(_) | PtzOp::Home | PtzOp::CruiseOnce | PtzOp::LookAround);
         if moves && self.moves_locked() {
             return;
         }
+        // Where it points afterwards, once the camera took it: a turn of any kind leaves home, home is home.
+        let away = match op {
+            PtzOp::Move(_) | PtzOp::Aim(..) | PtzOp::Preview(_) | PtzOp::CruiseOnce | PtzOp::LookAround => Some(true),
+            PtzOp::Home => Some(false),
+            _ => None,
+        };
         let (b, sn, tx) = (self.backend.clone(), self.sn.clone(), self.tx.clone());
         rt::spawn(async move {
-            if let Err(e) = b.ptz(&sn, op).await {
-                tx.send(PMsg::Flash(format!("PTZ: {e}")));
+            match b.ptz(&sn, op).await {
+                Ok(()) => {
+                    if let Some(a) = away {
+                        tx.send(PMsg::PtzAway(a));
+                    }
+                }
+                Err(e) => tx.send(PMsg::Flash(format!("PTZ: {e}"))),
             }
         });
     }
@@ -690,6 +745,28 @@ impl Controller {
         rt::spawn(async move {
             if let Err(e) = b.set_property(&sn, "nightVision", PropValue::Int(v)).await {
                 tx.send(PMsg::NightVisionFailed { prev, err: e.to_string() });
+            }
+        });
+    }
+
+    /// Read the live view resolution setting (when the menu opens).
+    pub fn load_resolution(&self) {
+        let (b, sn, tx) = (self.backend.clone(), self.sn.clone(), self.tx.clone());
+        rt::spawn(async move {
+            if let Ok(Some(s)) = b.camera_settings(&sn, false).await {
+                if let Some(r) = s.settings.into_iter().find(|x| x.key == "liveResolution") { tx.send(PMsg::Resolution(r)); }
+            }
+        });
+    }
+
+    /// Only on the user's pick in the menu; the stream adapts on its own (eufy's app doesn't restart it either).
+    pub fn set_resolution(&mut self, v: i64) {
+        let Some(prev) = self.resolution.clone() else { return };
+        if let Some(r) = &mut self.resolution { r.value = Some(v); }
+        let (b, sn, tx) = (self.backend.clone(), self.sn.clone(), self.tx.clone());
+        rt::spawn(async move {
+            if let Err(e) = b.set_camera_setting(&sn, "liveResolution", v).await {
+                tx.send(PMsg::ResolutionFailed { prev, err: e.to_string() });
             }
         });
     }
@@ -709,7 +786,6 @@ impl Controller {
     }
 
     /// Playback at a moment (unix seconds): the event that starts there, else the 24/7 footage.
-    #[allow(dead_code)]
     pub fn show_playback_at(&mut self, at_sec: i64) {
         self.stop_playback();
         self.resume_at = None;
@@ -794,7 +870,7 @@ impl Controller {
         self.load_job.cancel();
         self.ranges_asked = Some(Instant::now());
         self.today_wait = None;
-        self.waiting_for_event = false;
+        self.stop_waiting();
         let d = self.day;
         self.loaded_day = Some(d);
         self.loading = true;
@@ -904,7 +980,7 @@ impl Controller {
     /// A recording looked for (from a moment given from outside): read the day again a few times.
     fn wait_for_event_at(&mut self, at_sec: i64) {
         self.message = Some("Finding the recording…".into());
-        self.waiting_for_event = true;
+        self.waiting_for_event = Some(at_sec);
         let (b, sn, tx, d, start) = (self.backend.clone(), self.sn.clone(), self.tx.clone(), self.day, self.day_start_sec());
         self.wait_job.set(rt::spawn(async move {
             for k in 0..6 {
@@ -913,15 +989,21 @@ impl Controller {
                 }
                 if let Ok(fresh) = b.events(&sn, &util::day_string(d), true).await {
                     let rel = (at_sec - start) as i32;
-                    let found = fresh.iter().any(|e| (e.start_sec - rel).abs() <= 90);
-                    tx.send(PMsg::EventsFresh { day: d, events: fresh });
-                    if found {
+                    if fresh.iter().any(|e| (e.start_sec - rel).abs() <= 90) {
+                        tx.send(PMsg::EventFound { day: d, at: at_sec, events: fresh });
                         return;
                     }
+                    tx.send(PMsg::EventsFresh { day: d, events: fresh });
                 }
             }
-            tx.send(PMsg::Message("That recording isn't on the HomeBase (yet).".into()));
+            tx.send(PMsg::EventNotFound { at: at_sec });
         }));
+    }
+
+    /// Stop looking for a notification's recording (another day, another recording, or the player closing).
+    fn stop_waiting(&mut self) {
+        self.wait_job.cancel();
+        self.waiting_for_event = None;
     }
 
     fn find_latest_day(&mut self) {
@@ -951,6 +1033,8 @@ impl Controller {
     }
 
     pub fn tap(&mut self, sec: i32) {
+        self.picked = None;
+        self.stop_waiting();
         if !self.is_today() || sec < self.now_sec(now_ms()) {
             if self.covered(sec) {
                 return self.seek_to(sec, false);
@@ -965,6 +1049,7 @@ impl Controller {
     }
 
     pub fn play_event(&mut self, e: RecordedEvent) {
+        self.picked = Some(e.id.clone());
         if self.covered(e.start_sec) {
             self.seek_to(e.start_sec - 2, false)
         } else {
@@ -976,6 +1061,7 @@ impl Controller {
     /// it). Today, in the stretch not saved yet: live.
     pub fn seek_to(&mut self, sec: i32, hold: bool) {
         self.autoplay = None;
+        self.stop_waiting();
         self.aim_sec = Some(sec);
         if self.can_live() {
             if let Some(p) = self.pending_from(self.now_sec(now_ms())) {
@@ -1041,6 +1127,7 @@ impl Controller {
     pub fn play_clip(&mut self, e: RecordedEvent) {
         self.aim_sec = Some(e.start_sec);
         self.autoplay = None;
+        self.stop_waiting();
         self.tab = "playback";
         self.mode = Some("clip");
         self.clip = Some(e.clone());
@@ -1058,6 +1145,7 @@ impl Controller {
     /// The timeline came to rest at `sec`: play from there; in a gap, the event there, else the next recording after
     /// it (forward, never back to before the gap).
     pub fn seek_near(&mut self, sec: i32) {
+        self.picked = None;
         if !(0..DAY).contains(&sec) {
             return self.cross_day(sec);
         }
@@ -1066,6 +1154,12 @@ impl Controller {
             let pf = self.pending_from(now);
             let in_band = pf.map(|p| sec >= p).unwrap_or(false);
             if in_band || sec >= now {
+                // An event there has its own file, saved and listed seconds after it ends: play it.
+                if sec < now - 5 {
+                    if let Some(e) = self.events.iter().find(|e| sec >= e.start_sec - 2 && sec <= e.end_sec).cloned() {
+                        return self.play_clip(e);
+                    }
+                }
                 if self.can_live() {
                     return self.go_live(in_band && sec < now - 5);
                 }
@@ -1124,10 +1218,12 @@ impl Controller {
     pub fn skip(&mut self, seconds: i32) {
         let st = self.state();
         let Some(pos) = st.seeking_to.map(|s| ((s / 1000) - self.day_start_sec()) as i32).or_else(|| self.head_sec(&st)) else { return };
-        let target = (pos + seconds).clamp(0, DAY - 1);
         if self.mode == Some("cont") {
-            self.seek_to(target, false)
-        } else if let Some(c) = self.clip.clone() {
+            // As a seek on the timeline: a gap goes on to the next recording, and midnight to the next day.
+            return self.seek_near(pos + seconds);
+        }
+        let target = (pos + seconds).clamp(0, DAY - 1);
+        if let Some(c) = self.clip.clone() {
             if self.covered(target) {
                 self.seek_to(target, false)
             } else if target < c.start_sec || target > c.end_sec {
@@ -1172,6 +1268,7 @@ impl Controller {
 
     fn stop_playback(&mut self) {
         self.player.stop();
+        self.stop_waiting();
         self.switch_seq += 1;
         self.switch_deadline = None;
         self.pending = None;
@@ -1203,7 +1300,12 @@ impl Controller {
     /// catch-up, today's refresh). Returns when it next needs to run.
     pub fn tick(&mut self, m: &mut Model) -> Option<Instant> {
         let now = Instant::now();
-        self.device = m.device(&self.sn).cloned().or(self.device.take());
+        // Copied only when it changed (this runs every frame).
+        if let Some(d) = m.device(&self.sn) {
+            if self.device.as_ref() != Some(d) {
+                self.device = Some(d.clone());
+            }
+        }
         self.continuous = m.records_continuously(&self.sn);
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
@@ -1246,11 +1348,25 @@ impl Controller {
                 PMsg::EventsFresh { day, events } => {
                     if day == self.day && !self.loading && events != self.events {
                         self.events = events;
-                        if self.waiting_for_event {
-                            // Look for the moment again in the fresh list.
-                            self.waiting_for_event = false;
-                            self.message = None;
+                    }
+                }
+                PMsg::EventFound { day, at, events } => {
+                    // Only if still looking for it (not gone live, to another day or another recording meanwhile).
+                    if self.waiting_for_event == Some(at) && day == self.day && self.tab == "playback" && !self.loading {
+                        self.waiting_for_event = None;
+                        self.message = None;
+                        self.events = events;
+                        let rel = (at - self.day_start_sec()) as i32;
+                        let e = self.events.iter().filter(|e| (e.start_sec - rel).abs() <= 90).min_by_key(|e| (e.start_sec - rel).abs()).cloned();
+                        if let Some(e) = e {
+                            self.play_event(e);
                         }
+                    }
+                }
+                PMsg::EventNotFound { at } => {
+                    if self.waiting_for_event == Some(at) {
+                        self.waiting_for_event = None;
+                        self.message = Some("That recording isn't on the HomeBase (yet).".into());
                     }
                 }
                 PMsg::LatestDay { day } => {
@@ -1278,13 +1394,9 @@ impl Controller {
                         }
                     }
                 }
-                PMsg::Message(s) => {
-                    self.waiting_for_event = false;
-                    self.message = Some(s)
-                }
                 PMsg::Flash(s) => self.flash(s, 6),
                 PMsg::Notice { id, cmd, payload } => {
-                    m.log(&format!("[notice] {} {id} cmd {cmd} {}", eufy_core::mask(Some(&self.sn)), payload.chars().take(300).collect::<String>()));
+                    m.log(&format!("[notice] {} {id} cmd {cmd} {}", eufy_core::mask(Some(&self.sn)), eufy_core::push::mask_serials(&payload).chars().take(300).collect::<String>()));
                     if cmd == 6203 {
                         let v: serde_json::Value = serde_json::from_str(&payload).unwrap_or_default();
                         let z = v.get("dstZoom").and_then(|z| z.as_f64().or_else(|| z.as_str().and_then(|s| s.parse().ok())));
@@ -1305,9 +1417,11 @@ impl Controller {
                     self.zoom_known = true;
                     m.settings.set_ptz_zoom(&self.sn, self.ptz_zoom);
                 }
+                PMsg::PtzAway(a) => self.mark_ptz_away(m, a),
                 PMsg::PresetSaved { slot, ok } => {
                     self.preset_state.insert(slot, (if ok { 1 } else { 2 }, Instant::now()));
                     if ok {
+                        self.saved_presets.push(slot);
                         // The S4 applies a save a few seconds late: moving before then saves the new position.
                         self.lock_moves(10, "still storing the preset");
                         self.flash(format!("Saved as preset {}. Hold still for a few seconds while the camera stores it.", slot + 1), 10);
@@ -1316,6 +1430,11 @@ impl Controller {
                 PMsg::NightVisionFailed { prev, err } => {
                     self.night_vision = prev;
                     self.flash(format!("Couldn't change night vision: {err}"), 6);
+                }
+                PMsg::Resolution(r) => self.resolution = Some(r),
+                PMsg::ResolutionFailed { prev, err } => {
+                    self.resolution = Some(prev);
+                    self.flash(format!("Couldn't change the resolution: {err}"), 6);
                 }
             }
         }

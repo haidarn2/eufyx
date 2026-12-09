@@ -42,12 +42,17 @@ pub enum Screen {
     Lock(String),
     /// The face roster.
     People,
+    /// Settings → Notifications.
+    Notifications,
 }
 
 /// What a page asks the navigation to do.
 pub enum Nav {
     Back,
     Player { sn: String, tab: &'static str, event: Option<RecordedEvent> },
+    /// The player at a moment (unix seconds): the event that starts there (a notification's click).
+    PlayerAt { sn: String, at: i64 },
+    Notifications,
     Events { sn: String, day: NaiveDate },
     HomeBase(String),
     Camera(String),
@@ -76,6 +81,10 @@ pub struct App {
     lock: Option<crate::lock_page::LockUi>,
     people: Option<crate::people::PeopleUi>,
     edits: crate::event_edit::EventEdits,
+    /// Event notifications (push + toasts).
+    pub alerts: crate::notify::Alerts,
+    /// A notification's click waiting for the sign-in and the device list.
+    pending_link: Option<String>,
     /// Tests: `EUFYX_START` = "grid" | "live:<serial>" | "camera:<serial>" | "lock:<serial>" | "people" | "events" opens
     /// that once the cameras are known.
     start: Option<String>,
@@ -87,7 +96,8 @@ impl App {
         let signin = crate::signin::SignIn::new(&model);
         let start = std::env::var("EUFYX_START").ok().filter(|s| !s.is_empty());
         let edits = crate::event_edit::EventEdits::new(ctx);
-        App { model, screen: Screen::Home, tab: Tab::Cameras, media, signin, events: crate::events::EventsUi::default(), homebase: None, camera: None, lock: None, people: None, edits, start }
+        let alerts = crate::notify::Alerts::new(ctx, model.log_fn());
+        App { model, screen: Screen::Home, tab: Tab::Cameras, media, signin, events: crate::events::EventsUi::default(), homebase: None, camera: None, lock: None, people: None, edits, alerts, pending_link: None, start }
     }
 
     pub fn in_player(&self) -> bool { matches!(self.screen, Screen::Player(..)) }
@@ -120,10 +130,27 @@ impl App {
             g.close(&mut self.model);
         }
         self.screen = Screen::Home;
+        self.alerts.shutdown();
         self.model.close();
     }
 
-    fn open_player(&mut self, sn: String, tab: &'static str, event: Option<RecordedEvent>, back: Back) {
+    fn sync_alerts(&mut self) {
+        let signed = matches!(self.model.auth_state, Some(AuthState::SignedIn { .. }));
+        let store = self.model.session_store();
+        self.alerts.sync(signed, &self.model.settings, &store);
+    }
+
+    /// Hidden (in the tray, or minimised: no frames drawn): keep up with background results (the sign-in at a
+    /// start in the tray) and the notifications.
+    pub fn background_tick(&mut self) {
+        self.model.poll();
+        self.sync_alerts();
+    }
+
+    /// A notification was clicked (the window is back already): open what it's about once signed in.
+    pub fn open_link(&mut self, link: String) { self.pending_link = Some(link); }
+
+    fn open_player(&mut self, sn: String, tab: &'static str, event: Option<RecordedEvent>, at: Option<i64>, back: Back) {
         if let Screen::Player(p, _) = &mut self.screen {
             p.ctl.close(&mut self.model);
         }
@@ -131,7 +158,7 @@ impl App {
         if let Screen::Grid(g) = &mut self.screen {
             g.close(&mut self.model);
         }
-        let p = PlayerScreen::new(&mut self.model, &self.media, &sn, tab, event);
+        let p = PlayerScreen::new(&mut self.model, &self.media, &sn, tab, event, at);
         self.screen = Screen::Player(Box::new(p), back);
     }
 
@@ -163,6 +190,7 @@ impl App {
                         self.people = None;
                         Back::Home
                     }
+                    Screen::Notifications => Back::Home,
                     Screen::Home => {
                         if self.tab != Tab::Cameras {
                             self.tab = Tab::Cameras;
@@ -184,8 +212,19 @@ impl App {
                     Screen::Grid(_) => Back::Grid,
                     _ => Back::Home,
                 };
-                self.open_player(sn, tab, event, back);
+                self.open_player(sn, tab, event, None, back);
             }
+            Nav::PlayerAt { sn, at } => {
+                let back = match &self.screen {
+                    Screen::HomeBase(s) => Back::HomeBase(s.clone()),
+                    Screen::Camera(s) => Back::Camera(s.clone()),
+                    Screen::Grid(_) => Back::Grid,
+                    _ => Back::Home,
+                };
+                // Opened straight at the moment: the day loads once.
+                self.open_player(sn, "playback", None, Some(at), back);
+            }
+            Nav::Notifications => self.screen = Screen::Notifications,
             Nav::Events { sn, day } => {
                 if let Screen::Player(p, _) = &mut self.screen {
                     p.ctl.close(&mut self.model);
@@ -235,6 +274,7 @@ impl App {
 
     pub fn ui(&mut self, root: &mut Ui) {
         self.model.poll();
+        self.sync_alerts();
         let full = root.max_rect();
         root.painter().rect_filled(full, 0, BG);
         let signed_in = matches!(self.model.auth_state, Some(AuthState::SignedIn { .. }));
@@ -268,6 +308,16 @@ impl App {
                 self.go(Nav::People);
             } else if s == "events" {
                 self.select_tab(Tab::Events);
+            }
+        }
+        if signed_in && !self.model.home.cameras.is_empty() {
+            if let Some(link) = self.pending_link.take() {
+                match crate::notify::parse_link(&link) {
+                    crate::notify::Link::Show => {}
+                    crate::notify::Link::Event(sn, at) => self.go(Nav::PlayerAt { sn, at }),
+                    crate::notify::Link::Live(sn) => self.go(Nav::Player { sn, tab: "live", event: None }),
+                    crate::notify::Link::Latest(sn) => self.go(Nav::Player { sn, tab: "playback", event: None }),
+                }
             }
         }
         let esc = root.input(|i| i.key_pressed(Key::Escape)) && !root.ctx().egui_wants_keyboard_input() && !self.edits.dialog_open();
@@ -319,6 +369,12 @@ impl App {
                 let p = self.people.get_or_insert_with(|| crate::people::PeopleUi::new(&self.model));
                 let (n, pick) = p.show(root, &mut self.model, f5);
                 nav = n.or(pick.map(|(id, label, seen)| Nav::PersonEvents(id, label, seen)));
+                if esc && nav.is_none() {
+                    nav = Some(Nav::Back);
+                }
+            }
+            Screen::Notifications => {
+                nav = crate::notify_page::show(root, &mut self.model, &self.alerts);
                 if esc && nav.is_none() {
                     nav = Some(Nav::Back);
                 }
@@ -382,7 +438,11 @@ impl App {
                     nav = Some(Nav::People);
                 }
             }
-            Tab::Settings => crate::settings_page::show(&mut child, &mut self.model),
+            Tab::Settings => {
+                if let Some(n) = crate::settings_page::show(&mut child, &mut self.model, &self.alerts) {
+                    nav = Some(n);
+                }
+            }
         }
         // The rail, or the floating bar.
         let tabs = [(Tab::Cameras, "Cameras", Icon::Cams), (Tab::Events, "Events", Icon::Bell), (Tab::Settings, "Settings", Icon::Settings)];

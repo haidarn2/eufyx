@@ -201,10 +201,17 @@ pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
 }
 
 /// A settings-style section: an upper-case title, then a rounded card holding `body`.
-pub fn section<R>(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui) -> R) -> R {
+pub fn section<R>(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui) -> R) -> R { section_icon(ui, None, title, body) }
+
+/// [`section`] with an 18 px muted icon before the title (every settings icon is 18 px, 10 px before its text).
+pub fn section_icon<R>(ui: &mut Ui, icon: Option<Icon>, title: &str, body: impl FnOnce(&mut Ui) -> R) -> R {
     ui.add_space(18.0);
-    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 16.0), Sense::hover());
-    text(ui, Pos2::new(r.left() + 6.0, r.center().y), Align2::LEFT_CENTER, title.to_uppercase(), bold(12.0), MUTED);
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 18.0), Sense::hover());
+    if let Some(i) = icon {
+        icons::paint_at(ui.painter(), i, Pos2::new(r.left() + 15.0, r.center().y), 18.0, MUTED);
+    }
+    let x = r.left() + if icon.is_some() { 34.0 } else { 6.0 };
+    text(ui, Pos2::new(x, r.center().y), Align2::LEFT_CENTER, title.to_uppercase(), bold(12.0), MUTED);
     ui.add_space(8.0);
     card(ui, body)
 }
@@ -229,18 +236,38 @@ pub fn row_divider(ui: &mut Ui) {
 }
 
 /// A label / value row; long values go under the label. Text is selectable (copy with Ctrl+C).
-pub fn info_row(ui: &mut Ui, label: &str, value: &str, color: Option<Color32>, mono: bool) {
+pub fn info_row(ui: &mut Ui, label: &str, value: &str, color: Option<Color32>, mono: bool) { info_row_icon(ui, None, false, label, value, color, mono) }
+
+/// [`info_row`] with an 18 px muted icon in a 28 px slot before the label; `slot` keeps the slot (empty) when there's
+/// no icon, so the labels of a card line up.
+pub fn info_row_icon(ui: &mut Ui, icon: Option<Icon>, slot: bool, label: &str, value: &str, color: Option<Color32>, mono: bool) {
     let vf = if mono { FontId::monospace(12.0) } else { font(13.5) };
+    let slot = slot || icon.is_some();
+    let lead = |ui: &mut Ui| {
+        if slot {
+            let w = (28.0 - ui.spacing().item_spacing.x).max(18.0);
+            let (r, _) = ui.allocate_exact_size(Vec2::new(w, 18.0), Sense::hover());
+            if let Some(i) = icon {
+                icons::paint_at(ui.painter(), i, Pos2::new(r.left() + 9.0, r.center().y), 18.0, MUTED);
+            }
+        }
+    };
     egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 6)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         if value.chars().count() > 42 {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
-                ui.add(egui::Label::new(egui::RichText::new(label).font(font(13.0)).color(MUTED)).selectable(false));
-                ui.add(egui::Label::new(egui::RichText::new(value).font(vf).color(color.unwrap_or(TEXT))).wrap().selectable(true));
+                ui.horizontal(|ui| {
+                    lead(ui);
+                    ui.add(egui::Label::new(egui::RichText::new(label).font(font(13.0)).color(MUTED)).selectable(false));
+                });
+                egui::Frame::new().inner_margin(egui::Margin { left: if slot { 28 } else { 0 }, ..Default::default() }).show(ui, |ui| {
+                    ui.add(egui::Label::new(egui::RichText::new(value).font(vf).color(color.unwrap_or(TEXT))).wrap().selectable(true));
+                });
             });
         } else {
             ui.horizontal(|ui| {
+                lead(ui);
                 ui.add(egui::Label::new(egui::RichText::new(label).font(font(13.5)).color(MUTED)).selectable(false));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add(egui::Label::new(egui::RichText::new(value).font(vf).color(color.unwrap_or(TEXT))).selectable(true));

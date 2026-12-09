@@ -347,6 +347,8 @@ impl LiveStream {
                 self.rt.spawn_blocking(move || {
                     let r = crypto::generate_rsa1024().map(Arc::new);
                     me.st.lock().unwrap().rsa = r;
+                    // The stream may have stopped while the key was made: don't start it again.
+                    if me.stopped.load(Ordering::Acquire) { return; }
                     me.send_start();
                 });
             }

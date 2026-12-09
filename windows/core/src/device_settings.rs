@@ -82,7 +82,9 @@ pub(crate) async fn read(core: &Arc<Core>, sn: &str, fresh: bool) -> Result<Opti
 async fn ctx(core: &Arc<Core>, sn: &str) -> Result<Ctx, Error> {
     let i = core.info(sn).await?;
     let ch = core.camera_channel(sn).await?;
-    Ok(Ctx { model: i.model().to_string(), channel: ch as i32, now_sec: now_sec() })
+    // The current params too: a write that rewrites a stored JSON (the S4's 2730) keeps the rest of it.
+    let params = params(core, sn, false).await.map(|p| p.0).unwrap_or_default();
+    Ok(Ctx { model: i.model().to_string(), channel: ch as i32, now_sec: now_sec(), params })
 }
 
 /// The result code in a station's answer frame: 4 bytes, or padded to 132 (as for 1035 / 1350 / 1700).

@@ -63,7 +63,7 @@ pub trait DecoderListener: Send + Sync {
 /// Counters (cumulative) and recent timings.
 #[derive(Clone, Debug, Default)]
 pub struct DecoderStats {
-    pub decoder: String,
+    pub decoder: &'static str,
     pub hardware: bool,
     pub frames_in: u64,
     pub frames_out: u64,
@@ -211,7 +211,7 @@ impl VideoDecoder {
         s
     }
 
-    pub fn decoder_name(&self) -> String { self.shared.stats.lock().unwrap().decoder.clone() }
+    pub fn decoder_name(&self) -> &'static str { self.shared.stats.lock().unwrap().decoder }
 }
 
 impl Drop for VideoDecoder {
@@ -399,7 +399,7 @@ impl Worker {
             if let Some(b) = &self.backend {
                 self.error_reported = false;
                 let mut st = self.s.stats.lock().unwrap();
-                st.decoder = b.name().to_string();
+                st.decoder = b.name();
                 st.hardware = b.hardware();
             }
         }

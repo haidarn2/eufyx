@@ -151,6 +151,11 @@ impl Stations {
     }
 
     /// The station's control session, connected and (when the station offers one) holding its level-2 key.
+    /// The station's control session if it is open and answering, else None.
+    pub fn open_control_session(&self, station_sn: &str) -> Option<Arc<P2PSession>> {
+        self.m.lock().unwrap().control.get(station_sn).filter(|s| s.is_connected() && s.path_answering()).cloned()
+    }
+
     pub async fn control_session(&self, addr: &StationAddr) -> Result<Arc<P2PSession>, Error> {
         match self.open_control(addr).await {
             Err(ControlErr::Stale) => match self.open_control(addr).await { Ok(s) => Ok(s), Err(ControlErr::Stale) => Err(Error::Other("the network changed while connecting".into())), Err(ControlErr::E(e)) => Err(e) },

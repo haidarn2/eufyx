@@ -20,6 +20,11 @@ use crate::video::{self, VideoView};
 use crate::widgets::*;
 
 const NV_OPTIONS: [(&str, &str); 3] = [("1", "Infrared"), ("2", "Spotlight"), ("0", "Off")];
+
+/// "Full HD (1080p)" → "1080p", "4K Ultra" → "4K", "2K HD" → "2K", "Medium" → "Med": eufy's labels, menu-sized.
+fn short_resolution(label: &str) -> &str {
+    if label.starts_with("Full HD") { "1080p" } else if label.starts_with("4K") { "4K" } else if label.starts_with("2K") { "2K" } else if label == "Medium" { "Med" } else { label }
+}
 const CROSSHAIRS: [(&str, &str); 5] = [("RING", "Ring"), ("BRACKETS", "Brackets"), ("CROSS", "Cross"), ("RETICLE", "Scope"), ("OFF", "Off")];
 
 struct Stats {
@@ -64,10 +69,10 @@ pub struct PlayerScreen {
 }
 
 impl PlayerScreen {
-    pub fn new(m: &mut Model, media: &Media, sn: &str, tab: &str, event: Option<RecordedEvent>) -> PlayerScreen {
+    pub fn new(m: &mut Model, media: &Media, sn: &str, tab: &str, event: Option<RecordedEvent>, at: Option<i64>) -> PlayerScreen {
         let mut ctl = Controller::new(m, media, sn);
         let view = VideoView::new(ctl.player.clone(), media.renderer.clone());
-        ctl.open(m, tab, event);
+        ctl.open(m, tab, event, at);
         let name = m.device(sn).map(|d| d.name.clone()).unwrap_or_else(|| sn.to_string());
         let capture = crate::capture::Capture::new(&m.ctx, media.gpu.clone(), m.backend.clone(), sn, &name);
         let more = crate::ptz_more::PtzMore::new(m, sn);
@@ -82,6 +87,9 @@ impl PlayerScreen {
         let mut nav = None;
         if let Some(next) = self.ctl.tick(m) {
             ui.ctx().request_repaint_after(next.saturating_duration_since(Instant::now()));
+        }
+        for slot in self.ctl.take_saved_presets() {
+            self.more.saved(slot);
         }
         let st = self.ctl.state();
         for note in self.capture.tick(&self.ctl.player, self.ctl.tab == "live") {
@@ -215,7 +223,11 @@ impl PlayerScreen {
             self.strip(&mut c, m, &st, now, !narrow && below, true);
             let used = c.min_rect().bottom() + 4.0;
             ui.painter().rect_filled(Rect::from_min_size(Pos2::new(panel.left(), used), Vec2::new(panel.width(), 1.0)), 0, LINE);
-            let list_rect = Rect::from_min_max(Pos2::new(panel.left(), used + 1.0), panel.max);
+            let (list_bottom, all) = see_all_foot(ui, panel);
+            if all {
+                nav = Some(Nav::Events { sn: self.ctl.sn.clone(), day: self.ctl.day });
+            }
+            let list_rect = Rect::from_min_max(Pos2::new(panel.left(), used + 1.0), Pos2::new(panel.right(), list_bottom));
             let mut lc = ui.new_child(egui::UiBuilder::new().max_rect(list_rect));
             lc.set_clip_rect(list_rect);
             let current = self.ctl.clip.as_ref().map(|c| c.id.clone());
@@ -244,7 +256,11 @@ impl PlayerScreen {
             if icon_button(ui, Pos2::new(head.right() - 24.0, head.center().y), 32.0, Icon::Close, 14.0, MUTED, Id::unique("pl-side-close"), true).on_hover_text("Hide the list (E)").clicked() {
                 m.settings.set_side_open(false);
             }
-            let list_rect = Rect::from_min_max(Pos2::new(panel.left() + 1.0, head.bottom()), panel.max);
+            let (list_bottom, all) = see_all_foot(ui, Rect::from_min_max(Pos2::new(panel.left() + 1.0, panel.top()), panel.max));
+            if all {
+                nav = Some(Nav::Events { sn: self.ctl.sn.clone(), day: self.ctl.day });
+            }
+            let list_rect = Rect::from_min_max(Pos2::new(panel.left() + 1.0, head.bottom()), Pos2::new(panel.right(), list_bottom));
             let mut lc = ui.new_child(egui::UiBuilder::new().max_rect(list_rect));
             lc.set_clip_rect(list_rect);
             let current = self.current_event(&st).map(|e| e.id);
@@ -254,26 +270,31 @@ impl PlayerScreen {
         // The header.
         let hr = Rect::from_min_size(Pos2::new(main.left() + 6.0, full.top() + 6.0), Vec2::new(main.width() - 12.0, 52.0));
         let name = self.ctl.device.as_ref().map(|d| d.name.clone()).unwrap_or_else(|| self.ctl.sn.clone());
-        let badge_w = if self.ctl.route.is_some() { if tiny { 34.0 } else { 84.0 } } else { 0.0 };
+        // One see-through pill in two halves: back + the camera's name (click: back), then how it's reached (click:
+        // the connection details), filled with its colour and parted from the name by a line of it.
+        let route_w = self.ctl.route.as_deref().map(|r| route_half_width(ui, r, tiny)).unwrap_or(0.0);
         let picture = st.width > 0 && self.ctl.pending.is_none();
         let cap_w = if picture { if live { 92.0 } else { 46.0 } } else { 0.0 };
-        let name_w = text_width(ui, &name, bold(16.0)).min(hr.width() - 200.0 - badge_w - cap_w).max(40.0);
-        let pill = Rect::from_min_size(Pos2::new(hr.left(), hr.center().y - 20.0), Vec2::new(40.0 + name_w + 10.0 + badge_w + 10.0, 40.0));
+        let name_w = text_width(ui, &name, bold(16.0)).min(hr.width() - 200.0 - route_w - cap_w).max(40.0);
+        let left_w = 38.0 + name_w + if self.ctl.route.is_some() { 12.0 } else { 14.0 };
+        let pill = Rect::from_min_size(Pos2::new(hr.left(), hr.center().y - 20.0), Vec2::new(left_w + route_w, 40.0));
+        let left = Rect::from_min_size(pill.min, Vec2::new(left_w, 40.0));
+        let ends = |l: bool, r: bool| egui::CornerRadius { nw: if l { 20 } else { 0 }, sw: if l { 20 } else { 0 }, ne: if r { 20 } else { 0 }, se: if r { 20 } else { 0 } };
         ui.painter().rect_filled(pill, 20, black(0x59));
-        ui.painter().rect_stroke(pill, 20, Stroke::new(1.0, white(0x33)), StrokeKind::Inside);
-        let back = click(ui, Rect::from_min_size(pill.min, Vec2::splat(40.0)), Id::unique("pl-back")).on_hover_text("Back (Esc)");
-        ui.painter().circle_filled(Pos2::new(pill.left() + 20.0, pill.center().y), 20.0, hover_tint(&back));
+        let back = click(ui, left, Id::unique("pl-back")).on_hover_text("Back (Esc)");
+        ui.painter().rect_filled(left, ends(true, route_w == 0.0), hover_tint(&back));
         icons::paint_at(ui.painter(), Icon::Back, Pos2::new(pill.left() + 20.0, pill.center().y), 20.0, Color32::WHITE);
         if back.clicked() {
             nav = Some(Nav::Back);
         }
-        text_clipped(ui, Pos2::new(pill.left() + 40.0, pill.center().y), Align2::LEFT_CENTER, &name, bold(16.0), Color32::WHITE, name_w);
+        text_clipped(ui, Pos2::new(pill.left() + 38.0, pill.center().y), Align2::LEFT_CENTER, &name, bold(16.0), Color32::WHITE, name_w);
         if let Some(route) = self.ctl.route.clone() {
-            let br = Rect::from_min_size(Pos2::new(pill.left() + 40.0 + name_w + 8.0, pill.center().y - 13.0), Vec2::new(badge_w, 26.0));
-            if route_badge(ui, br, &route, tiny).on_hover_text("Connection details").clicked() {
+            let rr = Rect::from_min_max(Pos2::new(left.right(), pill.top()), pill.max);
+            if route_half(ui, rr, ends(false, true), &route, tiny).on_hover_text("Connection details").clicked() {
                 self.stats = if self.stats.is_some() { None } else { Some(Stats::default()) };
             }
         }
+        ui.painter().rect_stroke(pill, 20, Stroke::new(1.0, white(0x33)), StrokeKind::Inside);
         // Events (this camera, this day) and the menu.
         let menu_c = Pos2::new(hr.right() - 20.0, hr.center().y);
         let menu_r = glass_button(ui, menu_c, 40.0, Icon::Settings, 0.0, Id::unique("pl-menu")).on_hover_text("Options");
@@ -282,30 +303,36 @@ impl PlayerScreen {
         }
         if menu_r.clicked() {
             self.menu = if self.menu.is_some() { None } else { Some(ui.ctx().cumulative_pass_nr()) };
+            if self.menu.is_some() && self.ctl.tab == "live" { self.ctl.load_resolution(); }
         }
+        // Events: opens and closes this day's list beside (or under) the picture, lit while it shows; the list's
+        // "See all events" goes to the Events page. A window with no room for the list: straight to the page.
         let ev_label = "Events";
         let ew = if tiny { 38.0 } else { text_width(ui, ev_label, bold(13.0)) + 46.0 };
         let er = Rect::from_min_size(Pos2::new(menu_c.x - 26.0 - ew, hr.center().y - 17.0), Vec2::new(ew, 34.0));
-        let eresp = click(ui, er, Id::unique("pl-events")).on_hover_text("This camera's events");
-        ui.painter().rect_filled(er, 12, if eresp.hovered() { black(0x80) } else { black(0x59) });
-        ui.painter().rect_stroke(er, 12, Stroke::new(1.0, white(0x33)), StrokeKind::Inside);
-        icons::paint_at(ui.painter(), Icon::Bell, Pos2::new(er.left() + 19.0, er.center().y), 16.0, white(0xD9));
+        let list_shown = below || side || tl_side;
+        // (A 24/7 camera's list also needs the height.)
+        let can_side = can_side && (!self.ctl.timeline_view() || full.height() >= 400.0);
+        let tip = if !can_side { "This camera's events" } else if list_shown { "Hide the events list (E)" } else { "Show the events list (E)" };
+        let eresp = click(ui, er, Id::unique("pl-events")).on_hover_text(tip);
+        let (fill, edge, ink) = if list_shown {
+            (alpha(ACCENT, if eresp.hovered() { 0.45 } else { 0.32 }), alpha(ACCENT, 0.8), Color32::WHITE)
+        } else {
+            (if eresp.hovered() { black(0x80) } else { black(0x59) }, white(0x33), white(0xD9))
+        };
+        ui.painter().rect_filled(er, 12, fill);
+        ui.painter().rect_stroke(er, 12, Stroke::new(1.0, edge), StrokeKind::Inside);
+        icons::paint_at(ui.painter(), Icon::Bell, Pos2::new(er.left() + 19.0, er.center().y), 16.0, ink);
         if !tiny {
-            text(ui, Pos2::new(er.left() + 33.0, er.center().y), Align2::LEFT_CENTER, ev_label, bold(13.0), white(0xD9));
+            text(ui, Pos2::new(er.left() + 33.0, er.center().y), Align2::LEFT_CENTER, ev_label, bold(13.0), ink);
         }
         if eresp.clicked() {
-            nav = Some(Nav::Events { sn: self.ctl.sn.clone(), day: self.ctl.day });
-        }
-        // The list closed: a button to show it again.
-        let er = if can_side && !side_open {
-            let c = Pos2::new(er.left() - 26.0, hr.center().y);
-            if glass_button(ui, c, 40.0, Icon::Panel, 18.0, Id::unique("pl-side-open")).on_hover_text("Show the list (E)").clicked() {
-                m.settings.set_side_open(true);
+            if can_side {
+                m.settings.set_side_open(!list_shown);
+            } else {
+                nav = Some(Nav::Events { sn: self.ctl.sn.clone(), day: self.ctl.day });
             }
-            Rect::from_min_max(Pos2::new(c.x - 20.0, er.top()), er.max)
-        } else {
-            er
-        };
+        }
         // Snapshot, and recording live.
         if picture {
             let y = hr.center().y;
@@ -351,7 +378,7 @@ impl PlayerScreen {
             let lift = if below { full.bottom() - video_rect.bottom() } else if side { 0.0 } else { strip_h };
             let right = vo.picture.right().min(main.right()) - 10.0;
             let bottom = main.bottom() - lift - 4.0;
-            self.ptz_controls(ui, m, &st, Pos2::new(right, bottom));
+            self.ptz_controls(ui, m, &st, Pos2::new(right, bottom), main);
         }
         if !(live && self.ctl.has_ptz() && self.ptz_open) {
             self.pad_rect = None;
@@ -359,6 +386,9 @@ impl PlayerScreen {
         }
         if let Some(pad) = self.pad_rect {
             self.more.show(ui, m, &mut self.ctl, Pos2::new(pad.right(), pad.top()), full.top() + 64.0);
+        } else {
+            // (Its answers still land with the pad closed: a new home clears the floating Home button.)
+            self.more.poll(ui, m, &mut self.ctl);
         }
 
         // The stats panel.
@@ -705,16 +735,24 @@ impl PlayerScreen {
         draw_mark(p, &self.ctl.crosshair, c, ink, scale);
     }
 
-    fn ptz_controls(&mut self, ui: &mut Ui, m: &mut Model, st: &PlayerState, right_bottom: Pos2) {
+    fn ptz_controls(&mut self, ui: &mut Ui, m: &mut Model, st: &PlayerState, right_bottom: Pos2, area: Rect) {
         let mut bottom = right_bottom.y;
         if self.ptz_open {
-            let pad = Rect::from_min_max(Pos2::new(right_bottom.x - 360.0, bottom - 176.0), Pos2::new(right_bottom.x, bottom));
+            // The preset tiles (16:9, as the PTZ lens) grow with the window: about an eighth of its width, at most half
+            // its height for the pad, 96–200 px wide.
+            let tw = (area.width() * 0.13).min((area.height() * 0.5 - 60.0) / 2.0 * 16.0 / 9.0).clamp(96.0, 200.0).round();
+            let th = (tw * 9.0 / 16.0).round();
+            let gap = 8.0;
+            let pad_w = 176.0 + 2.0 * tw + gap + 14.0;
+            let pad_h = (44.0 + 2.0 * th + gap + 14.0).max(176.0);
+            let pad = Rect::from_min_max(Pos2::new(right_bottom.x - pad_w, bottom - pad_h), Pos2::new(right_bottom.x, bottom));
             ui.painter().rect_filled(pad, 16, black(0x40));
             ui.painter().rect_stroke(pad, 16, Stroke::new(1.0, white(0x33)), StrokeKind::Inside);
             if icon_button(ui, Pos2::new(pad.right() - 20.0, pad.top() + 20.0), 32.0, Icon::Close, 14.0, white(0xB3), Id::unique("ptz-close"), true).on_hover_text("Hide pan and tilt (Esc)").clicked() {
                 self.ptz_open = false;
             }
             self.pad_rect = Some(pad);
+            self.more.load_pad();
             let more_tip = "More: speed, tracking, calibration, cruise, saved views";
             if icon_button(ui, Pos2::new(pad.right() - 54.0, pad.top() + 20.0), 32.0, Icon::More, 16.0, if self.more.open { ACCENT } else { white(0xD9) }, Id::unique("ptz-more"), true).on_hover_text(more_tip).clicked() {
                 self.more.toggle();
@@ -742,11 +780,12 @@ impl PlayerScreen {
                     }
                 }
             }
-            // Presets: click to go there (preview: never overwriting it), hold to save into it.
+            // Presets: click to go there (preview: never overwriting it), hold to save into it. 2 × 2 tiles, each the
+            // slot's picture (its number small in the corner).
             let px = pad.left() + 176.0;
-            text(ui, Pos2::new(px, pad.center().y - 34.0), Align2::LEFT_CENTER, "Presets · hold to save", font(12.0), white(0xE6));
+            text(ui, Pos2::new(px, pad.top() + 20.0), Align2::LEFT_CENTER, "Presets · hold to save", font(12.0), white(0xE6));
             for i in 0..4 {
-                let r = Rect::from_min_size(Pos2::new(px + i as f32 * 46.0, pad.center().y - 16.0), Vec2::splat(40.0));
+                let r = Rect::from_min_size(Pos2::new(px + (i % 2) as f32 * (tw + gap), pad.top() + 44.0 + (i / 2) as f32 * (th + gap)), Vec2::new(tw, th));
                 let resp = ui.interact(r, Id::unique(("ptz-preset", i)), Sense::click_and_drag()).on_hover_text(format!("Preset {}: click to go there, hold to save here", i + 1));
                 if resp.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -770,8 +809,21 @@ impl PlayerScreen {
                     }
                     self.preset_press = None;
                 }
-                let bg = match state { Some(1) => OK, Some(2) => BAD, _ => if resp.hovered() { Color32::from_rgb(0x2A, 0x2F, 0x3A) } else { PANEL2 } };
-                ui.painter().rect_filled(r, 9, bg);
+                let (pic, empty) = self.more.pad_tile(i);
+                ui.painter().rect_filled(r, 9, if resp.hovered() { Color32::from_rgb(0x2A, 0x2F, 0x3A) } else { PANEL2 });
+                match pic {
+                    Some(tex) if !empty => paint_ptz_lens(ui, tex, r, egui::CornerRadius::same(9)),
+                    _ if state.is_none() => {
+                        text(ui, r.center(), Align2::CENTER_CENTER, "Empty", font(12.0), MUTED);
+                    }
+                    _ => {}
+                }
+                // Saving / saved: dimmed under a spinner or a tick; the edge green when saved, red when it failed.
+                if matches!(state, Some(0) | Some(1)) {
+                    ui.painter().rect_filled(r, 9, black(0x66));
+                }
+                let edge = match state { Some(1) => Stroke::new(1.5, OK), Some(2) => Stroke::new(1.5, BAD), _ if resp.hovered() => Stroke::new(1.0, white(0x66)), _ => Stroke::new(1.0, white(0x33)) };
+                ui.painter().rect_stroke(r, 9, edge, StrokeKind::Inside);
                 if let Some((_, t)) = self.preset_press.filter(|p| p.0 == i) {
                     if t <= Instant::now() {
                         let f = (t.elapsed().as_secs_f32() / 0.6).min(1.0);
@@ -779,15 +831,25 @@ impl PlayerScreen {
                     }
                 }
                 match state {
-                    Some(0) => spinner(ui, r.center(), 7.0, TEXT, 2.0),
+                    Some(0) => spinner(ui, r.center(), 7.0, Color32::WHITE, 2.0),
                     Some(1) => icons::paint_at(ui.painter(), Icon::Check, r.center(), 20.0, Color32::WHITE),
-                    _ => {
-                        text(ui, r.center(), Align2::CENTER_CENTER, (i + 1).to_string(), bold(14.0), TEXT);
-                    }
+                    _ => {}
                 }
+                // The slot's number, small, in the corner.
+                let nc = Pos2::new(r.left() + 4.0 + 8.5, r.top() + 4.0 + 8.5);
+                ui.painter().circle_filled(nc, 8.5, black(0x99));
+                text(ui, nc, Align2::CENTER_CENTER, (i + 1).to_string(), bold(10.0), Color32::WHITE);
             }
             bottom = pad.top() - 10.0;
         } else {
+            // Turned away from home (from here): a smaller Home button under the joystick takes it back in one click.
+            if self.ctl.ptz_away {
+                let hc = Pos2::new(right_bottom.x - 26.0, bottom - 22.0);
+                if glass_button(ui, hc, 44.0, Icon::Home, 22.0, Id::unique("ptz-home-quick")).on_hover_text("Back to the home position").clicked() {
+                    self.ctl.go_to_preset(None);
+                }
+                bottom -= 54.0;
+            }
             let c = Pos2::new(right_bottom.x - 26.0, bottom - 26.0);
             if glass_button(ui, c, 52.0, Icon::Joystick, 26.0, Id::unique("ptz-open")).on_hover_text("Pan and tilt").clicked() {
                 self.ptz_open = true;
@@ -827,7 +889,7 @@ impl PlayerScreen {
             ui.add(egui::Label::new(egui::RichText::new(s).font(font(12.0)).color(MUTED)).selectable(false));
         };
         if dual {
-            label(ui, "Lens");
+            icon_label(ui, Icon::Lens, "Lens");
             // Live, the S4 sends just the lens chosen; recordings hold both, cropped here (picture-in-picture is
             // live only: there it shows as both).
             let pip_live = self.ctl.tab == "live" && self.ctl.dual_lens();
@@ -838,7 +900,7 @@ impl PlayerScreen {
             }
             if pip_live {
                 ui.add_space(4.0);
-                label(ui, "Picture in picture");
+                icon_label(ui, Icon::Pip, "Picture in picture");
                 if let Some(v) = segmented(ui, &[("pip", "Wide main"), ("pipptz", "PTZ main")], &shown, Id::unique("mn-pip")) {
                     self.ctl.choose_lens(m, &v);
                     self.view.reset_zoom();
@@ -847,7 +909,7 @@ impl PlayerScreen {
             ui.add_space(6.0);
         }
         if self.ctl.tab == "playback" && self.ctl.timeline_view() && self.ctl.mode != Some("clip") {
-            label(ui, "Speed");
+            icon_label(ui, Icon::FastForward, "Speed");
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 for sp in [1, 2, 4, 8, 16] {
@@ -859,14 +921,14 @@ impl PlayerScreen {
             ui.add_space(6.0);
         }
         if !self.ctl.timeline_view() {
-            label(ui, "When a clip ends");
+            icon_label(ui, Icon::Repeat, "When a clip ends");
             if let Some(v) = segmented(ui, &[("next", "Next"), ("loop", "Loop"), ("stop", "Stop")], &self.ctl.clip_end.clone(), Id::unique("mn-clipend")) {
                 self.ctl.choose_clip_end(m, &v);
             }
             ui.add_space(6.0);
         }
         if self.ctl.tab == "live" && video::wide_region(st.width, st.height, &self.ctl.lens).is_some() && self.ctl.has_ptz() {
-            label(ui, "Aim crosshair");
+            icon_label(ui, Icon::Target, "Aim crosshair");
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 for (k, name) in CROSSHAIRS {
@@ -886,8 +948,21 @@ impl PlayerScreen {
             });
             ui.add_space(6.0);
         }
+        // Live view resolution, as eufy's app offers it for this camera (short labels to fit the menu).
+        if let (true, Some(res)) = (self.ctl.tab == "live", self.ctl.resolution.clone().filter(|r| !r.options.is_empty())) {
+            icon_label(ui, Icon::Resolution, "Resolution");
+            let values: Vec<String> = res.options.iter().map(|o| o.value.to_string()).collect();
+            let opts: Vec<(&str, &str)> = res.options.iter().zip(&values).map(|(o, v)| (v.as_str(), short_resolution(o.label))).collect();
+            let cur = res.value.map(|v| v.to_string()).unwrap_or_default();
+            if let Some(v) = segmented(ui, &opts, &cur, Id::unique("mn-res")) {
+                if let Ok(v) = v.parse() {
+                    self.ctl.set_resolution(v);
+                }
+            }
+            ui.add_space(6.0);
+        }
         if let (true, Some(nv)) = (self.ctl.tab == "live", self.ctl.night_vision) {
-            label(ui, "Night vision");
+            icon_label(ui, Icon::Moon, "Night vision");
             if let Some(v) = segmented(ui, &NV_OPTIONS, &nv.to_string(), Id::unique("mn-nv")) {
                 if let Ok(v) = v.parse() {
                     self.ctl.set_night_vision(v);
@@ -1016,6 +1091,11 @@ impl PlayerScreen {
 
     /// The day's clips as rows (a 24/7 camera's events newest first), `current` highlighted and kept in view.
     fn clip_list(&mut self, ui: &mut Ui, m: &mut Model, current: Option<String>, newest_first: bool) {
+        // The one just clicked shows at once; once it's the one playing, the playing one leads again.
+        if self.ctl.picked.is_some() && self.ctl.picked == current {
+            self.ctl.picked = None;
+        }
+        let current = self.ctl.picked.clone().or(current);
         // (Rows are read in place, in either order: no copy of the day's events each frame.)
         let events: &[RecordedEvent] = &self.ctl.events;
         let n = events.len();
@@ -1034,12 +1114,15 @@ impl PlayerScreen {
         let id = Id::unique("clip-list-scrolled");
         let last: Option<Option<String>> = ui.data(|d| d.get_temp(id));
         let mut scroll = egui::ScrollArea::vertical().id_salt("clip-list").auto_shrink(false);
-        // Bring the current event into view when it changes; when the playhead merely leaves an event (24/7 footage
-        // between two) the list stays where it is, or it would jump to the top under the user's hand.
-        if last.is_none() || (current.is_some() && last.as_ref() != Some(&current)) {
+        // First shown: open at the current event (or the newest), at once.
+        if last.is_none() {
             let i = current.as_ref().and_then(|c| (0..n).position(|k| &at(k).id == c)).unwrap_or(if newest_first { 0 } else { n.saturating_sub(1) });
             scroll = scroll.vertical_scroll_offset((i.saturating_sub(1)) as f32 * 90.0);
         }
+        // Later, when the current event changes, it's brought into view only if it's out of view, and only as far as
+        // needed: a clicked row is already in view, so the list stays still under the pointer. When the playhead merely
+        // leaves an event (24/7 footage between two) the list stays where it is.
+        let reveal = last.is_some() && current.is_some() && last.as_ref() != Some(&current);
         if last.as_ref() != Some(&current) {
             ui.data_mut(|d| d.insert_temp(id, current.clone()));
         }
@@ -1049,7 +1132,11 @@ impl PlayerScreen {
             for e in (0..n).map(at) {
                 let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 90.0), Sense::hover());
                 let rr = Rect::from_min_max(Pos2::new(r.left() + 6.0, r.top() + 1.0), Pos2::new(r.right() - 6.0, r.bottom() - 1.0));
-                if ui.is_rect_visible(rr) && crate::events::event_row(ui, m, e, None, rr, current.as_deref() == Some(e.id.as_str())) {
+                let is_current = current.as_deref() == Some(e.id.as_str());
+                if reveal && is_current && !ui.clip_rect().contains_rect(rr) {
+                    ui.scroll_to_rect(rr, None);
+                }
+                if ui.is_rect_visible(rr) && crate::events::event_row(ui, m, e, None, rr, is_current) {
                     play = Some(e.clone());
                 }
             }
@@ -1061,6 +1148,13 @@ impl PlayerScreen {
     }
 }
 
+
+/// A labelled menu row's title: an 18 px muted icon (in the menu items' icon column), then the 12 px muted text.
+fn icon_label(ui: &mut Ui, icon: Icon, s: &str) {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 18.0), Sense::hover());
+    icons::paint_at(ui.painter(), icon, Pos2::new(r.left() + 13.0, r.center().y), 18.0, MUTED);
+    text(ui, Pos2::new(r.left() + 32.0, r.center().y), Align2::LEFT_CENTER, s, font(12.0), MUTED);
+}
 
 /// A menu row with an icon; returns clicked.
 fn menu_icon_item(ui: &mut Ui, icon: Icon, label: &str, id: Id) -> bool {
@@ -1106,22 +1200,44 @@ fn hint_pill(ui: &Ui, s: &str, center: Pos2) {
     text(ui, Pos2::new(r.left() + 32.0, r.center().y), Align2::LEFT_CENTER, s, font(12.5), white(0xE6));
 }
 
-/// Local (neon green) or over the internet (neon blue); icon-only when tiny.
-fn route_badge(ui: &Ui, r: Rect, route: &str, icon_only: bool) -> egui::Response {
+fn route_label(route: &str) -> &'static str { match route { "local" => "Local", "relay" => "Relay", _ => "Remote" } }
+
+/// The route half's width: icon only when tiny, else icon and label.
+fn route_half_width(ui: &Ui, route: &str, icon_only: bool) -> f32 {
+    if icon_only { 38.0 } else { 33.0 + text_width(ui, route_label(route), bold(13.0)) + 14.0 }
+}
+
+/// The right half of the player's top pill: Local (same network as the HomeBase: neon green) or over the internet
+/// (neon blue; "Relay" when through a eufy relay), filled with its colour, a line of it parting it from the name. No
+/// border or rounding of its own: the pill's round end is its corner.
+fn route_half(ui: &Ui, r: Rect, corners: egui::CornerRadius, route: &str, icon_only: bool) -> egui::Response {
     let local = route == "local";
-    let label = match route { "local" => "Local", "relay" => "Relay", _ => "Remote" };
     let tint = if local { Color32::from_rgb(0x39, 0xFF, 0x88) } else { Color32::from_rgb(0x3D, 0xC8, 0xFF) };
     let resp = click(ui, r, Id::unique("pl-route"));
-    ui.painter().rect_filled(r, 12, alpha(tint, if resp.hovered() { 0.26 } else { 0.16 }));
-    ui.painter().rect_stroke(r, 12, Stroke::new(1.0, alpha(tint, 0.55)), StrokeKind::Inside);
+    ui.painter().rect_filled(r, corners, alpha(tint, if resp.hovered() { 0.26 } else { 0.18 }));
+    ui.painter().rect_filled(Rect::from_min_size(r.min, Vec2::new(1.0, r.height())), 0, alpha(tint, 0.45));
     let ic = if local { Icon::Home } else { Icon::Globe };
-    if icon_only {
-        icons::paint_at(ui.painter(), ic, r.center(), 18.0, tint);
-    } else {
-        icons::paint_at(ui.painter(), ic, Pos2::new(r.left() + 18.0, r.center().y), 18.0, tint);
-        text(ui, Pos2::new(r.left() + 32.0, r.center().y), Align2::LEFT_CENTER, label, bold(13.0), tint);
+    icons::paint_at(ui.painter(), ic, Pos2::new(r.left() + 19.0, r.center().y), 18.0, tint);
+    if !icon_only {
+        text(ui, Pos2::new(r.left() + 33.0, r.center().y), Align2::LEFT_CENTER, route_label(route), bold(13.0), tint);
     }
     resp
+}
+
+/// The events list's foot: "See all events" (the Events page, this camera and day). Returns the list's bottom and
+/// whether it was clicked.
+fn see_all_foot(ui: &Ui, panel: Rect) -> (f32, bool) {
+    let foot = Rect::from_min_max(Pos2::new(panel.left(), panel.bottom() - 48.0), panel.max);
+    ui.painter().rect_filled(foot, 0, BG);
+    ui.painter().rect_filled(Rect::from_min_size(foot.min, Vec2::new(foot.width(), 1.0)), 0, LINE);
+    let label = "See all events";
+    let w = text_width(ui, label, bold(13.0)) + 44.0;
+    let b = Rect::from_center_size(foot.center() + Vec2::new(0.0, 0.5), Vec2::new(w, 32.0));
+    let resp = click(ui, b, Id::unique("pl-see-all")).on_hover_text("This camera's events on the Events page");
+    ui.painter().rect_filled(b, 16, if resp.hovered() { Color32::from_rgb(0x2A, 0x2F, 0x3A) } else { PANEL2 });
+    text(ui, Pos2::new(b.left() + 16.0, b.center().y), Align2::LEFT_CENTER, label, bold(13.0), TEXT);
+    icons::paint_at(ui.painter(), Icon::Right, Pos2::new(b.right() - 17.0, b.center().y), 14.0, MUTED);
+    (foot.top(), resp.clicked())
 }
 
 /// The crosshair styles (Android's Crosshair.kt), drawn twice: a soft dark copy under it so it reads on any scene.
@@ -1170,4 +1286,23 @@ trait DayNum {
 }
 impl DayNum for chrono::NaiveDate {
     fn num_days_from_ce_i64(&self) -> i64 { chrono::Datelike::num_days_from_ce(self) as i64 }
+}
+
+/// A preset's picture in `r`, cropped to fill it: only the PTZ lens. The S4 saves both lenses stacked (wide on top,
+/// PTZ below), so a stacked picture shows its bottom half; any other picture is the PTZ lens already.
+fn paint_ptz_lens(ui: &Ui, tex: &egui::TextureHandle, r: Rect, radius: egui::CornerRadius) {
+    let [w, h] = tex.resolution();
+    let (w, h) = (w as f32, h.max(1) as f32);
+    let (y0, ph) = if crate::video::stacked(w as u32, h as u32) { (0.5, h / 2.0) } else { (0.0, h) };
+    let (ia, ra) = (w / ph, r.width() / r.height().max(1.0));
+    let span = 1.0 - y0;
+    let uv = if ia > ra {
+        let f = ra / ia;
+        Rect::from_min_max(Pos2::new((1.0 - f) / 2.0, y0), Pos2::new((1.0 + f) / 2.0, 1.0))
+    } else {
+        let f = ia / ra;
+        let mid = y0 + span / 2.0;
+        Rect::from_min_max(Pos2::new(0.0, mid - span * f / 2.0), Pos2::new(1.0, mid + span * f / 2.0))
+    };
+    ui.painter().add(egui::epaint::RectShape::filled(r, radius, Color32::WHITE).with_texture(tex.id(), uv));
 }

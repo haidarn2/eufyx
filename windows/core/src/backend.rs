@@ -147,6 +147,10 @@ impl Core {
     }
 
     pub async fn control_session(self: &Arc<Self>, sn: &str) -> Result<Arc<P2PSession>> {
+        // An open session is used as it is: building the address first could wait up to 3 s on the cloud for a DSK
+        // key (no key held), on every PTZ step or read.
+        let st = self.info(sn).await?.station_sn.clone();
+        if let Some(s) = self.stations.open_control_session(&st) { return Ok(s); }
         let addr = self.station_addr(sn).await?;
         self.stations.control_session(&addr).await
     }
@@ -346,6 +350,12 @@ impl Backend {
     pub async fn storage_info(&self, sn: &str, fresh: bool) -> Result<Option<StorageInfo>> {
         let (c, sn) = (self.core.clone(), sn.to_string());
         self.run(async move { station_info::storage(&c, &sn, fresh).await.map(Some) }).await
+    }
+
+    /// Read-only diagnostics for a camera and its HomeBase (probe use): label → answers. See `diag.rs`.
+    pub async fn diagnostics(&self, camera_sn: &str) -> Result<Vec<(String, Vec<String>)>> {
+        let (c, sn) = (self.core.clone(), camera_sn.to_string());
+        self.run(async move { Ok(crate::diag::reads(&c, &sn).await) }).await
     }
 
     /// Rename a camera (the HomeBase passes the new name on to eufy's cloud). Only on the user's explicit request.

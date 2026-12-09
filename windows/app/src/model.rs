@@ -97,6 +97,8 @@ pub struct Model {
     pub auth_state: Option<AuthState>,
     pub home: HomeState,
     pub events: EventsState,
+    /// Bumped whenever `events` changes (the Events page rebuilds its feed only then).
+    pub events_version: u64,
     events_gen: u64,
     events_jobs: Vec<Job>,
     events_waiting: bool,
@@ -171,6 +173,7 @@ impl Model {
             auth_state: None,
             home: HomeState { loading: true, ..Default::default() },
             events: EventsState { start: today, days: vec![], end: false, generation: 0, follows_today: true },
+            events_version: 0,
             events_gen: 0,
             events_jobs: vec![],
             events_waiting: false,
@@ -217,6 +220,12 @@ impl Model {
     }
 
     pub fn log(&self, s: &str) { (self.log)(s) }
+
+    /// The log itself (for the notifications' push receiver).
+    pub fn log_fn(&self) -> Log { self.log.clone() }
+
+    /// The signed-in session's store (shared with the push receiver: it registers under this sign-in).
+    pub fn session_store(&self) -> Arc<DpapiStore> { self.store.clone() }
 
     pub fn device(&self, sn: &str) -> Option<&Device> { self.home.cameras.iter().chain(self.home.others.iter()).find(|d| d.sn == sn) }
 
@@ -586,6 +595,7 @@ impl Model {
         self.events_gen += 1;
         let gen = self.events_gen;
         self.events = EventsState { start: d, days: vec![EventsDay { day: d, events: None, error: None, loading: true }], end: false, generation: gen, follows_today: d == now };
+        self.events_version += 1;
         self.events_scroll_top += 1;
         self.fetch_events_day(gen, d);
     }
@@ -596,6 +606,7 @@ impl Model {
         if self.events.end || self.events.days.iter().any(|d| d.loading) || last.events.is_none() {
             return;
         }
+        self.events_version += 1;
         if self.events.days.len() >= EVENTS_MAX_DAYS {
             self.events.end = true;
             return;
@@ -613,6 +624,7 @@ impl Model {
         }
         cur.loading = true;
         cur.error = None;
+        self.events_version += 1;
         let gen = self.events.generation;
         self.fetch_events_day(gen, day);
     }
@@ -621,6 +633,7 @@ impl Model {
         self.events_jobs.clear();
         self.events_gen += 1;
         self.events = EventsState { start: util::today(), days: vec![], end: false, generation: self.events_gen, follows_today: true };
+        self.events_version += 1;
     }
 
     fn fetch_events_day(&mut self, gen: u64, d: NaiveDate) {
@@ -665,6 +678,7 @@ impl Model {
         if self.events.generation != gen {
             return;
         }
+        self.events_version += 1;
         match res {
             Err(e) => {
                 self.log(&format!("[app] events for {d} failed: {e}"));

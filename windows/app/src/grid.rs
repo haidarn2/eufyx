@@ -1,5 +1,5 @@
-//! Live from several cameras at once: up to four tiles (one live stream each, the session-per-live design; sound
-//! off), in one column when the window is narrow and two when it's wide. A click on a tile opens that camera's player
+//! Live from several cameras at once: up to eight tiles (one live stream each, the session-per-live design; sound
+//! off), placed by [`crate::grid_layout`] (best fit for each picture's shape, PTZ cameras in their own block). A click on a tile opens that camera's player
 //! (the grid's streams stop first: one live stream per camera). Which cameras: the ones picked here (kept), else the
 //! first cameras that are on, in the home screen's order.
 
@@ -18,16 +18,25 @@ use crate::video::VideoView;
 use crate::widgets::*;
 
 /// At most this many live streams at once.
-pub const MAX_TILES: usize = 4;
+pub const MAX_TILES: usize = 8;
+/// Restarts in a row before a tile stops trying (a click tries again).
+const MAX_RETRIES: u32 = 5;
+/// A start with no picture by then is restarted (it counts as a retry).
+const START_DEADLINE: Duration = Duration::from_secs(15);
 
 struct Tile {
     sn: String,
     name: String,
+    ptz: bool,
     player: StreamPlayer,
     view: VideoView,
     /// Restarts after a failure, and when the next one may go.
     retries: u32,
     retry_at: Option<Instant>,
+    /// When the stream was last started (for the start deadline).
+    started: Option<Instant>,
+    /// Out of retries: it waits for a click.
+    given_up: bool,
 }
 
 pub struct GridScreen {
@@ -37,6 +46,8 @@ pub struct GridScreen {
     repaint: Arc<dyn Fn() + Send + Sync>,
     picker: Option<u64>,
     paused: bool,
+    /// The last layout and what it was worked out for (area, shapes, PTZ flags): it is only redone on a change.
+    layout: Option<(Rect, Vec<f32>, Vec<bool>, Vec<Rect>)>,
 }
 
 /// The cameras that can show live (on), in the home screen's order.
@@ -47,7 +58,7 @@ fn live_cameras(m: &Model) -> Vec<Device> {
     v
 }
 
-/// The grid's cameras: the picked ones still on (in the picked order), else the first that are on; at most 4.
+/// The grid's cameras: the picked ones still on (in the picked order), else the first that are on; at most MAX_TILES.
 fn chosen(m: &Model) -> Vec<Device> {
     let on = live_cameras(m);
     let picked = m.settings.grid_cameras();
@@ -64,15 +75,16 @@ impl GridScreen {
     pub fn picker_open(&self) -> bool { self.picker.is_some() }
 
     pub fn new(m: &mut Model, media: &Media) -> GridScreen {
-        let mut g = GridScreen { tiles: Vec::new(), gpu: media.gpu.clone(), renderer: media.renderer.clone(), repaint: media.repaint.clone(), picker: None, paused: false };
+        let mut g = GridScreen { tiles: Vec::new(), gpu: media.gpu.clone(), renderer: media.renderer.clone(), repaint: media.repaint.clone(), picker: None, paused: false, layout: None };
         g.rebuild(m);
         m.player_open.store(true, std::sync::atomic::Ordering::Relaxed);
         g
     }
 
-    fn start(m: &Model, t: &Tile) {
+    fn start(m: &Model, t: &mut Tile) {
         // The S4 sends the lens chosen for it (the tile shows it as the player would).
         let (b, sn, lens) = (m.backend.clone(), t.sn.clone(), eufy_core::Lens::from_id(&m.settings.lens(&t.sn)));
+        t.started = Some(Instant::now());
         t.player.play(1, None, move |sink| b.live(&sn, sink, false, lens));
     }
 
@@ -91,9 +103,9 @@ impl GridScreen {
             let rp = self.repaint.clone();
             player.set_frame_callback(Some(Box::new(move || rp())));
             let view = VideoView::new(player.clone(), self.renderer.clone());
-            let t = Tile { sn: d.sn.clone(), name: d.name.clone(), player, view, retries: 0, retry_at: None };
+            let mut t = Tile { sn: d.sn.clone(), name: d.name.clone(), ptz: d.has_ptz(), player, view, retries: 0, retry_at: None, started: None, given_up: false };
             if !self.paused {
-                Self::start(m, &t);
+                Self::start(m, &mut t);
             }
             self.tiles.push(t);
         }
@@ -128,6 +140,7 @@ impl GridScreen {
         for t in &mut self.tiles {
             t.retries = 0;
             t.retry_at = None;
+            t.given_up = false;
             Self::start(m, t);
         }
     }
@@ -156,21 +169,47 @@ impl GridScreen {
         if n == 0 {
             text(ui, area.center(), Align2::CENTER_CENTER, "No camera is on.", font(15.0), MUTED);
         }
-        let cols = if n >= 2 && area.width() >= 700.0 { 2 } else { 1 };
-        let rows = n.div_ceil(cols).max(1);
-        let gap = 6.0;
-        let cw = (area.width() - gap * (cols as f32 - 1.0)) / cols as f32;
-        let ch = (area.height() - gap * (rows as f32 - 1.0)) / rows as f32;
+        // Each tile's shape: its live picture's (remembered for next time), else as last seen, else a guess.
+        let mut shapes = Vec::with_capacity(n);
+        for t in &self.tiles {
+            let st = t.player.state();
+            let live = (st.width > 0 && st.height > 0).then(|| st.width as f32 / st.height as f32);
+            if let Some(a) = live {
+                if m.settings.grid_shape(&t.sn).is_none_or(|old| (old - a).abs() / old > 0.03) {
+                    m.settings.set_grid_shape(&t.sn, a);
+                }
+            }
+            shapes.push(live.or_else(|| m.settings.grid_shape(&t.sn)).unwrap_or(if t.ptz { 1280.0 / 1440.0 } else { 16.0 / 9.0 }));
+        }
+        let ptz: Vec<bool> = self.tiles.iter().map(|t| t.ptz).collect();
+        let fresh = self.layout.as_ref().is_some_and(|(a, s, p, _)| *a == area && *p == ptz && s.len() == shapes.len() && s.iter().zip(&shapes).all(|(x, y)| (x - y).abs() / x < 0.03));
+        if !fresh {
+            let cells = crate::grid_layout::arrange(&shapes, &ptz, area, 6.0);
+            self.layout = Some((area, shapes, ptz, cells));
+        }
+        let cells = self.layout.as_ref().map(|l| l.3.clone()).unwrap_or_default();
         let mut open = None;
         for (i, t) in self.tiles.iter_mut().enumerate() {
-            let (c, r) = (i % cols, i / cols);
-            let rect = Rect::from_min_size(Pos2::new(area.left() + c as f32 * (cw + gap), area.top() + r as f32 * (ch + gap)), Vec2::new(cw, ch));
+            let Some(&rect) = cells.get(i) else { continue };
             let st = t.player.state();
-            // Restart a tile whose stream failed (a few times, spaced out).
-            if !self.paused && matches!(st.phase, Phase::Error | Phase::Ended) {
+            // Restart a tile whose stream failed (a few times, spaced out), or that still has no picture 15 s after
+            // it started; once out of tries it waits for a click.
+            let now = Instant::now();
+            let failed = matches!(st.phase, Phase::Error | Phase::Ended);
+            let stuck = st.phase == Phase::Connecting && t.started.is_some_and(|s| now >= s + START_DEADLINE);
+            if !self.paused && !t.given_up && (failed || stuck) {
                 match t.retry_at {
-                    None if t.retries < 5 => t.retry_at = Some(Instant::now() + Duration::from_secs(2u64 << t.retries.min(3))),
-                    Some(at) if Instant::now() >= at => {
+                    _ if t.retries >= MAX_RETRIES => {
+                        t.given_up = true;
+                        t.retry_at = None;
+                        t.player.stop();
+                    }
+                    None if stuck => {
+                        t.retries += 1;
+                        Self::start(m, t);
+                    }
+                    None => t.retry_at = Some(now + Duration::from_secs(2u64 << t.retries.min(3))),
+                    Some(at) if now >= at => {
                         t.retry_at = None;
                         t.retries += 1;
                         Self::start(m, t);
@@ -180,6 +219,9 @@ impl GridScreen {
                 ui.ctx().request_repaint_after(Duration::from_millis(500));
             } else if st.phase == Phase::Playing {
                 t.retries = 0;
+            } else if !self.paused && st.phase == Phase::Connecting {
+                // Wake for the start deadline even if nothing else draws.
+                ui.ctx().request_repaint_after(Duration::from_secs(1));
             }
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt(("grid-tile", i)));
             child.set_clip_rect(rect.intersect(ui.clip_rect()));
@@ -187,12 +229,13 @@ impl GridScreen {
             let vo = t.view.show(&mut child, rect, st.width, st.height, &lens, false);
             // The name sits on the picture (or the tile, before there is one).
             let corner = if st.width > 0 { vo.picture.min.max(rect.min) } else { rect.min };
-            let resp = click(ui, rect, Id::unique(("grid-open", t.sn.as_str()))).on_hover_text(format!("Open {}", t.name));
+            let resp = click(ui, rect, Id::unique(("grid-open", t.sn.as_str()))).on_hover_text(if t.given_up { "Try again".to_string() } else { format!("Open {}", t.name) });
             if resp.hovered() {
                 ui.painter().rect_stroke(rect, 0, Stroke::new(2.0, ACCENT), StrokeKind::Inside);
             }
             // Name and state.
             let label = match st.phase {
+                _ if t.given_up => Some("Not connecting · click to retry".to_string()),
                 Phase::Playing => None,
                 Phase::Error | Phase::Ended => Some(st.error.clone().map(|e| format!("Reconnecting… ({e})")).unwrap_or_else(|| "Reconnecting…".into())),
                 _ => Some("Connecting…".to_string()),
@@ -202,12 +245,20 @@ impl GridScreen {
             ui.painter().rect_filled(pill, 13, black(0x8C));
             text_clipped(ui, Pos2::new(pill.left() + 10.0, pill.center().y), Align2::LEFT_CENTER, &t.name, bold(13.0), Color32::WHITE, nw - 20.0);
             if let Some(l) = label {
-                if st.phase != Phase::Playing || st.width == 0 {
+                if !t.given_up && (st.phase != Phase::Playing || st.width == 0) {
                     spinner(ui, rect.center() - Vec2::new(0.0, 12.0), 9.0, white(0xCC), 2.5);
                 }
                 text_clipped(ui, rect.center() + Vec2::new(0.0, 16.0), Align2::CENTER_CENTER, &l, font(12.5), white(0xCC), rect.width() - 20.0);
             }
-            if resp.clicked() {
+            if resp.clicked() && t.given_up {
+                // Out of tries: the click starts it over (with its tries back).
+                t.given_up = false;
+                t.retries = 0;
+                t.retry_at = None;
+                if !self.paused {
+                    Self::start(m, t);
+                }
+            } else if resp.clicked() {
                 open = Some(t.sn.clone());
             }
         }
@@ -215,7 +266,7 @@ impl GridScreen {
             nav = Some(Nav::Player { sn, tab: "live", event: None });
         }
 
-        // The picker: which cameras (at most 4).
+        // The picker: which cameras (at most MAX_TILES).
         if let Some(opened) = self.picker {
             let mut picked: Vec<String> = self.tiles.iter().map(|t| t.sn.clone()).collect();
             let mut changed = false;

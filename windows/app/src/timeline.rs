@@ -1,5 +1,5 @@
 //! One day of a camera's recordings (Android's Timeline.kt), for the mouse: the playhead stays fixed in the centre and
-//! the day moves under it. Drag to move through time, wheel to zoom (1 min .. 3 days) around the playhead, click a
+//! the day moves under it. Drag to move through time (it stops where the button is let go: no fling), wheel to zoom (1 min .. 3 days) around the playhead, click a
 //! moment to jump to it. Nothing seeks while the button is down: one seek goes out when the timeline comes to rest.
 //! While playing, the timeline follows the picture. Today its right end is now, the live edge: coming to rest there
 //! (or in the stretch not saved yet, drawn hatched) goes live, and while live the playhead rides the edge.
@@ -107,7 +107,7 @@ impl Timeline {
         // Wheel: zoom around the playhead.
         if resp.hovered() {
             let (scroll, zoom) = ui.input(|i| (i.smooth_scroll_delta.y + i.smooth_scroll_delta.x, i.zoom_delta()));
-            let f = if zoom != 1.0 { 1.0 / zoom } else if scroll != 0.0 { (-scroll / 200.0).exp() } else { 1.0 };
+            let f = if zoom != 1.0 { 1.0 / zoom } else if scroll != 0.0 { (-scroll / (5.0 * crate::wheel::POINTS_PER_NOTCH)).exp() } else { 1.0 };
             if f != 1.0 {
                 out.span = Some((span * f).clamp(MIN_SPAN, MAX_SPAN));
             }
@@ -153,6 +153,7 @@ impl Timeline {
                 self.center = clamp(self.center - dx / w * span);
             }
             if resp.drag_stopped() {
+                // No momentum: it rests exactly where it was let go (clips: snapped onto the nearest one).
                 self.sent = None;
                 let c = self.center;
                 let s = send(self, c);

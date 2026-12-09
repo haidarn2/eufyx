@@ -66,6 +66,10 @@ impl Settings {
     pub fn ptz_zoom(&self, sn: &str) -> i32 { self.map_get("ptzZoom", sn).and_then(Value::as_i64).unwrap_or(1) as i32 }
     pub fn set_ptz_zoom(&mut self, sn: &str, v: i32) { self.map_set("ptzZoom", sn, json!(v)) }
 
+    /// The PTZ lens is turned away from home, as far as this app knows (the camera can't be asked where it points).
+    pub fn ptz_away(&self, sn: &str) -> bool { self.map_get("ptzAway", sn).and_then(Value::as_bool).unwrap_or(false) }
+    pub fn set_ptz_away(&mut self, sn: &str, v: bool) { self.map_set("ptzAway", sn, json!(v)) }
+
     /// The player's list beside the picture (the clips, or a 24/7 camera's events) shown; E toggles it.
     pub fn side_open(&self) -> bool { self.v.get("sideOpen").and_then(Value::as_bool).unwrap_or(true) }
     pub fn set_side_open(&mut self, v: bool) { self.set("sideOpen", json!(v)) }
@@ -119,6 +123,33 @@ impl Settings {
     /// The cameras picked for the live grid (serials); empty = the first ones that are on.
     pub fn grid_cameras(&self) -> Vec<String> { self.str_list("gridCameras") }
     pub fn set_grid_cameras(&mut self, v: &[String]) { self.set("gridCameras", json!(v)) }
+    /// A camera's live picture shape (width / height) as the grid last saw it: its layout is right from the start.
+    pub fn grid_shape(&self, sn: &str) -> Option<f32> { self.map_get("gridShapes", sn).and_then(Value::as_f64).map(|v| v as f32) }
+    pub fn set_grid_shape(&mut self, sn: &str, a: f32) { self.map_set("gridShapes", sn, json!(a)) }
+
+    /// Event notifications (off until turned on, as on Android).
+    pub fn notify_enabled(&self) -> bool { self.v.get("notify").and_then(Value::as_bool).unwrap_or(false) }
+    pub fn set_notify_enabled(&mut self, v: bool) { self.set("notify", json!(v)) }
+
+    /// Event kinds not notified about ("person", "ring", "vehicle", "pet", "package", "motion", "sound").
+    pub fn notify_off_kinds(&self) -> Vec<String> { self.str_list("notifyOffKinds") }
+    pub fn set_notify_off_kinds(&mut self, v: &[String]) { self.set("notifyOffKinds", json!(v)) }
+
+    /// Cameras whose events don't notify (serials).
+    pub fn notify_muted(&self) -> Vec<String> { self.str_list("notifyMuted") }
+    pub fn set_notify_muted(&mut self, v: &[String]) { self.set("notifyMuted", json!(v)) }
+
+    /// Closing the window leaves the app running in the notification area (notifications keep coming).
+    pub fn tray_on_close(&self) -> bool { self.v.get("trayOnClose").and_then(Value::as_bool).unwrap_or(true) }
+    pub fn set_tray_on_close(&mut self, v: bool) { self.set("trayOnClose", json!(v)) }
+
+    /// The one-time "still running in the tray" note was shown.
+    pub fn tray_hint_shown(&self) -> bool { self.v.get("trayHintShown").and_then(Value::as_bool).unwrap_or(false) }
+    pub fn set_tray_hint_shown(&mut self) { self.set("trayHintShown", json!(true)) }
+
+    /// Start with Windows, hidden in the tray (the HKCU Run entry follows this).
+    pub fn start_with_windows(&self) -> bool { self.v.get("startWithWindows").and_then(Value::as_bool).unwrap_or(false) }
+    pub fn set_start_with_windows(&mut self, v: bool) { self.set("startWithWindows", json!(v)) }
 
     /// Lenses chosen per camera (for tests / diagnostics).
     #[allow(dead_code)]

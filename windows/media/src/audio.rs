@@ -25,7 +25,7 @@ use crate::util::{com_init, mmcss, now_ns};
 /// The sound's queue, rate and glitches (the fields of the Android app's `AudioPlayer.Stats`).
 #[derive(Clone, Debug, Default)]
 pub struct AudioStats {
-    pub codec: String,
+    pub codec: &'static str,
     pub rate: u32,
     pub channels: u32,
     /// Sound queued now (ours + the device buffer), ms.
@@ -451,7 +451,7 @@ impl Worker {
     fn publish(&mut self, queued: f64, floor: f64) {
         let Some(o) = &self.out else { return };
         *self.s.stats.lock().unwrap() = Some(AudioStats {
-            codec: self.codec_label.to_string(),
+            codec: self.codec_label,
             rate: o.rate,
             channels: o.channels,
             queue_ms: queued as i32,
