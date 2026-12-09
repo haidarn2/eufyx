@@ -101,8 +101,9 @@ asset listed in `SHA256SUMS.txt`. A re-published same version reaches the native
 later), not the web.
 Bump the version together in `android/app/build.gradle.kts` (versionName/Code), `windows/Cargo.toml`,
 `windows/app/assets/eufyx.rc` (VERSIONINFO) and `package.json`. Build the release exe with
-`RUSTFLAGS="--remap-path-prefix=$(cygpath -w "$USERPROFILE")=~"` (Git Bash; a full rebuild): otherwise it carries the
-builder's user folder in library paths. Check every asset for personal strings before uploading.
+`CFLAGS="-DNDEBUG" RUSTFLAGS="--remap-path-prefix=$(cygpath -w "$USERPROFILE")=~"` (Git Bash; a full rebuild):
+otherwise it carries the builder's user folder in library paths, and the AAC decoder's C asserts carry it as UTF-16
+(`-DNDEBUG`, not `/DNDEBUG`: Git Bash turns that into a path). Scan the assets for it as UTF-8 and UTF-16. Check every asset for personal strings before uploading.
 
 ## Working rules
 
