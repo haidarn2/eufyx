@@ -1,4 +1,4 @@
-import { p2pCodec as c, AccessUnitAssembler, parseVideoFrameHeader } from "file:///C:/Users/you/Documents/eufy-fix/node_modules/@mega-yfue/eufy-sdk/dist/index.js";
+import { p2pCodec as c, AccessUnitAssembler, parseVideoFrameHeader } from "../../../node_modules/@mega-yfue/eufy-sdk/dist/index.js";
 import { createECDH, createCipheriv } from "node:crypto";
 const did = "ABCDEFG-123456-XYZAB", st = "T8030P0000000000";
 const key = Buffer.from(c.p2pCommandEncryptionKey(st, did));

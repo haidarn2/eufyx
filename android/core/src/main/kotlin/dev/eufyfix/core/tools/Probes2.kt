@@ -431,14 +431,14 @@ internal object Probes2 {
 
     /**
      * Script steps (comma separated): `w<ms>` wait; `seek<+s>` cmd:5 with begin_time = begin + s; `restart<+s>` cmd:1 then
-     * cmd:0 at begin + s; `pause` cmd:1 with every open field repeated; `resume` cmd:2 likewise; `stop` cmd:1 (today's form).
+     * cmd:0 at begin + s; `play<+s>` cmd:0 at begin + s with no pause before it; `pause` cmd:1 with every open field repeated; `resume` cmd:2 likewise; `stop` cmd:1 (today's form); `fresh` closes this session (no stop sent) and carries on on a new one.
      * Runs on its own session, which is closed at the end (that ends any feed still open).
      */
     private fun pb(store: SessionStore, sn: String, begin: Long, script: String) = Ctx(store).use { c ->
         runBlocking {
             val ch = c.b.cameraChannel(sn)
-            val s = c.open(sn, "pb")
-            val log = Log(s, echo = true, maxLen = 300)
+            var s = c.open(sn, "pb")
+            var log = Log(s, echo = true, maxLen = 300)
             class V(val at: Long, val stamp: Long, val key: Boolean, val size: Int)
             val vids = ConcurrentLinkedQueue<V>()
             val l: (P2PFrame) -> Unit = { f -> if (f.commandId == Cmd.VIDEO_FRAME && f.raw.size >= 22) vids += V(ms(), VideoHeader.stamp48(f.raw), VideoHeader.keyframe(f.raw), f.raw.size) }
@@ -467,6 +467,8 @@ internal object Probes2 {
                         send(linkedMapOf("cmd" to 1, "play_type" to 0, "device_sn" to sn, "play_speed" to 1, "session_id" to 125, "sensor_id" to 0)); send(open(cur)) }
                     step.startsWith("seekr") -> { val off = step.drop(5).toLong(); phaseName = "cmd5 begin_time=$off (relative)"; phaseAt = ms(); send(open(off, 5)) }
                     step.startsWith("seekms") -> { val off = step.drop(6).toLong(); cur = begin + off; phaseName = "cmd5 begin_time ms +$off"; phaseAt = ms(); send(open(cur * 1000, 5)) }
+                    step.startsWith("play") -> { val off = step.drop(4).toLong(); cur = begin + off; phaseName = "play +$off (no pause)"; phaseAt = ms(); send(open(cur)) }
+                    step == "fresh" -> { s.frameListeners -= l; log.close(); s.close("probe: fresh session"); val t = ms(); s = c.open(sn, "pb2"); log = Log(s, echo = true, maxLen = 300); s.frameListeners += l; out("fresh session in ${ms() - t} ms") }
                     step == "pause" -> { phaseName = "cmd1 pause (fields repeated)"; phaseAt = ms(); send(open(cur, 1)) }
                     step == "resume" -> { phaseName = "cmd2 resume (fields repeated)"; phaseAt = ms(); send(open(cur, 2)) }
                     step == "stop" -> { phaseName = "stop"; phaseAt = ms(); send(linkedMapOf("cmd" to 1, "play_type" to 0, "device_sn" to sn, "play_speed" to 1, "session_id" to 125, "sensor_id" to 0)) }

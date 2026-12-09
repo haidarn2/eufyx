@@ -14,7 +14,10 @@ import java.io.File
 /** Desktop probe for exercising the protocol against the real HomeBase. */
 fun main(args: Array<String>) {
     println("eufyx core probe: ${args.joinToString(" ")}")
-    val sessionFile = File(System.getenv("EUFY_SESSION") ?: "C:/Users/you/Documents/eufy-fix/.eufy-session.json")
+    // The web server's session: EUFY_SESSION, else .eufy-session.json in the nearest folder up that has one.
+    val sessionFile = File(System.getenv("EUFY_SESSION")
+        ?: generateSequence(File("").absoluteFile) { it.parentFile }.map { File(it, ".eufy-session.json") }.firstOrNull { it.exists() }?.path
+        ?: ".eufy-session.json")
     // Read-only: resumed into memory, never written back to the Node server's file.
     val store = FileSessionStore(sessionFile, readOnly = true)
     val cloud = EufyCloud(store, log = { System.err.println(it) })

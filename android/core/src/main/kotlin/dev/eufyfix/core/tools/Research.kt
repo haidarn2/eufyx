@@ -148,7 +148,7 @@ internal object Research {
                 val t = ms(); val st = c.b.storageInfo(sn, true); out("storage info: ${ms() - t} ms, ${st.disks.size} disks")
                 val t2 = ms(); val pp = c.b.people(sn); out("people: ${ms() - t2} ms, ${pp.size} names")
                 val t3 = ms(); val lp = c.b.latestPicture(sn); out("latest picture (summary + image): ${ms() - t3} ms, ${lp?.jpeg?.size} B")
-                val t4 = ms(); c.b.latestPicture("T8160P1xxxxxxxxx"); out("latest picture of another camera (summary cached): ${ms() - t4} ms")
+                args.getOrNull(2)?.let { other -> val t4 = ms(); c.b.latestPicture(other); out("latest picture of another camera (summary cached): ${ms() - t4} ms") }
             } }
             "live-l1" -> liveL1(store, args[1], args.getOrNull(2)?.toInt() ?: 3)
             "upload-preview" -> uploadPreview(store, args[1], args.getOrNull(2))

@@ -1,6 +1,6 @@
 // Generates the property tables for the Kotlin port from the SDK itself (run from the repo root).
 import { readFileSync, writeFileSync } from "node:fs";
-import { EufyMega, MemorySessionStore, Device, SECURITY_PARAMS } from "file:///C:/Users/you/Documents/eufy-fix/node_modules/@mega-yfue/eufy-sdk/dist/index.js";
+import { EufyMega, MemorySessionStore, Device, SECURITY_PARAMS } from "../../../node_modules/@mega-yfue/eufy-sdk/dist/index.js";
 const [sessionFile, outFile] = process.argv.slice(2);
 const saved = JSON.parse(readFileSync(sessionFile, "utf8"));
 const store = new MemorySessionStore(); store.save(saved);

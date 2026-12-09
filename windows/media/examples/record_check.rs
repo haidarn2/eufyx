@@ -109,7 +109,11 @@ fn main() {
     let sn = args.first().expect("sn").clone();
     let secs: u64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(8);
     let out = args.get(2).expect("out.mp4").clone();
-    let session = std::env::var("EUFY_SESSION").unwrap_or_else(|_| "C:/Users/you/Documents/eufy-fix/.eufy-session.json".into());
+    // The web server's session: EUFY_SESSION, else .eufy-session.json in the nearest folder up that has one.
+    let session = std::env::var("EUFY_SESSION").unwrap_or_else(|_| {
+        let here = std::env::current_dir().unwrap_or_default();
+        here.ancestors().map(|d| d.join(".eufy-session.json")).find(|p| p.exists()).map(|p| p.display().to_string()).unwrap_or_else(|| ".eufy-session.json".into())
+    });
     let log: Log = Arc::new(|_s: &str| {});
     let b = Backend::new(Arc::new(FileSessionStore::new(session, true)), Some(Arc::new(MemorySessionStore::default())), log);
     block_on(b.devices(false)).expect("devices");

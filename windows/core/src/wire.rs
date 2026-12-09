@@ -303,7 +303,7 @@ mod tests {
     #[test]
     fn did_buffer() {
         let b = p2p_did_to_buffer("ABCDEFG-123456-XYZAB");
-        assert_eq!(&b[..7], b"USPRCAM");
+        assert_eq!(&b[..7], b"ABCDEFG");
         assert_eq!(&b[8..12], &123456u32.to_be_bytes());
         assert_eq!(&b[12..17], b"XYZAB");
         assert_eq!(check_cam_payload("A-1-B").len(), 23);
@@ -311,7 +311,7 @@ mod tests {
 
     #[test]
     fn level1() {
-        assert_eq!(level1_key("T8030P1322512ABC", "ABCDEFG-123456-XYZAB"), b"22512ABC-123456-K"[1..].to_vec());
+        assert_eq!(level1_key("T8030P1322512ABC", "ABCDEFG-123456-XYZAB"), b"22512ABC-123456-X"[1..].to_vec());
     }
 
     #[test]
