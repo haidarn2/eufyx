@@ -323,21 +323,24 @@ fun PtzMoreSheet(ctl: PlayerController, onDismiss: () -> Unit) {
                 }
             }
 
-            PtzSection("Tracking", Ic.track) {
-                PtzSwitchRow("Auto-tracking", "The PTZ lens follows a person it detects", x.shownFlag("tracking", x.tracking), Ic.track) { x.setFlag("tracking", it) }
-                PtzSwitchRow("Bullet → PTZ linkage", "The PTZ lens turns to what the wide lens detects", x.shownFlag("linkage", x.linkage), Ic.linkage) { x.setFlag("linkage", it) }
-                PtzActionRow(Ic.wrench, if (x.busy == "calibrating") "Calibrating…" else "Calibrate pan/tilt", "Re-homes the motors: the camera sweeps for up to a minute", busy = x.busy == "calibrating", enabled = x.busy == null) { confirmCalibrate = true }
-            }
+            // The S4's own controls: built from its plugin and measured on it alone.
+            if (ctl.dualLens) {
+                PtzSection("Tracking", Ic.track) {
+                    PtzSwitchRow("Auto-tracking", "The PTZ lens follows a person it detects", x.shownFlag("tracking", x.tracking), Ic.track) { x.setFlag("tracking", it) }
+                    PtzSwitchRow("Bullet → PTZ linkage", "The PTZ lens turns to what the wide lens detects", x.shownFlag("linkage", x.linkage), Ic.linkage) { x.setFlag("linkage", it) }
+                    PtzActionRow(Ic.wrench, if (x.busy == "calibrating") "Calibrating…" else "Calibrate pan/tilt", "Re-homes the motors: the camera sweeps for up to a minute", busy = x.busy == "calibrating", enabled = x.busy == null) { confirmCalibrate = true }
+                }
 
-            PtzSection("Cruise", IcX.route) {
-                PtzSwitchRow("Auto-cruise", "Tours the saved views on its own", x.shownFlag("autoCruise", x.autoCruise), IcX.route) { x.setFlag("autoCruise", it) }
-                PtzActionRow(Ic.play, "Play the cruise route", "Visits each saved view once", enabled = x.busy == null) { x.cruiseOnce() }
-                PtzActionRow(IcX.rotate, "Look around 360°", "One full turn", enabled = x.busy == null) { x.lookAround() }
-            }
+                PtzSection("Cruise", IcX.route) {
+                    PtzSwitchRow("Auto-cruise", "Tours the saved views on its own", x.shownFlag("autoCruise", x.autoCruise), IcX.route) { x.setFlag("autoCruise", it) }
+                    PtzActionRow(Ic.play, "Play the cruise route", "Visits each saved view once", enabled = x.busy == null) { x.cruiseOnce() }
+                    PtzActionRow(IcX.rotate, "Look around 360°", "One full turn", enabled = x.busy == null) { x.lookAround() }
+                }
 
-            PtzSection("Return to the default angle", Ic.home) {
-                PtzSwitchRow("Return home when idle", "Goes back to the home view after a while without moves", x.shownFlag("defaultAngle", x.defaultAngle), Ic.home) { x.setFlag("defaultAngle", it) }
-                Segmented(PtzExtras.IDLE.map { it.toString() to PtzExtras.idleLabel(it) }, x.shownIdle.toString(), small = true) { v -> v.toIntOrNull()?.let { x.setIdle(it) } }
+                PtzSection("Return to the default angle", Ic.home) {
+                    PtzSwitchRow("Return home when idle", "Goes back to the home view after a while without moves", x.shownFlag("defaultAngle", x.defaultAngle), Ic.home) { x.setFlag("defaultAngle", it) }
+                    Segmented(PtzExtras.IDLE.map { it.toString() to PtzExtras.idleLabel(it) }, x.shownIdle.toString(), small = true) { v -> v.toIntOrNull()?.let { x.setIdle(it) } }
+                }
             }
 
             PtzSection("Saved views", Ic.bookmark) {

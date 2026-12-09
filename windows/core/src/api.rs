@@ -48,6 +48,10 @@ impl Device {
         else { CameraState::On }
     }
     pub fn has_ptz(&self) -> bool { self.capabilities.contains("ptz") }
+    /// The eufyCam S4 (T8172): two lenses in one picture, and the pan/tilt extras built and measured on it alone
+    /// (go-anywhere aim, tracking, linkage, calibration, cruise, default angle). Other pan/tilt cameras get the pad,
+    /// zoom, turn speed and presets.
+    pub fn dual_lens(&self) -> bool { crate::live::is_dual_lens_model(&self.model) }
     /// The HomeBase's time-zone rule (POSIX TZ), when the cloud record has one.
     pub fn time_zone(&self) -> Option<&str> { self.props.get("timeZone").and_then(PropValue::as_str) }
     pub fn can_switch_power(&self) -> bool { self.capabilities.contains("power") }

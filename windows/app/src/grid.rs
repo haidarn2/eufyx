@@ -129,7 +129,7 @@ fn part_of(key: &str) -> Option<&'static str> {
 }
 
 /// The S4 (T8172): two lenses, both in one stacked frame.
-fn is_dual(d: &Device) -> bool { d.model.starts_with("T8172") }
+fn is_dual(d: &Device) -> bool { d.dual_lens() }
 
 /// The default layout: each camera whole, in the cameras' order.
 fn default_order(cams: &[Device]) -> Vec<String> { cams.iter().map(|d| d.sn.clone()).collect() }
@@ -436,7 +436,8 @@ impl GridScreen {
                     m.settings.set_grid_shape(&t.key, a);
                 }
             }
-            let guess = if t.part.is_some() || !t.ptz { 16.0 / 9.0 } else { 1280.0 / 1440.0 };
+            // Until a picture comes: the S4's two lenses stacked, anything else 16:9.
+            let guess = if t.part.is_some() || !t.dual { 16.0 / 9.0 } else { 1280.0 / 1440.0 };
             shapes.push(live.or_else(|| m.settings.grid_shape(&t.key)).unwrap_or(guess));
         }
         let ptz: Vec<bool> = self.tiles.iter().map(|t| t.big).collect();

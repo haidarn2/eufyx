@@ -103,7 +103,4 @@ internal object Properties {
         val v = coerceByType(spec.type, raw)
         return if (spec.type == ParamType.BOOL && invert) !(v as Boolean) else v
     }
-
-    /** "camera" | "station" | "lock" | … for a model; null when the model is unknown to the tables. */
-    fun codecOf(model: String?): String? = specsFor(model)?.codec
 }

@@ -232,7 +232,8 @@ impl PlayerScreen {
         // The picture.
         // Aiming needs the wide lens on screen: the stacked picture's top (or one-lens crop), the wide lens sent alone,
         // or the wide-main picture-in-picture (outside its PTZ inset).
-        let can_aim = live && self.ctl.has_ptz() && video::wide_region(st.width, st.height, &self.ctl.lens).is_some() && self.ctl.crosshair != "OFF";
+        // (Go-anywhere is the S4's: its aim table is measured on it.)
+        let can_aim = live && self.ctl.dual_lens() && self.ctl.has_ptz() && video::wide_region(st.width, st.height, &self.ctl.lens).is_some() && self.ctl.crosshair != "OFF";
         let vo = self.view.show(ui, video_rect, st.width, st.height, &self.ctl.lens, true);
         let hole = vo.wide_hole;
         let can_skip = !live && self.ctl.mode == Some("cont");
@@ -940,8 +941,8 @@ impl PlayerScreen {
             }
             bottom -= 62.0;
         }
-        // The PTZ lens's zoom, whenever that lens is in view.
-        let zoomable = video::ptz_visible(st.width, st.height, &self.ctl.lens);
+        // The PTZ lens's zoom, whenever that lens is in view (a one-lens pan/tilt camera's picture is all PTZ lens).
+        let zoomable = if self.ctl.dual_lens() { video::ptz_visible(st.width, st.height, &self.ctl.lens) } else { st.width > 0 };
         if zoomable {
             let z = self.ctl.ptz_zoom;
             let rail = Rect::from_min_max(Pos2::new(right_bottom.x - 48.0, bottom - 120.0), Pos2::new(right_bottom.x - 4.0, bottom));
@@ -1011,7 +1012,7 @@ impl PlayerScreen {
             }
             ui.add_space(6.0);
         }
-        if self.ctl.tab == "live" && video::wide_region(st.width, st.height, &self.ctl.lens).is_some() && self.ctl.has_ptz() {
+        if self.ctl.tab == "live" && video::wide_region(st.width, st.height, &self.ctl.lens).is_some() && self.ctl.dual_lens() && self.ctl.has_ptz() {
             icon_label(ui, Icon::Target, "Aim crosshair");
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;

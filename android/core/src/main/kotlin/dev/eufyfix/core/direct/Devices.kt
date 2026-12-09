@@ -63,15 +63,55 @@ internal object DeviceMapper {
 
     private val CLASS_BY_CODEC = mapOf("station" to DeviceKind.HOMEBASE, "camera" to DeviceKind.CAMERA, "lock" to DeviceKind.LOCK)
 
+    /**
+     * SDK `codecFromModel` (security line): the family a model code belongs to, for a model the tables don't know.
+     * Any other `T8…` code is a camera, the SDK's default for its security line.
+     */
+    fun codecFromModel(model: String): String? {
+        val m = model.trim().uppercase()
+        return when {
+            Regex("^T8(00[0-9]|010|023|025|030)").containsMatchIn(m) || m.startsWith("T8N0") || m.startsWith("T9000") -> "station"
+            m.startsWith("T74") || m.startsWith("T85") -> "lock"
+            m.startsWith("T8960") -> "keypad"
+            m.startsWith("T89") -> "sensor"
+            m.startsWith("T8L") -> "light"
+            m.startsWith("T87A") -> "display"
+            m.startsWith("T87B") -> "tracker"
+            m.startsWith("T8") -> "camera"
+            else -> null
+        }
+    }
+
+    /** Params whose presence proves pan/tilt presets (SDK `PRESET_EVIDENCE_PARAMS`). */
+    private val PRESET_EVIDENCE = setOf(1029, 6090, 6091, 6092, 6210)
+
+    /**
+     * What a model the tables don't know gets: its codec's baseline (SDK `codecBaseline`: a camera has live view,
+     * snapshots and events), plus what its own params prove (pan/tilt presets, a battery), as the SDK's resolver
+     * grants them.
+     */
+    fun fallbackCapabilities(codec: String?, params: Map<Int, String>): Set<String> = when (codec) {
+        "camera" -> buildSet {
+            addAll(listOf("video", "snapshot", "motion", "person_detection", "camera"))
+            if (params.keys.any { it in PRESET_EVIDENCE }) add("ptz")
+            if (1101 in params) add("battery")
+        }
+        "station" -> setOf("arming", "storage")
+        "lock" -> setOf("lock")
+        else -> emptySet()
+    }
+
     fun toInfo(raw: JsonObject, params: Map<Int, String>): DeviceInfo {
         val sn = raw["device_sn"].str!!
         val model = raw["device_model"].str ?: ""
         val parent = raw["parent_sn"].str?.takeIf { it.isNotEmpty() }
         val station = parent ?: sn
         val channel = raw["device_channel"].int
-        val codec = Properties.codecOf(model)
-        val kind = CLASS_BY_CODEC[codec] ?: guessKind(model, parent, sn)
-        val specCaps = Properties.specsFor(model)?.capabilities ?: emptySet()
+        val specs = Properties.specsFor(model)
+        val codec = specs?.codec ?: codecFromModel(model)
+        // A sensor, keypad or other known non-camera family stays OTHER even when it hangs off a HomeBase.
+        val kind = CLASS_BY_CODEC[codec] ?: if (codec == null) guessKind(parent, sn) else DeviceKind.OTHER
+        val specCaps = specs?.capabilities ?: fallbackCapabilities(if (kind == DeviceKind.CAMERA) "camera" else codec, params)
         // "power": the card's on/off switch is offered (see Control.powerWire).
         val caps = if (kind == DeviceKind.CAMERA && Control.powerWire(model, station != sn, raw["device_type"].int) != null) specCaps + "power" else specCaps
         val name = raw["device_name"].str?.takeIf { it.isNotEmpty() } ?: raw["device_alias_name"].str?.takeIf { it.isNotEmpty() } ?: sn
@@ -86,12 +126,8 @@ internal object DeviceMapper {
         return DeviceInfo(dev, raw, station, channel, raw["p2p_did"].str, raw["member"]["admin_user_id"].str, params)
     }
 
-    private fun guessKind(model: String, parent: String?, sn: String): DeviceKind = when {
-        model.startsWith("T8010") || model.startsWith("T8030") || model.startsWith("T8002") -> DeviceKind.HOMEBASE
-        model.startsWith("T85") -> DeviceKind.LOCK
-        parent != null && parent != sn -> DeviceKind.CAMERA
-        else -> DeviceKind.OTHER
-    }
+    /** A model code of no known family: a camera if it hangs off a HomeBase (what most of them are). */
+    private fun guessKind(parent: String?, sn: String): DeviceKind = if (parent != null && parent != sn) DeviceKind.CAMERA else DeviceKind.OTHER
 
     /**
      * The account's devices: `get_devs_list` records, each overlaid with its live param list

@@ -165,7 +165,19 @@ written is found by its file and followed until it ends (`EventPlayback.openUnde
   from a different port than the one we sent to, and Windows Firewall has no inbound rule for the emulator
   (qemu). A phone on the same Wi-Fi isn't affected. Otherwise allow the emulator's
   `qemu-system-x86_64.exe` through the firewall to test Direct mode in the emulator.
-- **Not ported:** standalone (non-HomeBase) cameras, talkback.
+- **Other models (supported, untested):** the property tables cover ~60 more eufy models, generated from the SDK
+  (see `core/PROTOCOL.md`, Properties): HomeBase / HomeBase E / HomeBase 2 / HomeBase Mini / HomeBase Professional S1;
+  eufyCam, E, 2, 2C, 2 Pro, 2C Pro, E40, 3C, S3 Pro, C31, E52; SoloCam E20, E40, L20, L40, S40, C20, E30, E42,
+  E50, C210, S340, 4G Starlight; Indoor Cam 2K / 1080p / Mini, Pan & Tilt 2K / 1080p / 4K, S350, C210, C220;
+  Outdoor Cam / Pro; Floodlight Cam 1080p, E, 2 Pro, 2K, E340, E30; Wall Light Cam S100, S4, S120; Garage-Control
+  Cam; video doorbells (wired 2K / 1080p / 2C / Dual, battery 2K / Dual S330 / E340 / 1080p / 2E / C30 / C31). A
+  model in none of them still shows as a camera with live view and events (pan/tilt if it reports presets). Pan/tilt
+  models (S350, Indoor Cam Pan & Tilt, Floodlight Cam 2 Pro, E340, SoloCam S340 / E30, C210, C220) get the pad,
+  zoom, turn speed and presets; go-anywhere aiming, tracking, linkage, calibration, cruise, the default angle and the
+  lens picker stay the S4's. None of this has met the hardware.
+- **Standalone cameras** (no HomeBase: the camera is its own station): listed as cameras, reached over their own
+  P2P id, live view with the SDK's own-session start over the camera's one session (level-2 only). Untested;
+  events, 24/7 and settings on them use the HomeBase paths and may not answer. Talkback is not ported.
 
 ## Testing on the emulator
 

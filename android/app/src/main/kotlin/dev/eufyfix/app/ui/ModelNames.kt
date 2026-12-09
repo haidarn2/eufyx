@@ -10,7 +10,7 @@ private val MODEL_NAMES = mapOf(
     "T8124R" to "SoloCam S230", "T8126" to "eufy 4G LTE Cam E10", "T8130" to "SoloCam E20", "T8131" to "SoloCam E40",
     "T8134" to "SoloCam C20", "T8140" to "eufyCam 2 Pro", "T8142" to "eufyCam 2C Pro", "T8144" to "eufyCam E40",
     "T814X" to "eufyCam C37", "T8150" to "4G Starlight Camera", "T8151" to "4G Starlight Camera", "T8160" to "eufyCam 3",
-    "T8161" to "eufyCam 3C", "T8162" to "eufyCam S3 Pro", "T8165" to "eufyCam C39", "T8170E" to "SoloCam S340",
+    "T8161" to "eufyCam 3C", "T8162" to "eufyCam S3 Pro", "T8165" to "eufyCam C39", "T8170" to "SoloCam S340", "T8170E" to "SoloCam S340",
     "T8171" to "eufy SoloCam E30", "T8172" to "eufyCam S4", "T8173" to "SoloCam E42", "T8174" to "eufyCam E52",
     "T817L" to "eufyCam C31", "T8180" to "SoloCam E50", "T8191" to "SoloCam E60", "T81A0" to "Solar Wall Light Cam S120",
     "T8200" to "Video Doorbell 2K", "T8200X" to "Video Doorbell 2K", "T8201" to "Video Doorbell 1080p", "T8201X" to "Video Doorbell 1080p",

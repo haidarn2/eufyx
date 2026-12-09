@@ -596,7 +596,7 @@ impl Controller {
     }
 
     /// A dual-lens camera whose live stream takes a lens (the S4).
-    pub fn dual_lens(&self) -> bool { self.device.as_ref().map(|d| d.model.starts_with("T8172")).unwrap_or(false) }
+    pub fn dual_lens(&self) -> bool { self.device.as_ref().map(|d| d.dual_lens()).unwrap_or(false) }
 
     /// The lens live asks the camera for (ignored by cameras other than the S4).
     fn live_lens(&self) -> Lens { Lens::from_id(&self.lens) }

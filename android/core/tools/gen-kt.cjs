@@ -1,31 +1,88 @@
+// Writes ParamTables.kt (Android core) and param_tables.rs (Windows core) from the SDK's resolved property specs
+// (run from the repo root):
+//   node android/core/tools/gen-kt.cjs <ParamTables.kt> <param_tables.rs> <observed.json> [<more.json> …]
+// Each input is {models, dict?} as gen-props.mjs (the account's real devices), gen-catalog.mjs (made-up records for
+// the models nobody here owns) or observed-models.json (the account's models, kept so the tables regenerate without a
+// session) write it. A model found in several inputs comes from the first: real records over made-up ones. Models
+// from any input after the first are marked untested. The dictionary is the first input's that has one. Both files
+// are written with CRLF line endings, as they are checked out.
 const fs = require("fs");
-const [inFile, outFile] = process.argv.slice(2);
-const j = JSON.parse(fs.readFileSync(inFile));
+const [ktFile, rsFile, ...inputs] = process.argv.slice(2);
 const DECODE = { nightVision: "NIGHT_VISION", charging: "CHARGING", powerSource: "POWER_SOURCE", locked: "LOCKED", loiteringDetection: "RADAR_WD" };
+const DECODE_RS = { NONE: "None", NIGHT_VISION: "NightVision", CHARGING: "Charging", POWER_SOURCE: "PowerSource", LOCKED: "Locked", RADAR_WD: "RadarWd" };
 const T = { bool: "BOOL", number: "NUMBER", enum: "NUMBER", string: "STRING" };
+const T_RS = { BOOL: "Bool", NUMBER: "Number", STRING: "Str" };
 const q = (s) => JSON.stringify(s);
+
 const byModel = {};
-for (const m of Object.values(j.models)) byModel[m.model] ??= m;
-let out = `package dev.eufyfix.core.direct
+const untested = new Set();
+let dict;
+inputs.forEach((file, i) => {
+  const j = JSON.parse(fs.readFileSync(file));
+  dict ??= j.dict;
+  for (const m of Object.values(j.models)) {
+    if (byModel[m.model]) continue;
+    byModel[m.model] = m;
+    if (i > 0) untested.add(m.model);
+  }
+});
+if (!dict) throw new Error("no input has the param dictionary (give gen-catalog.mjs's output too)");
+const decodeOf = (s) => (s.decode ? DECODE[s.name] ?? "NONE" : "NONE");
+const typeOf = (t) => T[t] ?? "STRING";
+
+let kt = `package dev.eufyfix.core.direct
 
 // GENERATED from @mega-yfue/eufy-sdk 0.6.0 (Apache-2.0): SECURITY_PARAMS and, per model, the property specs its
-// capability resolver produces for this account's devices (Device.fromRecord(...).properties / .withheld).
+// capability resolver produces (Device.fromRecord(...).properties / .withheld): for this account's devices from their
+// real records, for every other model from a made-up record (marked "untested", see tools/gen-catalog.mjs).
 // Regenerate with the scripts noted in PROTOCOL.md rather than editing by hand.
 
 internal object ParamTables {
     /** param id → (name, type, json-encoded) from SECURITY_PARAMS. */
     val dictionary: Map<Int, ParamDef> = mapOf(
 `;
-for (const [pt, d] of Object.entries(j.dict)) out += `        ${pt} to ParamDef(${q(d.name)}, ParamType.${T[d.type] ?? "STRING"}, ${d.encoding ? q(d.encoding) : "null"}),\n`;
-out += `    )\n\n    /** Per model: the capability property specs (name, param, type, inversion, read aliases, decoder). */\n    val models: Map<String, ModelSpecs> = mapOf(\n`;
+for (const [pt, d] of Object.entries(dict)) kt += `        ${pt} to ParamDef(${q(d.name)}, ParamType.${typeOf(d.type)}, ${d.encoding ? q(d.encoding) : "null"}),\n`;
+// One function per model: the JVM caps a method at 64 KB, and every model's specs in the object's initialiser exceed it.
+kt += `    )\n\n    /** Per model: the capability property specs (name, param, type, inversion, read aliases, decoder). */\n    val models: Map<String, ModelSpecs> = mapOf(\n`;
+for (const model of Object.keys(byModel)) kt += `        ${q(model)} to specs${model}(),\n`;
+kt += `    )\n`;
 for (const [model, m] of Object.entries(byModel)) {
-  out += `        ${q(model)} to ModelSpecs(\n            codec = ${q(m.codec)},\n            capabilities = setOf(${m.capabilities.map(q).join(", ")}),\n            withheld = setOf(${m.withheld.join(", ")}),\n            specs = listOf(\n`;
+  kt += `\n${untested.has(model) ? "    // untested: resolved from a made-up record\n" : ""}    private fun specs${model}() = ModelSpecs(\n        codec = ${q(m.codec)},\n        capabilities = setOf(${m.capabilities.map(q).join(", ")}),\n        withheld = setOf(${m.withheld.join(", ")}),\n        specs = listOf(\n`;
   for (const s of m.specs) {
     const aliases = s.aliases.length ? `listOf(${s.aliases.map((a) => `Alias(${a.paramType}, ${a.invert})`).join(", ")})` : "emptyList()";
-    out += `                PropSpec(${q(s.name)}, ${s.paramType}, ParamType.${T[s.type] ?? "STRING"}, invert = ${s.invert}, aliases = ${aliases}, decode = ${s.decode ? "Decode." + (DECODE[s.name] ?? "NONE") : "Decode.NONE"}, raw = ${s.raw}, writable = ${s.writable}),\n`;
+    kt += `            PropSpec(${q(s.name)}, ${s.paramType}, ParamType.${typeOf(s.type)}, invert = ${s.invert}, aliases = ${aliases}, decode = Decode.${decodeOf(s)}, raw = ${s.raw}, writable = ${s.writable}),\n`;
   }
-  out += `            ),\n        ),\n`;
+  kt += `        ),\n    )\n`;
 }
-out += `    )\n}\n`;
-fs.writeFileSync(outFile, out);
-console.log("written", Object.keys(byModel));
+kt += `}\n`;
+
+let rs = `//! GENERATED by android/core/tools/gen-kt.cjs together with android/core ParamTables.kt (from @mega-yfue/eufy-sdk
+//! 0.6.0, Apache-2.0): SECURITY_PARAMS and, per model, the property specs the SDK's capability resolver produces: for
+//! this account's devices from their real records, for every other model from a made-up record (marked "untested").
+//! Regenerate rather than edit by hand.
+
+use crate::properties::{Alias, Decode, ModelSpecsDef, ParamDef, ParamType, PropSpec};
+
+/// param id → (name, type, json encoding), sorted by id.
+pub(crate) static DICTIONARY: &[(i32, ParamDef)] = &[
+`;
+for (const pt of Object.keys(dict).map(Number).sort((a, b) => a - b)) {
+  const d = dict[pt];
+  rs += `    (${pt}, ParamDef { name: ${q(d.name)}, ty: ParamType::${T_RS[typeOf(d.type)]}, encoding: ${d.encoding ? `Some(${q(d.encoding)})` : "None"} }),\n`;
+}
+rs += `];\n\npub(crate) static MODELS: &[ModelSpecsDef] = &[\n`;
+for (const [model, m] of Object.entries(byModel)) {
+  if (untested.has(model)) rs += `    // untested: resolved from a made-up record\n`;
+  rs += `    ModelSpecsDef {\n        model: ${q(model)},\n        codec: ${q(m.codec)},\n        capabilities: &[${m.capabilities.map(q).join(", ")}],\n        withheld: &[${m.withheld.join(", ")}],\n        specs: &[\n`;
+  for (const s of m.specs) {
+    const aliases = `&[${s.aliases.map((a) => `Alias { param_type: ${a.paramType}, invert: ${a.invert} }`).join(", ")}]`;
+    rs += `            PropSpec { name: ${q(s.name)}, param_type: ${s.paramType}, ty: ParamType::${T_RS[typeOf(s.type)]}, invert: ${s.invert}, aliases: ${aliases}, decode: Decode::${DECODE_RS[decodeOf(s)]}, raw: ${s.raw}, writable: ${s.writable} },\n`;
+  }
+  rs += `        ],\n    },\n`;
+}
+rs += `];\n`;
+
+const crlf = (s) => s.replace(/\r?\n/g, "\r\n");
+fs.writeFileSync(ktFile, crlf(kt));
+fs.writeFileSync(rsFile, crlf(rs));
+console.log("written", Object.keys(byModel).length, "models,", untested.size, "untested:", [...untested].join(" "));

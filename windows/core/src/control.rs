@@ -240,6 +240,7 @@ pub(crate) async fn preset_picture(core: &Arc<Core>, sn: &str, id: i32) -> Resul
 pub(crate) async fn calibrate(core: &Arc<Core>, sn: &str) -> Result<Calibration, Error> {
     let dev = core.info(sn).await?.device;
     if !dev.has_ptz() { return Err(Error::Other(format!("{} has no pan/tilt", dev.name))); }
+    if !dev.dual_lens() { return Err(Error::Other(format!("calibration is only offered on the eufyCam S4, not on {}", dev.name))); }
     let ch = core.camera_channel(sn).await?;
     let s = ready_session(core, sn).await?;
     let t0 = std::time::Instant::now();
@@ -285,9 +286,17 @@ pub(crate) async fn go_to_preset(core: &Arc<Core>, sn: &str, preset: Option<i32>
     Ok(zoom)
 }
 
+/// The pan/tilt operations built from eufy's S4 plugin and measured on the S4 alone: refused for other cameras rather
+/// than sent to firmware that may read the same ids differently.
+fn s4_only(op: &PtzOp) -> bool {
+    matches!(op, PtzOp::Aim(..) | PtzOp::Tracking(_) | PtzOp::Linkage(_) | PtzOp::AutoCruise(_) | PtzOp::CruiseOnce
+        | PtzOp::LookAround | PtzOp::DefaultAngle(_) | PtzOp::DefaultAngleIdle(_))
+}
+
 pub(crate) async fn ptz(core: &Arc<Core>, sn: &str, op: PtzOp) -> Result<(), Error> {
     let dev = core.info(sn).await?.device;
     if !dev.has_ptz() { return Err(Error::Other(format!("{} has no pan/tilt", dev.name))); }
+    if s4_only(&op) && !dev.dual_lens() { return Err(Error::Other(format!("that is only offered on the eufyCam S4, not on {}", dev.name))); }
     match op {
         PtzOp::Move(dir) => {
             let rotate = match dir.as_str() { "left" => 1, "right" => 2, "up" => 3, "down" => 4, _ => return Err(Error::Other("direction must be left/right/up/down".into())) };
@@ -403,6 +412,16 @@ pub(crate) async fn set_property(core: &Arc<Core>, sn: &str, name: &str, value: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn s4_only_ptz_operations() {
+        for op in [PtzOp::Aim(0.5, 0.5), PtzOp::Tracking(true), PtzOp::Linkage(false), PtzOp::AutoCruise(true), PtzOp::CruiseOnce, PtzOp::LookAround, PtzOp::DefaultAngle(true), PtzOp::DefaultAngleIdle(60)] {
+            assert!(s4_only(&op), "{op:?}");
+        }
+        for op in [PtzOp::Move("left".into()), PtzOp::Zoom(2), PtzOp::Home, PtzOp::Preview(1), PtzOp::SavePreset(1), PtzOp::DeletePreset(1), PtzOp::SetHomePreset(1), PtzOp::TurnSpeed(3)] {
+            assert!(!s4_only(&op), "{op:?}");
+        }
+    }
 
     #[test]
     fn power_wires() {

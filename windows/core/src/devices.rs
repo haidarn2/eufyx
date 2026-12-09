@@ -57,11 +57,42 @@ pub(crate) fn params_of(raw: &Value, into: &mut BTreeMap<i32, String>) {
     }
 }
 
-fn guess_kind(model: &str, parent: Option<&str>, sn: &str) -> DeviceKind {
-    if model.starts_with("T8010") || model.starts_with("T8030") || model.starts_with("T8002") { DeviceKind::HomeBase }
-    else if model.starts_with("T85") { DeviceKind::Lock }
-    else if parent.map(|p| p != sn).unwrap_or(false) { DeviceKind::Camera }
-    else { DeviceKind::Other }
+/// SDK `codecFromModel` (security line): the family a model code belongs to, for a model the tables don't know.
+/// Any other `T8…` code is a camera, the SDK's default for its security line.
+pub(crate) fn codec_from_model(model: &str) -> Option<&'static str> {
+    let m = model.trim().to_uppercase();
+    let station = m.starts_with("T8N0") || m.starts_with("T9000") || ["T8010", "T8023", "T8025", "T8030"].iter().any(|p| m.starts_with(p))
+        || (m.starts_with("T800") && m.as_bytes().get(4).map(u8::is_ascii_digit).unwrap_or(false));
+    Some(if station { "station" }
+    else if m.starts_with("T74") || m.starts_with("T85") { "lock" }
+    else if m.starts_with("T8960") { "keypad" }
+    else if m.starts_with("T89") { "sensor" }
+    else if m.starts_with("T8L") { "light" }
+    else if m.starts_with("T87A") { "display" }
+    else if m.starts_with("T87B") { "tracker" }
+    else if m.starts_with("T8") { "camera" }
+    else { return None })
+}
+
+/// Params whose presence proves pan/tilt presets (SDK `PRESET_EVIDENCE_PARAMS`).
+const PRESET_EVIDENCE: [i32; 5] = [1029, 6090, 6091, 6092, 6210];
+
+/// What a model the tables don't know gets: its codec's baseline (SDK `codecBaseline`: a camera has live view,
+/// snapshots and events), plus what its own params prove (pan/tilt presets, a battery), as the SDK's resolver grants
+/// them.
+pub(crate) fn fallback_capabilities(codec: Option<&str>, params: &BTreeMap<i32, String>) -> BTreeSet<String> {
+    let base: &[&str] = match codec {
+        Some("camera") => &["video", "snapshot", "motion", "person_detection", "camera"],
+        Some("station") => &["arming", "storage"],
+        Some("lock") => &["lock"],
+        _ => &[],
+    };
+    let mut caps: BTreeSet<String> = base.iter().map(|c| c.to_string()).collect();
+    if codec == Some("camera") {
+        if PRESET_EVIDENCE.iter().any(|p| params.contains_key(p)) { caps.insert("ptz".into()); }
+        if params.contains_key(&1101) { caps.insert("battery".into()); }
+    }
+    caps
 }
 
 pub(crate) fn to_info(raw: Value, params: BTreeMap<i32, String>) -> Option<DeviceInfo> {
@@ -70,13 +101,22 @@ pub(crate) fn to_info(raw: Value, params: BTreeMap<i32, String>) -> Option<Devic
     let parent = j::s(raw.get("parent_sn")).filter(|p| !p.is_empty());
     let station = parent.clone().unwrap_or_else(|| sn.clone());
     let channel = j::i(raw.get("device_channel"));
-    let kind = match properties::codec_of(&model) {
+    let specs = properties::specs_for(&model);
+    let codec = specs.map(|s| s.codec).or_else(|| codec_from_model(&model));
+    let kind = match codec {
         Some("station") => DeviceKind::HomeBase,
         Some("camera") => DeviceKind::Camera,
         Some("lock") => DeviceKind::Lock,
-        _ => guess_kind(&model, parent.as_deref(), &sn),
+        // A sensor, keypad or other known non-camera family stays Other even when it hangs off a HomeBase.
+        Some(_) => DeviceKind::Other,
+        // A model code of no known family: a camera if it hangs off a HomeBase (what most of them are).
+        None if parent.as_deref().map(|p| p != sn).unwrap_or(false) => DeviceKind::Camera,
+        None => DeviceKind::Other,
     };
-    let mut caps: BTreeSet<String> = properties::specs_for(&model).map(|s| s.capabilities.iter().map(|c| c.to_string()).collect()).unwrap_or_default();
+    let mut caps: BTreeSet<String> = match specs {
+        Some(s) => s.capabilities.iter().map(|c| c.to_string()).collect(),
+        None => fallback_capabilities(if kind == DeviceKind::Camera { Some("camera") } else { codec }, &params),
+    };
     // "power": the card's on/off switch is offered (see control::power_wire).
     if kind == DeviceKind::Camera && control::power_wire(&model, station != sn, j::i(raw.get("device_type"))).is_some() { caps.insert("power".into()); }
     let name = j::s(raw.get("device_name")).filter(|n| !n.is_empty())
@@ -138,4 +178,65 @@ pub(crate) async fn load(cloud: &Arc<EufyCloud>, overlay: bool) -> Result<Vec<De
     }
     out.sort_by_key(|(i, _)| *i);
     Ok(out.into_iter().map(|(_, i)| i).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(raw: Value, params: &[(i32, &str)]) -> DeviceInfo {
+        to_info(raw, params.iter().map(|(k, v)| (*k, v.to_string())).collect()).unwrap()
+    }
+
+    #[test]
+    fn the_accounts_models_keep_their_tables() {
+        let s4 = info(j::json!({"device_sn": "T8172P0000000001", "device_model": "T8172", "parent_sn": "T8030P0000000001", "device_channel": 6}), &[]);
+        assert_eq!(s4.device.kind, DeviceKind::Camera);
+        assert!(s4.attached() && s4.device.has_ptz() && s4.device.dual_lens());
+        let hb = info(j::json!({"device_sn": "T8030P0000000001", "device_model": "T8030", "p2p_did": "TEST-000000-ABCDE"}), &[]);
+        assert_eq!(hb.device.kind, DeviceKind::HomeBase);
+        let lock = info(j::json!({"device_sn": "T8506P0000000001", "device_model": "T8506", "parent_sn": "T8030P0000000001"}), &[]);
+        assert_eq!(lock.device.kind, DeviceKind::Lock);
+    }
+
+    #[test]
+    fn a_standalone_camera_is_its_own_station() {
+        // An Indoor Cam S350 on its own: no parent, its own P2P id.
+        let i = info(j::json!({"device_sn": "T8416P0000000001", "device_model": "T8416", "p2p_did": "TEST-000001-ABCDE", "device_channel": 0}), &[(1101, "90")]);
+        assert_eq!(i.device.kind, DeviceKind::Camera);
+        assert!(!i.attached());
+        assert_eq!(i.station_sn, "T8416P0000000001");
+        assert_eq!(i.device.station_sn.as_deref(), Some("T8416P0000000001"));
+        assert_eq!(i.p2p_did.as_deref(), Some("TEST-000001-ABCDE"));
+        assert!(i.device.has_ptz() && !i.device.dual_lens());
+    }
+
+    #[test]
+    fn an_unknown_model_falls_back_to_its_family() {
+        // A camera code the tables don't have: live view, snapshots and events at least, pan/tilt when its presets show.
+        let cam = info(j::json!({"device_sn": "T84Z9P0000000001", "device_model": "T84Z9", "p2p_did": "TEST-000002-ABCDE"}), &[(6090, "[]"), (1101, "50")]);
+        assert_eq!(cam.device.kind, DeviceKind::Camera);
+        for c in ["video", "snapshot", "camera", "ptz", "battery"] { assert!(cam.device.capabilities.contains(c), "{c}"); }
+        assert_eq!(cam.device.battery(), Some(50)); // the dictionary still names its params
+        let fixed = info(j::json!({"device_sn": "T84Z8P0000000001", "device_model": "T84Z8", "parent_sn": "T8030P0000000001"}), &[]);
+        assert!(fixed.device.capabilities.contains("video") && !fixed.device.has_ptz());
+        // A HomeBase code the tables don't have, a sensor on a HomeBase, and a code of no known family (on one, alone).
+        let hb = info(j::json!({"device_sn": "T8009P0000000001", "device_model": "T8009"}), &[]);
+        assert_eq!(hb.device.kind, DeviceKind::HomeBase);
+        assert!(hb.device.capabilities.contains("storage"));
+        assert_eq!(info(j::json!({"device_sn": "T8900P0000000001", "device_model": "T8900", "parent_sn": "T8030P0000000001"}), &[]).device.kind, DeviceKind::Other);
+        assert_eq!(info(j::json!({"device_sn": "X1P0000000001", "device_model": "X1", "parent_sn": "T8030P0000000001"}), &[]).device.kind, DeviceKind::Camera);
+        assert_eq!(info(j::json!({"device_sn": "X1P0000000002", "device_model": "X1"}), &[]).device.kind, DeviceKind::Other);
+    }
+
+    #[test]
+    fn model_families() {
+        assert_eq!(codec_from_model("T8001"), Some("station"));
+        assert_eq!(codec_from_model("T800A"), Some("camera"));
+        assert_eq!(codec_from_model("t9000"), Some("station"));
+        assert_eq!(codec_from_model("T85D0"), Some("lock"));
+        assert_eq!(codec_from_model("T8960"), Some("keypad"));
+        assert_eq!(codec_from_model("T8410"), Some("camera"));
+        assert_eq!(codec_from_model("T2351"), None);
+    }
 }
