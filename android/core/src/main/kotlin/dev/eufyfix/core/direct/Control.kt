@@ -244,7 +244,8 @@ internal object Control {
     /** The notify's `{data: base64 JPEG}` as a picture (SDK `parsePresetImage`), or null when it carries none. */
     fun pictureOf(payload: JsonElement): Picture? {
         val data = payload["data"].str?.takeIf { it.isNotEmpty() } ?: return null
-        val jpeg = runCatching { java.util.Base64.getMimeDecoder().decode(data) }.getOrNull() ?: return null
+        // (The HomeBase sends it in the URL-safe alphabet, "_9j_4AAQ…", which a plain decoder garbles.)
+        val jpeg = runCatching { base64Lenient(data) }.getOrNull() ?: return null
         return if (jpeg.isEmpty()) null else Picture(jpeg, null)
     }
 

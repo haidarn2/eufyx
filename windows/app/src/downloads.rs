@@ -19,6 +19,7 @@ use crate::widgets::*;
 
 fn queue_id() -> Id { Id::unique("download-requests") }
 fn busy_id() -> Id { Id::unique("download-busy") }
+fn saved_id() -> Id { Id::unique("download-saved") }
 fn key(sn: &str, id: &str) -> String { format!("{sn}/{id}") }
 
 /// Ask for these events' clips (from inside a row: they start on the app's next pass).
@@ -31,6 +32,14 @@ pub fn request(ctx: &egui::Context, list: Vec<RecordedEvent>) {
 pub fn busy(ctx: &egui::Context, e: &RecordedEvent) -> bool {
     ctx.data(|d| d.get_temp::<Arc<HashSet<String>>>(busy_id()).is_some_and(|s| s.contains(&key(&e.sn, &e.id))))
 }
+
+/// Whether this event's clip was saved since the events page was last opened (a row shows a check then).
+pub fn saved(ctx: &egui::Context, e: &RecordedEvent) -> bool {
+    ctx.data(|d| d.get_temp::<Arc<HashSet<String>>>(saved_id()).is_some_and(|s| s.contains(&key(&e.sn, &e.id))))
+}
+
+/// Leaving the events page: the rows' checks go.
+pub fn forget_saved(ctx: &egui::Context) { ctx.data_mut(|d| d.remove::<Arc<HashSet<String>>>(saved_id())) }
 
 struct Clip {
     e: RecordedEvent,
@@ -78,7 +87,7 @@ impl Downloads {
                 self.queue.push_back(e);
             }
         }
-        self.poll(m);
+        self.poll(ui.ctx(), m);
         while self.current.is_none() {
             let Some(e) = self.queue.pop_front() else { break };
             if let Err(err) = self.start(m, e) {
@@ -104,7 +113,7 @@ impl Downloads {
         Ok(())
     }
 
-    fn poll(&mut self, m: &mut Model) {
+    fn poll(&mut self, ctx: &egui::Context, m: &mut Model) {
         let Some(c) = &self.current else { return };
         let s = c.recorder.status();
         let Some(done) = s.done else {
@@ -117,7 +126,15 @@ impl Downloads {
         let c = self.current.take().unwrap();
         c.handle.close();
         match (done, s.stream_end) {
-            (Ok(_), Some(None)) => self.saved.push(c.recorder.path().to_path_buf()),
+            (Ok(_), Some(None)) => {
+                self.saved.push(c.recorder.path().to_path_buf());
+                let k = key(&c.e.sn, &c.e.id);
+                ctx.data_mut(|d| {
+                    let mut s = d.get_temp::<Arc<HashSet<String>>>(saved_id()).map(|a| (*a).clone()).unwrap_or_default();
+                    s.insert(k);
+                    d.insert_temp(saved_id(), Arc::new(s));
+                });
+            }
             (Ok(_), end) => {
                 // Ended with an error, or cut short (it took too long): not the whole clip.
                 let _ = std::fs::remove_file(c.recorder.path());

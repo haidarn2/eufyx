@@ -623,6 +623,12 @@ pub fn event_row(ui: &mut Ui, m: &mut Model, e: &RecordedEvent, camera: Option<&
         let id = Id::unique(("ev-dl", &e.sn, &e.id));
         other |= click(ui, Rect::from_center_size(dl, Vec2::splat(34.0)), id).on_hover_text("Downloading…").clicked();
         spinner(ui, dl, 8.0, ACCENT, 2.0);
+    } else if crate::downloads::saved(ui.ctx(), e) {
+        let dr = icon_button(ui, dl, 34.0, Icon::Check, 18.0, OK, Id::unique(("ev-dl", &e.sn, &e.id)), true).on_hover_text("Saved (Videos\\eufyX); click to download it again");
+        if dr.clicked() {
+            crate::downloads::request(ui.ctx(), vec![e.clone()]);
+            other = true;
+        }
     } else {
         let dr = icon_button(ui, dl, 34.0, Icon::Download, 18.0, MUTED, Id::unique(("ev-dl", &e.sn, &e.id)), true).on_hover_text("Download the clip (Videos\\eufyX)");
         if dr.clicked() {

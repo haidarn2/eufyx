@@ -93,12 +93,55 @@ fun main(args: Array<String>) {
         "presets" -> DirectBackend(store, log = { System.err.println(it) }).use { b ->
             runBlocking { println(dev.eufyfix.core.direct.Control.presets(b, args[1]).joinToString(System.lineSeparator()) { it.toString().take(200) }) }
         }
+        // fav <camera sn> <record id> <1|0> <variant>: a favourite WRITE sent one way (research; the user's OK first),
+        // printing every answer for 8 s, then the row's has_lock as the HomeBase lists it. Variants: db (CMD_DATABASE
+        // path, level 1, mChannel 255), l2 (1350 sealed, mChannel 255), l2ch (1350 sealed, the camera's channel),
+        // dbch (level 1, the camera's channel); a "-nt" suffix leaves the transaction out.
+        "fav" -> DirectBackend(store, log = { System.err.println(it) }).use { b ->
+            runBlocking {
+                val (sn, id, on, variant) = listOf(args[1], args[2], args[3], args[4])
+                val rid = id.toLong()
+                val fav = on == "1"
+                val asText = variant.endsWith("-s")
+                val noTx = variant.removeSuffix("-s").endsWith("-nt")
+                val v = variant.removeSuffix("-s").removeSuffix("-nt")
+                val s = b.controlSession(sn)
+                val ch = if (v.endsWith("ch")) b.cameraChannel(sn) else 255
+                val inner = dev.eufyfix.core.direct.EventEdits.favoriteInner(rid, fav, System.currentTimeMillis().toString()).let { if (noTx) it - "transaction" else it }
+                    .let { m -> if (asText) m + ("payload" to listOf(linkedMapOf("data" to listOf(linkedMapOf("field" to "has_lock", "val" to if (fav) "1" else "0")), "id" to id))) else m }
+                val l: (dev.eufyfix.core.direct.P2PFrame) -> Unit = { f -> println("  <- ${f.commandId} ch${f.channel} ${f.data.size} B: ${f.json?.toString()?.take(300) ?: ("not json, sign " + f.signCode + " type " + f.dataType + ": " + f.data.take(48).joinToString("") { "%02x".format(it) })}") }
+                s.frameListeners += l
+                println("sending $v${if (noTx) " (no transaction)" else ""} ch$ch: $inner")
+                when (v) {
+                    "db", "dbch" -> s.sendDatabase(dev.eufyfix.core.direct.jsonString(linkedMapOf("account_id" to s.adminUserId, "cmd" to 1306, "mChannel" to ch, "mValue3" to 0, "payload" to inner)), ch)
+                    else -> println("sent: ${s.sendSetPayloadSealed(1306, ch, inner, mValue3 = 0)}")
+                }
+                kotlinx.coroutines.delay(8_000)
+                s.frameListeners -= l
+                val row = b.db.recordRow(sn, id)
+                println("has_lock now: ${(row as? kotlinx.serialization.json.JsonObject)?.get("has_lock")}")
+            }
+        }
+        // row <camera sn> <record id>: the event's row as the HomeBase lists it (read-only).
+        "row" -> DirectBackend(store, log = { System.err.println(it) }).use { b ->
+            runBlocking { println(b.db.recordRow(args[1], args[2])) }
+        }
+        // presetpic <camera sn> [slot…]: each saved preset's picture (1700 / 6097, read-only): its size and how long it took.
+        "presetpic" -> DirectBackend(store, log = { System.err.println(it) }).use { b ->
+            runBlocking {
+                for (i in args.drop(2).map { it.toInt() }.ifEmpty { listOf(0, 1, 2, 3) }) {
+                    val t0 = System.currentTimeMillis()
+                    val r = runCatching { b.presetPicture(args[1], i) }
+                    println("preset ${i}: ${r.fold({ "${it?.jpeg?.size ?: 0} bytes" }, { "failed: $it" })} in ${System.currentTimeMillis() - t0} ms")
+                }
+            }
+        }
         "events" -> DirectBackend(store, log = { System.err.println(it) }).use { b ->
             runBlocking {
                 val t0 = System.currentTimeMillis()
                 val ev = b.events(args[1], args[2])
                 println("${ev.size} events in ${System.currentTimeMillis() - t0} ms")
-                for (e in ev) println("  ${e.id} ${e.start} → ${e.end.takeLast(8)} ${e.startSec}-${e.endSec} ${e.types}")
+                for (e in ev) println("  ${e.id} ${e.start} → ${e.end.takeLast(8)} ${e.startSec}-${e.endSec} ${e.types}${if (e.favorite) " favourite" else ""}")
                 args.getOrNull(3)?.let { f -> File(f).writeText(dev.eufyfix.core.direct.toJson(ev.map { mapOf("id" to it.id, "start" to it.start, "end" to it.end, "startSec" to it.startSec, "endSec" to it.endSec, "types" to it.types) }).toString()) }
             }
         }

@@ -246,6 +246,9 @@ fun Timeline(
         if (touching) return@LaunchedEffect
         if (!live) riding = false
         if (live) {
+            // A seek just asked for from live is still on its way (the controller may read the ranges first, live
+            // staying up meanwhile): stay where it was let go, not glide back to the edge and then jump.
+            target?.let { t -> if (abs(p - t) > 6 && System.currentTimeMillis() - targetAt < 10_000) return@LaunchedEffect }
             // Ride the live edge; coming back to it from the past, glide there.
             target = null
             val to = p.toFloat()

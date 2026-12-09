@@ -103,7 +103,7 @@ fun EventsScreen(model: AppModel, onPlay: (RecordedEvent) -> Unit, onPeople: () 
     DisposableEffect(Unit) {
         model.eventsWatched = true
         model.loadEvents()
-        onDispose { model.eventsWatched = false }
+        onDispose { model.eventsWatched = false; dev.eufyfix.app.media.ClipDownloads.saved.clear() }
     }
     var camera by model::eventsCamera
     var type by rememberSaveable { mutableStateOf<String?>(null) }
@@ -599,6 +599,8 @@ internal fun EventRow(
         if (onDownload != null) {
             if (dev.eufyfix.app.media.ClipDownloads.isBusy(e)) Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = C.accent)
+            } else if (dev.eufyfix.app.media.ClipDownloads.isSaved(e)) IconButton(onClick = onDownload) {
+                Icon(Ic.check, "Saved; download it again", tint = C.ok, modifier = Modifier.size(20.dp))
             } else IconButton(onClick = onDownload) { Icon(IcX.download, "Download the clip", tint = C.muted, modifier = Modifier.size(20.dp)) }
         }
         if (onStar != null) IconButton(onClick = onStar) {

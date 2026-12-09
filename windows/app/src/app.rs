@@ -400,6 +400,10 @@ impl App {
         // Favourites and deletes asked for by an event row (the Events tab or the player's list).
         self.edits.show(root, &mut self.model);
         // Clip downloads asked for by an event row or a selection.
+        // (Saved clips keep their check only until the events page is left.)
+        if self.tab != Tab::Events {
+            crate::downloads::forget_saved(root.ctx());
+        }
         self.downloads.show(root, &mut self.model);
         self.updates.show(root, &mut self.model);
         // (A player keeps its own list of the day's events: the star and the row there follow too.)

@@ -358,10 +358,6 @@ fun PlayerScreen(
                                     Modifier.align(Alignment.TopEnd).padding(top = 4.dp).size(32.dp).clip(CircleShape).clickable { ptzOpen = false },
                                     contentAlignment = Alignment.Center,
                                 ) { Icon(Ic.close, "Hide pan and tilt", tint = Color(0xB3FFFFFF), modifier = Modifier.size(14.dp)) }
-                                // The less common controls (PtzMore.kt), one tap further.
-                                var more by rememberSaveable { mutableStateOf(false) }
-                                PtzMoreButton(Modifier.align(Alignment.BottomEnd).padding(bottom = 4.dp)) { more = true }
-                                if (more) PtzMoreSheet(ctl) { more = false }
                             } else Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                 Box(
                                     Modifier.size(52.dp).clip(CircleShape).background(Color(0x40000000)).border(1.dp, Color(0x33FFFFFF), CircleShape)
@@ -949,6 +945,9 @@ private fun MoreMenu(
 ) {
     val st by stState
     var open by remember { mutableStateOf(false) }
+    // The less common pan and tilt controls (PtzMore.kt), from the menu.
+    var ptzMore by rememberSaveable { mutableStateOf(false) }
+    if (ptzMore) PtzMoreSheet(ctl) { ptzMore = false }
     Box {
         Box(Modifier.size(40.dp).clip(CircleShape).background(Color(0x59000000)).border(1.dp, Color(0x33FFFFFF), CircleShape).clickable { open = true; onOpen(true); onAny() }, contentAlignment = Alignment.Center) {
             Column(verticalArrangement = Arrangement.spacedBy(3.dp)) { repeat(3) { Box(Modifier.size(4.dp).clip(CircleShape).background(C.text)) } }
@@ -987,6 +986,14 @@ private fun MoreMenu(
                 val nv = ctl.nightVision
                 if (ctl.tab == "live" && nv != null) MenuRow("Night vision", Ic.moon) {
                     Segmented(NV_OPTIONS.map { it.first.toString() to it.second }, nv.toString(), small = true) { ctl.setNightVision(it.toInt()); onAny() }
+                }
+                if (ctl.tab == "live" && ctl.device?.hasPtz == true) Row(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable { open = false; onOpen(false); ptzMore = true }.padding(vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(IcX.sliders, null, tint = C.text, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(10.dp))
+                    Text("Pan and tilt settings", color = C.text, fontSize = 14.sp)
                 }
                 if (media != null) MediaMenuItems(media, ctl, st, pip) { open = false; onOpen(false) }
                 if (media != null) PlayerEventMenuItems(ctl.model, ctl, media.currentEvent(st)) { open = false; onOpen(false) }

@@ -289,14 +289,6 @@ class PtzExtras(private val ctl: PlayerController, context: Context, private val
     }
 }
 
-/** A small round button on the open PTZ pad that opens [PtzMoreSheet]. */
-@Composable
-fun PtzMoreButton(modifier: Modifier = Modifier, onClick: () -> Unit) {
-    Box(modifier.size(32.dp).clip(CircleShape).clickable(onClickLabel = "More pan and tilt controls", onClick = onClick), contentAlignment = Alignment.Center) {
-        Icon(IcX.sliders, "More pan and tilt controls", tint = Color(0xB3FFFFFF), modifier = Modifier.size(16.dp))
-    }
-}
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PtzMoreSheet(ctl: PlayerController, onDismiss: () -> Unit) {

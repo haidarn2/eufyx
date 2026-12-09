@@ -37,6 +37,9 @@ class PtzExtrasTest {
         val jpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte())
         val b64 = java.util.Base64.getEncoder().encodeToString(jpeg)
         assertArrayEquals(jpeg, Control.pictureOf(json("""{"index":"1","data":"$b64"}"""))!!.jpeg)
+        // As the HomeBase sends it: the URL-safe alphabet ("/9j/" as "_9j_").
+        val url = java.util.Base64.getUrlEncoder().encodeToString(jpeg)
+        assertArrayEquals(jpeg, Control.pictureOf(json("""{"index":1,"data":"$url"}"""))!!.jpeg)
         assertNull(Control.pictureOf(json("""{"index":1,"data":""}""")))
         assertNull(Control.pictureOf(json("""{"index":1}""")))
     }

@@ -21,7 +21,7 @@ notification registration and settings), so it is left as is for now.
   end is live. 24/7 playback with pause/resume, scrubbing and speeds 1–16×; event clips for cameras without 24/7.
   Pinch zoom, Local / Remote / Relay badge, picture-in-picture, full screen (the header's button: only the picture;
   a tap shows the way out, Back leaves). The timeline is taller where that covers none of the picture.
-- **S4 PTZ**: pad, zoom rail, presets, the aim crosshair on the wide lens, and a "more" sheet (turn speed,
+- **S4 PTZ**: pad, zoom rail, presets, the aim crosshair on the wide lens, and "Pan and tilt settings" in the player's menu (turn speed,
   auto-tracking, bullet → PTZ linkage, calibrate, cruise, 360° look, default angle, saved views with pictures).
   The lens (wide, PTZ, both, picture-in-picture) is chosen at the stream.
 - **Live grid**: up to 8 cameras at once, placed by a best-fit layout (`ui/GridLayout.kt`): each tile keeps its

@@ -25,6 +25,9 @@ object ClipDownloads {
     /** "sn/id" of each clip waiting or downloading (rows show a spinner). */
     val busy = mutableStateMapOf<String, Boolean>()
     fun isBusy(e: RecordedEvent) = busy.containsKey(key(e))
+    /** "sn/id" of each clip saved since the events page was last opened (rows show a check; cleared on leaving). */
+    val saved = androidx.compose.runtime.mutableStateListOf<String>()
+    fun isSaved(e: RecordedEvent) = key(e) in saved
     private fun key(e: RecordedEvent) = e.sn + "/" + e.id
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -32,12 +35,12 @@ object ClipDownloads {
     private val queue = ArrayDeque<Pair<AppModel, RecordedEvent>>()
     private var running = false
     private var asked = 0
-    private var saved = 0
+    private var savedCount = 0
     private var firstError: String? = null
 
     /** Queue these clips (oldest first); a clip already waiting is skipped. Main thread. */
     fun request(model: AppModel, events: List<RecordedEvent>, cameraName: (String) -> String) {
-        if (!running && queue.isEmpty()) { asked = 0; saved = 0; firstError = null }
+        if (!running && queue.isEmpty()) { asked = 0; savedCount = 0; firstError = null }
         for (e in events.sortedBy { it.start }) {
             if (isBusy(e)) continue
             busy[key(e)] = true
@@ -56,7 +59,7 @@ object ClipDownloads {
         running = true
         scope.launch {
             val err = try { download(model, e) } catch (ex: Exception) { ex.message ?: ex.javaClass.simpleName }
-            if (err == null) saved++ else if (firstError == null) firstError = err
+            if (err == null) { savedCount++; saved += key(e) } else if (firstError == null) firstError = err
             busy.remove(key(e))
             names.remove(key(e))
             if (queue.isEmpty()) {
@@ -97,8 +100,8 @@ object ClipDownloads {
         val msg = when {
             firstError == null && n == 1 -> "Clip saved to ${MediaSaver.MOVIES}"
             firstError == null -> "$n clips saved to ${MediaSaver.MOVIES}"
-            saved == 0 -> "Couldn't download ${if (n == 1) "the clip" else "the clips"}: $firstError"
-            else -> "$saved of $n clips saved to ${MediaSaver.MOVIES}; the rest failed: $firstError"
+            savedCount == 0 -> "Couldn't download ${if (n == 1) "the clip" else "the clips"}: $firstError"
+            else -> "$savedCount of $n clips saved to ${MediaSaver.MOVIES}; the rest failed: $firstError"
         }
         toast(model, msg)
     }
