@@ -31,6 +31,9 @@ const RANGE_POLL_MS = 30_000;
 const NEAR_EDGE_S = 600;
 const NV_OPTIONS = [[1, "Infrared"], [2, "Spotlight"], [0, "Off"]]; // the eufy app's names and order
 const NV_LABELS = { 0: "Off", 1: "Infrared", 2: "Spotlight", 3: "Infrared (always on)" };
+/** Where the events list can't sit beside or below the picture and is a drawer over it (style.css has the same). */
+const NARROW_SCREEN = matchMedia("(max-width: 1199px)");
+const SHORT_SCREEN = matchMedia("(max-height: 640px)");
 
 /** Day data across player openings: "sn|day" → {events, ranges, at}. */
 const dayCache = new Map();
@@ -127,6 +130,7 @@ export class Player {
     this.pending = null; // a switch under way: "live" | "cont" | "clip", until its first picture
     this.onScreen = null; // the kind of stream whose picture is on screen
     this.target = null; // {ms, at}: a 24/7 seek on its way
+    this.seekLost = null; // ms of a seek the stream closed under (offered again)
     this.awaitFlush = false;
     this.message = null;
     this.hint = null;
@@ -178,6 +182,7 @@ export class Player {
     this.loop();
 
     this.wantRecord = opts.record ?? null;
+    this.wantPath = opts.path ?? null;
     if (opts.at) this.showPlaybackAt(Number(opts.at));
     else if (opts.event) this.showPlayback(opts.event);
     else if (opts.tab === "playback" || !this.canLive) this.showPlayback();
@@ -547,7 +552,7 @@ export class Player {
       const sec = Math.max(0, rel - 10);
       if (e) this.playEvent(e);
       else if (this.timelineView && this.covered(sec)) this.seekTo(sec);
-      else this.waitForEventAt(a.at);
+      else this.playUnderWay(a.at);
       return;
     }
     if (this.ranges.length && this.isToday()) {
@@ -560,6 +565,60 @@ export class Player {
     else if (this.events.length) this.playClip(this.timelineView ? this.events[0] : this.events.at(-1));
     else if (this.isToday()) this.findLatestDay();
     else this.message = "Nothing recorded on this day.";
+  }
+
+  /**
+   * A notification's recording isn't listed yet: the camera is still recording it (the HomeBase lists an event only
+   * once it ends). Play its file as it is written, from its start, following it to the end (lib/underway.mjs); none
+   * found there: wait for the listing as before. Once it ends, the finished event is read in so Play replays it.
+   */
+  playUnderWay(atSec) {
+    const f = this.frames;
+    if (!f) return this.waitForEventAt(atSec);
+    this.autoplay = null;
+    this.tab = "playback";
+    this.mode = "cont";
+    this.clip = null;
+    this.paused = false;
+    this.message = null;
+    this.target = null;
+    this.seekLost = null;
+    this.underwayEvent = null;
+    this.mse.stop();
+    this.pending = this.onScreen === "clip" ? "cont" : null;
+    if (this.onScreen === "live") this.onScreen = "cont";
+    this.awaitFlush = false;
+    f.onFlush = null;
+    f.onPosition = null;
+    f.onFirstFrame = () => this.picture("cont");
+    f.onError = (msg) => {
+      if (msg.code !== "none" || this.frames !== f || this.mode !== "cont") return false;
+      f.stop();
+      this.mode = null;
+      this.waitForEventAt(atSec);
+      return true;
+    };
+    f.onEnded = async () => {
+      // The finished recording is listed a few seconds after it ends: read the day again, so Play replays it.
+      const seq = this.loadSeq;
+      for (let i = 0; i < 4 && !this.underwayEvent; i++) {
+        await sleep(i ? 3000 : 1500);
+        if (seq !== this.loadSeq || this.closed) return;
+        let fresh;
+        try {
+          fresh = await this.eventsOf(this.day);
+        } catch {
+          continue;
+        }
+        if (seq !== this.loadSeq) return;
+        this.events = fresh;
+        const rel = atSec - this.dayStart();
+        this.underwayEvent = (this.wantRecord && fresh.find((x) => x.id === String(this.wantRecord))) ??
+          fresh.filter((x) => Math.abs(x.startSec - rel) <= 90).sort((x, y) => Math.abs(x.startSec - rel) - Math.abs(y.startSec - rel))[0] ?? null;
+      }
+    };
+    f.start(this.sn, { playback: { underway: { at: atSec, path: this.wantPath }, speed: 1, audio: !this.muted } });
+    if (!this.muted) f.setMuted(false);
   }
 
   /** A notification's recording isn't listed yet (the camera is still recording): look again a few times. */
@@ -634,11 +693,12 @@ export class Player {
     this.tab = "playback";
     this.mode = "cont";
     this.target = { ms, at: performance.now() };
+    this.seekLost = null;
     const f = this.frames;
     if (!f) return;
     if (this.onScreen !== "clip") this.stopClipVideo();
     this.clip = null;
-    if (f.playback && f.open && !f.failed && this.onScreen !== "clip") {
+    if (f.playback && !f.playback.underway && f.open && !f.failed && this.onScreen !== "clip") {
       this.pending = null;
       this.awaitFlush = true;
       if (f.paused && !hold) f.resume();
@@ -716,6 +776,9 @@ export class Player {
       const pf = this.pendingFrom(now);
       const inBand = pf != null && sec >= pf;
       if (inBand || sec >= now) {
+        // An event there has its own file, saved and listed seconds after it ends: play it.
+        const there = sec < now - 5 && this.events.find((e) => sec >= e.startSec - 2 && sec <= e.endSec);
+        if (there) return this.playClip(there);
         if (this.canLive) return this.goLive(inBand && sec < now - 5);
         if (pf != null) {
           this.showHint(pendingMessage(now - pf));
@@ -756,6 +819,8 @@ export class Player {
     if (this.mode === "cont") {
       const f = this.frames;
       if (f.failed || !f.open || f.phase === "ended") {
+        // A recording played while it was written, now listed: play it again from its start.
+        if (f.playback?.underway && this.underwayEvent) return this.playEvent(this.underwayEvent);
         const s = this.headSec();
         if (s != null) this.seekTo(s);
         return;
@@ -961,6 +1026,8 @@ export class Player {
   async catchUp() {
     if (this.tab !== "playback" || this.mode !== "cont" || this.pending || this.catchingUp) return;
     if (this.paused || this.backgrounded || !this.canLive || !this.isToday() || this.target) return;
+    // A recording followed while it's written comes in bursts a few seconds apart, past the saved 24/7: not caught up.
+    if (this.frames?.playback?.underway) return;
     const pos = this.playheadSec();
     const end = this.ranges.at(-1)?.[1];
     if (pos == null || end == null) return;
@@ -1124,20 +1191,22 @@ export class Player {
     el.statsBox = h("div.pl-stats.fadeable", { hidden: true });
     el.stage = h("div.stage", { dataset: { surface: "canvas" } }, el.canvas, el.liveVideo, el.clipVideo, el.dim, el.skipL, el.skipR, el.status, el.aim, el.zoomBadge, el.msg, el.hint, el.ptzWrap, el.statsBox);
 
-    // header: back · name · route, then Events, sound, fullscreen, menu
+    // header: one pill split in two (back + name | route), then Events, sound, fullscreen, menu.
+    // The route half is filled with its colour; the pill's rounded corners clip it, so it has no border of its own.
     el.name = h("span.pl-name");
-    el.route = h("button.route-badge", { type: "button", hidden: true, onclick: () => this.toggleStats() });
-    el.back = btn("pl-back", "back", "Back (Esc)", () => this.hooks.onClose?.());
-    el.title = h("div.glass.pl-title.fadeable", el.back, el.name, el.route);
-    el.eventsBtn = h("button.glass.pl-events.fadeable", { type: "button", title: "This camera's events", onclick: () => this.hooks.onEvents?.(this.sn, this.day), html: `${icon("bell")}<span>Events</span>` });
-    el.sideBtn = btn("glass.round.fadeable.pl-side-btn", "panel", "Show the list (E)", () => this.toggleSide(true));
+    el.route = h("button.pl-route", { type: "button", hidden: true, onclick: () => this.toggleStats() });
+    el.back = h("button.pl-title-main", { type: "button", title: "Back (Esc)", "aria-label": "Back", onclick: () => this.hooks.onClose?.() }, h("span.pl-back", { html: icon("back") }), el.name);
+    el.title = h("div.glass.pl-title.fadeable", el.back, el.route);
+    // Events opens and closes the list beside (or, on a small screen, over) the picture; the Events page itself is
+    // one click further, from the list's header.
+    el.eventsBtn = h("button.glass.pl-events.fadeable", { type: "button", title: "This camera's events (E)", "aria-pressed": "false", onclick: () => this.toggleSide(), html: `${icon("bell")}<span>Events</span>` });
     el.sound = btn("glass.round.fadeable", "sound", "Sound (M)", () => this.toggleMute());
     el.full = btn("glass.round.fadeable.pl-full", "expand", "Fullscreen (F)", () => this.toggleFullscreen());
     el.more = btn("glass.round.fadeable", "more", "More", (e) => {
       e.stopPropagation();
       this.menuOpen ? this.closeMenu() : this.openMenu();
     });
-    el.head = h("header.pl-head", el.title, h("span.grow"), el.eventsBtn, el.sideBtn, el.sound, el.full, el.more);
+    el.head = h("header.pl-head", el.title, h("span.grow"), el.eventsBtn, el.sound, el.full, el.more);
 
     // the strip: clock and day · transport · speed and LIVE, then the timeline
     el.clock = h("span.pl-clock");
@@ -1175,7 +1244,8 @@ export class Player {
 
     // the clip list / the day's events
     el.listTitle = h("span.pl-list-title");
-    el.listHead = h("div.pl-list-head", el.listTitle, btn("icon-btn.sm.pl-side-close", "close", "Hide the list (E)", () => this.toggleSide(false)));
+    el.allEvents = h("button.link-btn.pl-all-events", { type: "button", title: "Open the Events page for this camera", onclick: () => this.hooks.onEvents?.(this.sn, this.day) }, "See all events");
+    el.listHead = h("div.pl-list-head", el.listTitle, el.allEvents, btn("icon-btn.sm.pl-side-close", "close", "Hide the list (E)", () => this.toggleSide(false)));
     el.list = h("div.pl-list", { role: "list" });
     el.side = h("aside.pl-side", el.listHead, el.list);
 
@@ -1207,6 +1277,14 @@ export class Player {
         this.clipLoading = false;
         this.clipError = true;
         this.pending = null;
+        // The live or 24/7 stream it was replacing kept going under the message: stop it, as the clip's first
+        // picture would have (picture("clip")).
+        if (this.mode === "clip" && this.onScreen !== "clip") {
+          this.frames?.stop();
+          this.mse.stop();
+          this.onScreen = null;
+          this.show("clip");
+        }
         this.message = `Couldn't play the ${clock12(this.clip.startSec)} recording (the HomeBase may have deleted it).`;
       }
     });
@@ -1223,11 +1301,29 @@ export class Player {
     }
   }
 
-  /** Show or hide the clip / events list beside the picture (remembered). */
-  toggleSide(open = !this.sideOpen) {
-    this.sideOpen = open;
-    prefs.set("side-open", open);
-    this.el.root.classList.toggle("side-closed", !open);
+  /**
+   * Show or hide the clip / events list (the Events button, E). Beside or below the picture it's remembered; where
+   * there's no room for it there (a 24/7 camera's timeline, or a short window, on a narrow screen) it's a drawer
+   * over the picture instead, opened only when asked (never by itself when the player opens).
+   */
+  toggleSide(open) {
+    if (this.sideIsDrawer()) {
+      this.drawerOpen = open ?? !this.drawerOpen;
+      this.el.root.classList.toggle("drawer-open", this.drawerOpen);
+      return;
+    }
+    this.sideOpen = open ?? !this.sideOpen;
+    prefs.set("side-open", this.sideOpen);
+    this.el.root.classList.toggle("side-closed", !this.sideOpen);
+  }
+
+  /** The list is a drawer over the picture right now (the same conditions as style.css's media queries). */
+  sideIsDrawer() {
+    return NARROW_SCREEN.matches && (this.timelineView || SHORT_SCREEN.matches);
+  }
+
+  sideShown() {
+    return this.sideIsDrawer() ? !!this.drawerOpen : this.sideOpen;
   }
 
   toggleFullscreen() {
@@ -1300,6 +1396,7 @@ export class Player {
       const k = e.key;
       if (k === "Escape") {
         if (this.menuOpen) return this.closeMenu();
+        if (this.sideIsDrawer() && this.drawerOpen) return this.toggleSide(false);
         if (document.fullscreenElement) return;
         this.hooks.onClose?.();
       } else if (k === " ") {
@@ -1373,13 +1470,19 @@ export class Player {
     if (document.title !== title) document.title = title;
     const labels = this.labelsFor(this.day);
 
-    // route badge
+    // the title pill's route half (and the Events button's open state: the layout can change under it)
+    const sideShown = this.sideShown();
+    if (sideShown !== this.lastSideShown) {
+      this.lastSideShown = sideShown;
+      el.eventsBtn.classList.toggle("on", sideShown);
+      el.eventsBtn.setAttribute("aria-pressed", String(sideShown));
+    }
     const route = routeOf(d);
     if (route !== this.lastRoute) {
       this.lastRoute = route;
       setHidden(el.route, !route);
       if (route) {
-        el.route.className = `route-badge ${route}`;
+        el.route.className = `pl-route ${route}`;
         el.route.innerHTML = `${icon(route === "local" ? "home" : "globe")}<span>${route === "local" ? "Local" : "Remote"}</span>`;
         const st = stationOf(d);
         el.route.title = `${route === "local" ? "The server reaches the HomeBase on your local network" : "The HomeBase is reached over the internet"}${st?.properties?.ipAddress ? ` (${st.properties.ipAddress})` : ""}. Click for the stream's numbers.`;
@@ -1550,6 +1653,12 @@ export class Player {
     // Live failed while switching to it (from playback): the switch is over, or the "Going live" pill would stay
     // for good over the old picture, the error and its "Try again" never shown and LIVE doing nothing.
     if (this.pending === "live" && this.tab === "live" && (phase === "error" || phase === "ended")) this.pending = null;
+    // The 24/7 stream ended or closed under a seek with no error message (so the phase is "ended", not "error"):
+    // nothing will answer the seek, and "Seeking to…" would stay for good. Say so, with a retry.
+    if (this.target && this.tab === "playback" && this.mode === "cont" && phase === "ended" && (!this.frames?.open || !this.awaitFlush)) {
+      this.seekLost = this.target.ms;
+      this.target = null;
+    }
     if ((this.pending === "live" || this.pending === "clip") && hasPicture) {
       key = `pill|${this.pending}`;
       node = () => h("div.status-pill", spinner("sm"), h("span", this.pending === "live" ? "Going live" : "Opening the clip"));
@@ -1567,6 +1676,10 @@ export class Player {
     } else if (phase === "ended" && this.tab === "live") {
       key = `end|${err}`;
       node = () => h("div.status-box", err || "The stream ended.", h("button.link-btn", { type: "button", onclick: () => this.showLive() }, "Try again"));
+    } else if (phase === "ended" && this.seekLost != null && this.tab === "playback" && this.mode === "cont") {
+      const ms = this.seekLost;
+      key = `seeklost|${ms}|${err}`;
+      node = () => h("div.status-box", err || "Nothing played from there.", h("button.link-btn", { type: "button", onclick: () => this.seekTo(ms / 1000 - this.dayStart()) }, "Try again"));
     } else if (this.mode === "clip" && this.clipLoading && !this.clipError) {
       key = "clipwait";
       node = () => h("div.status-col", spinner("lg"), this.clip && !this.clip.cached ? h("span", "Fetching the recording from the HomeBase…") : null);
@@ -1594,7 +1707,14 @@ export class Player {
       const list = tlView ? [...this.events].reverse() : this.events;
       if (!list.length) {
         el.list.replaceChildren(h("div.pl-list-empty", this.loading ? spinner("sm") : `No events ${dayLabel(this.day) === "Today" || dayLabel(this.day) === "Yesterday" ? dayLabel(this.day).toLowerCase() : `on ${dayLabel(this.day)}`}.`));
-      } else el.list.replaceChildren(...list.map((e) => eventRow(e, null, () => this.playEvent(e), { sn: this.sn })));
+      } else {
+        // Picked from the drawer (over the picture): out of the way, so the clip can be seen.
+        const pick = (e) => {
+          if (this.sideIsDrawer()) this.toggleSide(false);
+          this.playEvent(e);
+        };
+        el.list.replaceChildren(...list.map((e) => eventRow(e, null, () => pick(e), { sn: this.sn })));
+      }
     }
     const curKey = cur ?? (this.tab === "live" && !tlView ? "__live" : null);
     if (el.list._cur !== curKey) {
@@ -1619,7 +1739,10 @@ export class Player {
       if (!this.menu?.contains(e.target) && !this.el.more.contains(e.target)) this.closeMenu();
     };
     setTimeout(() => document.addEventListener("pointerdown", this.menuAway), 0);
-    if (this.tab === "live") this.loadNightVision();
+    if (this.tab === "live") {
+      this.loadNightVision();
+      this.loadResolution();
+    }
   }
 
   closeMenu() {
@@ -1642,26 +1765,29 @@ export class Player {
         onPick(v);
         this.refreshMenu();
       } }, label)));
-    const row = (label, content) => h("div.menu-row", h("div.menu-label", label), content);
+    const row = (label, content, iconName) => h("div.menu-row", h("div.menu-label", iconName && ic(iconName), label), content);
     const kids = [];
     if (dual && this.tab === "live") {
       // Live: asked of the camera. Picture-in-picture: one lens full, the other in a corner (main lens below).
       const pip = this.lens === "pip" || this.lens === "pipptz";
-      kids.push(row("Lens", seg([["both", "Both"], ["wide", "Wide"], ["ptz", "PTZ"], ["pip", "PiP"]], pip ? "pip" : this.lens, (v) => this.chooseLens(v === "pip" && pip ? this.lens : v))));
-      if (pip) kids.push(row("PiP main", seg([["pip", "Wide"], ["pipptz", "PTZ"]], this.lens, (v) => this.chooseLens(v))));
-    } else if (dual) kids.push(row("Lens", seg([["both", "Both"], ["wide", "Wide"], ["ptz", "PTZ"]], this.cropView(), (v) => this.chooseLens(v))));
-    if (this.tab === "playback" && this.timelineView && this.mode !== "clip") kids.push(row("Speed", seg(SPEEDS.map((s) => [s, `${s}×`]), this.speed, (v) => this.changeSpeed(Number(v)))));
-    if (!this.timelineView) kids.push(row("When a clip ends", seg([["next", "Next"], ["loop", "Loop"], ["stop", "Stop"]], this.clipEnd, (v) => this.chooseClipEnd(v))));
+      kids.push(row("Lens", seg([["both", "Both"], ["wide", "Wide"], ["ptz", "PTZ"], ["pip", "PiP"]], pip ? "pip" : this.lens, (v) => this.chooseLens(v === "pip" && pip ? this.lens : v)), "lens"));
+      if (pip) kids.push(row("PiP main", seg([["pip", "Wide"], ["pipptz", "PTZ"]], this.lens, (v) => this.chooseLens(v)), "pip"));
+    } else if (dual) kids.push(row("Lens", seg([["both", "Both"], ["wide", "Wide"], ["ptz", "PTZ"]], this.cropView(), (v) => this.chooseLens(v)), "lens"));
+    if (this.tab === "playback" && this.timelineView && this.mode !== "clip") kids.push(row("Speed", seg(SPEEDS.map((s) => [s, `${s}×`]), this.speed, (v) => this.changeSpeed(Number(v))), "fastForward"));
+    if (!this.timelineView) kids.push(row("When a clip ends", seg([["next", "Next"], ["loop", "Loop"], ["stop", "Stop"]], this.clipEnd, (v) => this.chooseClipEnd(v)), "repeat"));
     if (this.tab === "live" && dual && hasPtz(d)) {
       kids.push(row("Aim crosshair", h("div.swatches", CROSSHAIRS.map(([k, label]) => h("button.swatch", { type: "button", class: k === this.crosshair ? "on" : "", title: label, "aria-label": label, html: crosshairSvg(k), onclick: () => {
         this.chooseCrosshair(k);
         this.refreshMenu();
-      } })))));
+      } }))), "target"));
     }
     if (this.tab === "live" && this.nv && this.nv.values.length) {
-      kids.push(row("Night vision", seg(this.nv.values.map((v) => [v, NV_LABELS[v] ?? `Mode ${v}`]), this.nv.current, (v) => this.setNightVision(Number(v)))));
+      kids.push(row("Night vision", seg(this.nv.values.map((v) => [v, NV_LABELS[v] ?? `Mode ${v}`]), this.nv.current, (v) => this.setNightVision(Number(v))), "moon"));
     }
-    if (lowLatencySupported && this.tab === "live") kids.push(row("Live mode", seg([["low-latency", "Low latency"], ["compatible", "Compatible"]], this.liveMode, (v) => this.chooseLiveMode(v))));
+    if (this.tab === "live" && this.res) {
+      kids.push(row("Resolution", seg(this.res.options.map((o) => [o.value, o.short]), this.res.current, (v) => this.setResolution(Number(v))), "resolution"));
+    }
+    if (lowLatencySupported && this.tab === "live") kids.push(row("Live mode", seg([["low-latency", "Low latency"], ["compatible", "Compatible"]], this.liveMode, (v) => this.chooseLiveMode(v)), "live"));
     kids.push(h("button.menu-item", { type: "button", onclick: () => {
       this.toggleMute();
       this.refreshMenu();
@@ -1718,6 +1844,36 @@ export class Player {
       this.nv.current = prev;
       this.message = `Couldn't change night vision: ${e.message}`;
     }
+    if (this.menuOpen) this.refreshMenu();
+  }
+
+  /** Live view resolution: the camera's own setting, with eufy's choices for its model (the server's camera settings). */
+  async loadResolution() {
+    if (this.resLoading || this.res?.busy) return;
+    this.resLoading = true;
+    try {
+      const { settings } = await api(`/api/devices/${enc(this.sn)}/settings`);
+      const s = settings.find((x) => x.key === "liveResolution");
+      if (!this.res?.busy) this.res = s ? { options: s.options, current: s.value, busy: false } : null;
+    } catch {}
+    this.resLoading = false;
+    if (this.menuOpen) this.refreshMenu();
+  }
+
+  async setResolution(value) {
+    const r = this.res;
+    if (!r || r.busy || value === r.current) return;
+    const prev = r.current;
+    r.current = value; // shown at once; put back if the HomeBase refuses
+    r.busy = true;
+    try {
+      await api(`/api/devices/${enc(this.sn)}/settings`, { key: "liveResolution", value });
+      this.showHint(`Resolution: ${r.options.find((o) => o.value === value)?.label ?? value}`);
+    } catch (e) {
+      r.current = prev;
+      this.message = `Couldn't change the resolution: ${e.message}`;
+    }
+    r.busy = false;
     if (this.menuOpen) this.refreshMenu();
   }
 
@@ -1886,9 +2042,26 @@ class TapSkip {
 
 // =========================================================================================================
 // Pan / tilt (S4): a joystick button inside the picture's bottom-right that opens a see-through pad (arrows, home,
-// presets 1–4: click to go there, press and hold to save the current view into it), with the rest (turn speed,
-// tracking switches, calibration, preset pictures) one click further. The zoom is a rail of its own above it.
+// presets 1–4 as picture tiles: click to go there, press and hold to save the current view into it), with the rest
+// (turn speed, tracking switches, calibration, preset pictures) one click further. The zoom is a rail of its own
+// above it. Turned away from home (as far as this browser knows), a Home button sits under the joystick.
 // =========================================================================================================
+
+/** The pad's preset tiles' pictures across player openings: sn → Map(slot → small JPEG data URL). */
+const presetPics = new Map();
+
+/** A preset's picture as a small JPEG data URL: small enough to keep in localStorage, so it shows at once next time. */
+async function presetThumb(url) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`${res.status}`);
+  const bmp = await createImageBitmap(await res.blob());
+  const c = document.createElement("canvas");
+  c.width = Math.min(192, bmp.width);
+  c.height = Math.max(1, Math.round((bmp.height * c.width) / bmp.width));
+  c.getContext("2d").drawImage(bmp, 0, 0, c.width, c.height);
+  bmp.close?.();
+  return c.toDataURL("image/jpeg", 0.75);
+}
 
 class PtzPanel {
   constructor(p) {
@@ -1898,10 +2071,22 @@ class PtzPanel {
     this.isOpen = false;
     this.moreOpen = false;
     this.presets = [];
+    // The list was read. A read the camera didn't answer leaves it unknown, which is not "none saved": telling the
+    // user to hold a preset then could get an occupied slot overwritten.
+    this.presetsKnown = false;
     // The camera doesn't report its zoom: remember the last level set here, so reopening the player shows it.
     this.zoomValue = Number(prefs.get(`ptz-zoom:${this.sn}`, 1)) || 1;
     /** zoomValue was set this session (not just the value saved last time; the camera may have moved since). */
     this.zoomKnown = false;
+    // Nor where it points: "away" follows the moves made here (kept per camera across visits); going home clears it.
+    this.away = prefs.get(`ptz-away:${this.sn}`, false) === true;
+    // The tiles' pictures: the last ones at once (this session's, else localStorage's), fresh ones once the pad opens.
+    if (!presetPics.has(this.sn)) {
+      const saved = prefs.get(`ptz-pics:${this.sn}`, null);
+      presetPics.set(this.sn, new Map(saved && typeof saved === "object" ? Object.entries(saved).map(([k, v]) => [Number(k), v]) : []));
+    }
+    this.pics = presetPics.get(this.sn);
+    this.tiles = [];
     this.lockUntil = 0;
     this.state = null;
     this.bindZoom();
@@ -1942,6 +2127,7 @@ class PtzPanel {
       this.state = s;
       this.aimOk = !!s.aim;
       this.presets = s.presets ?? [];
+      this.presetsKnown = Array.isArray(s.presets);
       this.render();
       this.p.aim.update();
     } catch (e) {
@@ -1979,6 +2165,7 @@ class PtzPanel {
     try {
       const r = await api(`/api/devices/${enc(this.sn)}/ptz`, body);
       if (label) this.msg(label);
+      if (body.op === "move" || body.op === "aim") this.markAway(true);
       return r;
     } catch (e) {
       this.msg(e.message);
@@ -2014,26 +2201,48 @@ class PtzPanel {
     return (this.presets.find((x) => x.enable && x.isdefault) ?? this.presets.find((x) => x.enable))?.id;
   }
 
-  home() {
+  /** Home: the pad's home button, H, or the Home button under the joystick (the pad closed). */
+  async home() {
+    if (!this.presetsKnown) await this.retryPresets(); // never read: ask again rather than guess
     const id = this.homeId();
-    if (id === undefined) return this.msg("No home position saved yet: hold a preset to save one.");
-    this.preview(id);
+    if (id === undefined) return this.say(this.presetsKnown ? "No home position saved yet: hold a preset to save one." : "Couldn't read the presets from the camera. Try again in a moment.");
+    this.preview(id, true);
   }
 
-  /** Go to a preset ("preview" moves; never "goto", which overwrites the slot on the S4). */
-  async preview(id) {
+  /** A message where it can be seen: in the pad, or over the picture while the pad is closed. */
+  say(text) {
+    this.msg(text);
+    if (!this.isOpen && text) this.p.showHint(text);
+  }
+
+  /**
+   * The lens turned away from home, or back: remembered per camera (the camera can't be asked), and shown as the
+   * Home button under the joystick.
+   */
+  markAway(away) {
+    if (this.away === away) return;
+    this.away = away;
+    prefs.set(`ptz-away:${this.sn}`, away);
+    if (!this.isOpen) this.render();
+  }
+
+  /** Go to a preset ("preview" moves; never "goto", which overwrites the slot on the S4). `home`: it's the way home. */
+  async preview(id, home = false) {
     const p = this.presets.find((x) => x.id === id);
     if (this.presets.length && !p?.enable) return this.msg(`Preset ${id + 1} is empty. Press and hold it to save this view there.`);
     clearTimeout(this.zoomTimer);
     // The preview only turns the lens; the zoom stays where it was. Set the one the preset was saved with, first and
     // only when it changes: a zoom command sent while the lens turns stops the turn.
     const z = Math.max(1, Math.min(8, Number(p?.zoom) || 1));
-    if (Date.now() < this.lockUntil) return this.act({ op: "preset", verb: "preview", id }).catch(() => {}); // says why
+    if (Date.now() < this.lockUntil) return this.act({ op: "preset", verb: "preview", id }).catch(() => this.say(this.message)); // says why
     if (!this.zoomKnown || this.zoomValue !== z) {
       await this.act({ op: "zoom", value: z }).catch(() => {});
       await new Promise((r) => setTimeout(r, 300));
     }
-    await this.act({ op: "preset", verb: "preview", id }, `Moving to preset ${id + 1}…`).catch(() => {});
+    const label = home ? "Going home…" : `Moving to preset ${id + 1}…`;
+    const moved = await this.act({ op: "preset", verb: "preview", id }, label).then(() => true, () => false);
+    if (moved) this.markAway(!home);
+    else this.say(this.message);
     this.zoomValue = z;
     this.zoomKnown = true;
     prefs.set(`ptz-zoom:${this.sn}`, z);
@@ -2050,6 +2259,9 @@ class PtzPanel {
       this.lockUntil = Date.now() + 10_000;
       this.lockReason = "still storing the preset";
       this.msg(`Saved as preset ${id + 1}. Hold still for a few seconds while the camera stores it.`);
+      btn.classList.remove("empty");
+      // The camera stores the slot's picture with it: read the new one shortly (a read, not a move).
+      setTimeout(() => this.loadPictures([id]), 2000);
       setTimeout(() => this.refreshPresets(), 12_000);
     } catch {
       btn.classList.replace("saving", "failed");
@@ -2060,10 +2272,70 @@ class PtzPanel {
   async refreshPresets() {
     if (this.p.closed) return;
     try {
-      this.presets = (await api(`/api/devices/${enc(this.sn)}/ptz`)).presets ?? [];
+      const list = (await api(`/api/devices/${enc(this.sn)}/ptz`)).presets;
+      if (this.p.closed || !Array.isArray(list)) return; // unread again: keep what was known
+      this.presets = list;
+      this.presetsKnown = true;
       this.presetBust = Date.now(); // the pictures may have changed (a save, a delete): read them again
+      this.prunePics();
       this.render();
     } catch {}
+  }
+
+  /** The list again after a read that failed; one read at a time (each is a query to the camera). */
+  retryPresets() {
+    return (this.presetRetry ??= this.refreshPresets().finally(() => (this.presetRetry = null)));
+  }
+
+  // ---- the pad's preset tiles' pictures ----
+
+  /** Once per visit, when the pad first opens and the slots are known: each used slot's picture, fresh. */
+  maybeLoadPictures() {
+    if (this.picsAsked || !this.isOpen || !this.presets.length) return;
+    this.picsAsked = true;
+    this.prunePics();
+    this.loadPictures(this.presets.filter((x) => x.enable && x.id < 4).map((x) => x.id));
+  }
+
+  /** Forget the pictures of slots that are empty now. */
+  prunePics() {
+    if (!this.presets.length) return;
+    let changed = false;
+    for (const i of [...this.pics.keys()]) {
+      if (!this.presets.find((x) => x.id === i)?.enable) changed = this.pics.delete(i) || changed;
+    }
+    if (changed) this.savePics();
+  }
+
+  savePics() {
+    prefs.set(`ptz-pics:${this.sn}`, Object.fromEntries(this.pics));
+  }
+
+  /** Read slots' pictures one after another (each is a query and a notify on the HomeBase session), never at once. */
+  async loadPictures(ids) {
+    this.picQueue = [...new Set([...(this.picQueue ?? []), ...ids])];
+    if (this.picBusy) return;
+    this.picBusy = true;
+    try {
+      while (this.picQueue.length && !this.p.closed) {
+        const i = this.picQueue.shift();
+        const url = await presetThumb(`/api/devices/${enc(this.sn)}/ptz/preset/${i}/image?t=${Date.now()}`).catch(() => null);
+        if (!url || this.p.closed) continue;
+        this.pics.set(i, url);
+        this.savePics();
+        this.paintTile(i);
+      }
+    } finally {
+      this.picBusy = false;
+    }
+  }
+
+  paintTile(i) {
+    const b = this.tiles[i];
+    if (!b) return;
+    const url = !b.classList.contains("empty") && this.pics.get(i);
+    b.style.backgroundImage = url ? `url("${url}")` : "";
+    b.classList.toggle("pic", !!url);
   }
 
   setZoom(v) {
@@ -2090,6 +2362,7 @@ class PtzPanel {
       await this.act({ op: "preset", verb: "preview", id: p.id }, `Moving to preset ${p.id + 1} to make it home…`);
       await sleep(4000);
       await this.act({ op: "preset", verb: "setDefault", id: p.id }, `Preset ${p.id + 1} is now home.`);
+      this.markAway(false); // parked on the new home
       setTimeout(() => this.refreshPresets(), 1500);
     } catch {}
   }
@@ -2162,10 +2435,14 @@ class PtzPanel {
     const box = this.box;
     if (!this.isOpen) {
       box.className = "pl-ptz closed";
-      box.replaceChildren(h("button.ptz-fab", { type: "button", title: "Pan and tilt", "aria-label": "Pan and tilt", html: icon("joystick"), onclick: () => {
+      const fab = h("button.ptz-fab", { type: "button", title: "Pan and tilt", "aria-label": "Pan and tilt", html: icon("joystick"), onclick: () => {
         this.isOpen = true;
         this.render();
-      } }));
+        if (!this.presetsKnown) this.retryPresets(); // the first read failed: the tiles need it
+      } });
+      // Turned away from home (from here): one click takes it back.
+      const home = this.away ? h("button.ptz-fab.ptz-home", { type: "button", title: "Back to the home position", "aria-label": "Back to the home position", html: icon("home"), onclick: () => this.home() }) : null;
+      box.replaceChildren(fab, ...(home ? [home] : []));
       return;
     }
     box.className = "pl-ptz open";
@@ -2188,10 +2465,15 @@ class PtzPanel {
       h("span"), dirBtn("down", "Tilt down"), h("span"),
     );
     const presets = h("div.ptz-presets", h("div.ptz-cap", "Presets · hold to save"));
+    // A 2×2 grid of tiles, each the slot's picture (the last one kept shows at once; fresh ones come in behind).
     const row = h("div.preset-row");
+    this.tiles = [];
     for (let i = 0; i < 4; i++) {
       const p = this.presets.find((x) => x.id === i);
-      const b = h("button.preset-chip", { type: "button", class: this.presets.length && !p?.enable ? "empty" : "", title: `Preset ${i + 1}: click to go there, press and hold to save this view`, "aria-label": `Preset ${i + 1}` }, h("span.n", String(i + 1)), h("span.ok", { html: icon("check") }), spinner("sm"));
+      const empty = this.presets.length ? !p?.enable : !this.pics.has(i);
+      const b = h("button.preset-chip", { type: "button", class: empty ? "empty" : "", title: `Preset ${i + 1}: click to go there, press and hold to save this view`, "aria-label": `Preset ${i + 1}` }, h("span.n", String(i + 1)), h("span.none", "Empty"), h("span.ok", { html: icon("check") }), spinner("sm"));
+      this.tiles[i] = b;
+      this.paintTile(i);
       let timer = null;
       let held = false;
       b.addEventListener("pointerdown", (e) => {
@@ -2236,43 +2518,45 @@ class PtzPanel {
     if (this.moreOpen) kids.push(this.renderMore());
     kids.push(h("div.ptz-msg", this.message ?? this.loadError ?? ""));
     box.replaceChildren(...kids);
+    this.maybeLoadPictures();
   }
 
   renderMore() {
     const s = this.state ?? {};
     const more = h("div.ptz-extra");
     const speeds = [[1, "Slow"], [3, "Mid"], [5, "Fast"]];
-    more.append(h("div.ptz-sec", h("div.ptz-cap", "Turn speed"), h("div.seg", speeds.map(([v, label]) => h("button", { type: "button", class: s.speed === v ? "on" : "", onclick: () => {
+    more.append(h("div.ptz-sec", h("div.ptz-cap", ic("gauge"), "Turn speed"), h("div.seg", speeds.map(([v, label]) => h("button", { type: "button", class: s.speed === v ? "on" : "", onclick: () => {
       this.act({ op: "speed", value: v }, `Turn speed: ${label}.`).then(() => {
         this.state = { ...this.state, speed: v };
         this.render();
       }, () => {});
     } }, label)))));
     if (s.tracking && s.linkage) {
-      const sw = (name, label, tip) => {
+      const sw = (name, label, tip, iconName) => {
         const box = h("input", { type: "checkbox", checked: !!s[name].value });
         box.addEventListener("change", () => this.setDual(name, box.checked, box));
-        return h("label.switch-row", { title: tip + (s[name].source === "default" ? " (showing eufy's default; the camera doesn't report it)" : "") }, box, h("span.switch-ui"), h("span", label));
+        return h("label.switch-row", { title: tip + (s[name].source === "default" ? " (showing eufy's default; the camera doesn't report it)" : "") }, iconName && ic(iconName), box, h("span.switch-ui"), h("span", label));
       };
-      more.append(h("div.ptz-sec", h("div.ptz-cap", "Tracking"), sw("tracking", "Auto-tracking", "The PTZ follows a person it detects on its own"), sw("linkage", "Bullet → PTZ linkage", "The PTZ turns to whatever the wide (bullet) lens detects")));
-      const cal = h("button.ghost-btn", { type: "button", title: "Re-home the pan/tilt motors (the camera sweeps for up to a minute)", html: `${icon("target")}<span>Calibrate pan/tilt</span>` });
+      more.append(h("div.ptz-sec", h("div.ptz-cap", ic("track"), "Tracking"), sw("tracking", "Auto-tracking", "The PTZ follows a person it detects on its own", "track"), sw("linkage", "Bullet → PTZ linkage", "The PTZ turns to whatever the wide (bullet) lens detects", "linkage")));
+      const cal = h("button.ghost-btn", { type: "button", title: "Re-home the pan/tilt motors (the camera sweeps for up to a minute)", html: `${icon("wrench")}<span>Calibrate pan/tilt</span>` });
       cal.addEventListener("click", () => this.calibrate(cal));
       more.append(h("div.ptz-sec", cal));
     }
     const saved = this.presets.filter((x) => x.enable);
     if (saved.length) {
-      // (Not a new stamp per render: each picture is a read from the camera, and the panel re-renders on any click.)
+      // (Not a new stamp per render: each picture is a read from the camera, and the panel re-renders on any click.
+      // The pad's tiles have most of them already: those are used, not read again.)
       const bust = (this.presetBust ??= Date.now());
       const gal = h("div.preset-gallery");
       for (const pr of saved) {
         const del = h("button.mini", { type: "button", title: "Delete preset", "aria-label": `Delete preset ${pr.id + 1}`, html: icon("trash") });
         del.addEventListener("click", () => this.remove(pr, del));
         gal.append(h("div.preset-card",
-          h("button.preset-shot", { type: "button", title: `Go to preset ${pr.id + 1}`, style: { backgroundImage: `url(/api/devices/${enc(this.sn)}/ptz/preset/${pr.id}/image?t=${bust})` }, onclick: () => this.preview(pr.id) }),
+          h("button.preset-shot", { type: "button", title: `Go to preset ${pr.id + 1}`, style: { backgroundImage: `url("${this.pics.get(pr.id) ?? `/api/devices/${enc(this.sn)}/ptz/preset/${pr.id}/image?t=${bust}`}")` }, onclick: () => this.preview(pr.id) }),
           h("div.preset-bar", h("span.n", `#${pr.id + 1}`), pr.isdefault ? h("span.home-tag", "home") : h("button.mini", { type: "button", title: "Make this the home position", "aria-label": "Make home", html: icon("home"), onclick: () => this.setHome(pr) }), del),
         ));
       }
-      more.append(h("div.ptz-sec", h("div.ptz-cap", "Saved views"), gal));
+      more.append(h("div.ptz-sec", h("div.ptz-cap", ic("bookmark"), "Saved views"), gal));
     }
     return more;
   }

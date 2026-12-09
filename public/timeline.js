@@ -1,8 +1,8 @@
 // eufyX web — the player's timeline (a port of the Android app's Timeline.kt).
 //
 // One day of a camera's recordings on a canvas. The playhead stays fixed in the middle and the day moves under it:
-// drag (with fling) to move through time, wheel or pinch to zoom (1 min .. 24 h) around the playhead, click a moment to
-// jump to it. Nothing is asked for while the timeline is moving: one seek goes out when it comes to rest (or when a
+// drag to move through time (it stops where it's let go: no fling), wheel or pinch to zoom (1 min .. 24 h) around
+// the playhead, click a moment to jump to it. Nothing is asked for while the timeline is moving: one seek goes out when it comes to rest (or when a
 // drag holds still for a moment), so the HomeBase isn't asked to restart its feed on every movement. While playing,
 // the timeline follows the picture.
 //
@@ -25,7 +25,6 @@ const H = 64; // CSS px
 const BAND_TOP = 20;
 const BAND_H = H - BAND_TOP - 4;
 const SNAP_PX = 14;
-const DECAY_K = 2.2 * 4.2; // Compose's exponential decay with frictionMultiplier 2.2
 
 const C = {
   panel2: "#20242D",
@@ -208,7 +207,7 @@ export class Timeline {
       this.gesture++;
       this.touching = true;
       this.sentSec = null;
-      this.drag = { mode: "pan", x0: x, lastX: x, c0: this.center, moved: false, samples: [{ t: performance.now(), x }], slop: e.pointerType === "mouse" ? 3 : 8 };
+      this.drag = { mode: "pan", x0: x, lastX: x, c0: this.center, moved: false, slop: e.pointerType === "mouse" ? 3 : 8 };
     });
 
     cv.addEventListener("pointermove", (e) => {
@@ -235,9 +234,6 @@ export class Timeline {
       if (!d.moved) return;
       cv.style.cursor = "grabbing";
       this.center = this.clamp(this.center - (dx / this.width) * this.span);
-      const now = performance.now();
-      d.samples.push({ t: now, x });
-      while (d.samples.length > 2 && now - d.samples[0].t > 100) d.samples.shift();
       // No seek while the button is down (not even resting on a spot): only once it's let go.
     });
 
@@ -268,22 +264,10 @@ export class Timeline {
         return;
       }
       const g = this.gesture;
-      if (d.moved) {
-        const s0 = d.samples[0];
-        const s1 = d.samples.at(-1);
-        const recent = performance.now() - s1.t < 80;
-        // A fling needs a few samples over a real stretch of time (a jump between two events isn't a speed).
-        const vpx = recent && d.samples.length >= 3 && s1.t - s0.t >= 30 ? (s1.x - s0.x) / (s1.t - s0.t) : 0; // px per ms
-        const v = ((-vpx * 1000) / this.width) * this.span; // seconds of timeline per second
-        if (Math.abs(v) > this.span * 0.15) {
-          // It glides at most about a screenful further.
-          const glide = Math.max(-this.span, Math.min(this.span, v / DECAY_K));
-          const to = this.clamp(this.center + glide);
-          const t = this.send(to);
-          if (this.s.snap) this.glideTo(t ?? to, 320, g);
-          else this.anim = { kind: "decay", from: this.center, to, t0: performance.now(), gesture: g };
-        } else this.settle();
-      } else if (e.type === "pointerup") {
+      // A drag stops exactly where it's let go (no fling: overshooting the moment you aimed for is worse than a
+      // little more dragging). In clip mode settle() still snaps to the clip it came to rest on.
+      if (d.moved) this.settle();
+      else if (e.type === "pointerup") {
         // Click: play that moment and glide it to the playhead (the seek goes out now; the glide is for the eye).
         const to = this.clamp(this.secAt(x));
         const t = this.send(to);
@@ -321,19 +305,11 @@ export class Timeline {
     const s = this.s;
     const a = this.anim;
     if (a) {
-      if (a.kind === "tween") {
-        const k = Math.min(1, (performance.now() - a.t0) / a.ms);
-        const e = a.linear ? k : 1 - Math.pow(1 - k, 3);
-        this.center = a.from + (a.to - a.from) * e;
-        if (k >= 1) this.endAnim(a);
-      } else {
-        const secs = (performance.now() - a.t0) / 1000;
-        const f = 1 - Math.exp(-DECAY_K * secs);
-        const v = a.from + (a.to - a.from) * f;
-        const c = this.clamp(v);
-        this.center = c;
-        if (f > 0.996 || c !== v) this.endAnim(a);
-      }
+      // (Only tweens: a tap's or a snap's glide. A drag has no fling.)
+      const k = Math.min(1, (performance.now() - a.t0) / a.ms);
+      const e = a.linear ? k : 1 - Math.pow(1 - k, 3);
+      this.center = a.from + (a.to - a.from) * e;
+      if (k >= 1) this.endAnim(a);
     } else if (!this.touching && s.playhead != null) {
       const p = s.playhead;
       if (s.live) {

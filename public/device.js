@@ -1,12 +1,50 @@
 // eufyX web — a camera's page and a HomeBase's page: everything the cloud and the HomeBase report about it,
-// read-only (a camera can be renamed; nothing else here changes anything).
+// read-only but for a camera's name and its few settings (live view resolution, timed snapshots).
 
-import { h, ic, icon, api, enc, modal, signalBars, batteryBadge, plural, dateText, spinner, toast } from "./util.js";
+import { h, ic, icon, api, enc, modal, signalBars, batteryBadge, plural, dateText, spinner, toast, devicePic } from "./util.js";
 import { store, subscribe, camState, isCamera, isWired, isLock, stationOf, routeOf, loadThumb, loadDevices } from "./state.js";
 import { go, back } from "./router.js";
 
-const MODEL_NAMES = { T8030: "HomeBase 3", T8010: "HomeBase 2", T8002: "HomeBase E", T8001: "HomeBase", T8172: "eufyCam S4", T8160: "eufyCam 3", T8506: "Smart Lock" };
-const modelName = (m) => MODEL_NAMES[String(m ?? "").toUpperCase().slice(0, 5)] ?? null;
+// eufy's own product names by model code (from its app's device plugins).
+const MODEL_NAMES = {
+  T8001: "HomeBase", T8002: "HomeBase E", T8010: "HomeBase 2", T8020: "Wi-Fi Doorbell Chime",
+  T8021: "Wi-Fi Bridge & Doorbell Chime", T8023: "MiniBase Chime", T8024: "Video Doorbell Chime (WiFi Repeater)", T8025: "HomeBase Mini",
+  T8026: "Wi-Fi Doorbell Chime 2", T8028: "eufy Doorbell Chime mini", T8030: "HomeBase 3", T8111: "eufyCam",
+  T8112: "eufyCam E", T8113: "eufyCam 2C", T8114: "eufyCam 2", T8115: "eufyCam C38",
+  T8119: "eufyCam C33", T8122: "SoloCam L20", T8123: "SoloCam L40", T8124: "SoloCam S40",
+  T8124R: "SoloCam S230", T8126: "eufy 4G LTE Cam E10", T8130: "SoloCam E20", T8131: "SoloCam E40",
+  T8134: "SoloCam C20", T8140: "eufyCam 2 Pro", T8142: "eufyCam 2C Pro", T8144: "eufyCam E40",
+  T814X: "eufyCam C37", T8150: "4G Starlight Camera", T8151: "4G Starlight Camera", T8160: "eufyCam 3",
+  T8161: "eufyCam 3C", T8162: "eufyCam S3 Pro", T8165: "eufyCam C39", T8170E: "SoloCam S340",
+  T8171: "eufy SoloCam E30", T8172: "eufyCam S4", T8173: "SoloCam E42", T8174: "eufyCam E52",
+  T817L: "eufyCam C31", T8180: "SoloCam E50", T8191: "SoloCam E60", T81A0: "Solar Wall Light Cam S120",
+  T8200: "Video Doorbell 2K", T8200X: "Video Doorbell 2K", T8201: "Video Doorbell 1080p", T8201X: "Video Doorbell 1080p",
+  T8202: "Video Doorbell 2C", T8203: "Video Doorbell Dual (Wired)", T8210: "Video Doorbell 2K", T8210C: "Video Doorbell 2K",
+  T8213: "Video Doorbell Dual S330", T8214: "Video Doorbell E340", T8215: "Video Doorbell S4", T8217: "Video Doorbell C45",
+  T8220: "Video Doorbell 1080p slim", T8221: "Video Doorbell 2E", T8222: "Video Doorbell 1080p", T8223: "Video Doorbell C31",
+  T8224: "Video Doorbell C30", T8400: "Indoor Cam 2K", T8401: "Indoor Cam 1080p", T8404: "Window Camera E10",
+  T8410: "Indoor Cam Pan&Tilt 2K", T8410C: "Indoor Cam Pan&Tilt 2K", T8411: "Indoor Cam Pan&Tilt 1080p", T8414: "Indoor Cam Mini",
+  T8416: "4K Indoor Cam Dual", T8417: "Indoor Cam Pan&Tilt 4K", T8419: "IndoorCam C210", T8420: "Floodlight Cam 1080p",
+  T8420X: "Floodlight Cam 1080p", T8422: "Floodlight Cam E", T8423: "Floodlight Cam 2 Pro", T8424: "Floodlight Cam 2K",
+  T8425: "Floodlight Cam E340", T8426: "Floodlight Cam E30", T8441: "Outdoor Cam Pro", T8442: "Outdoor Cam",
+  T8450: "Garage Door Sensor", T8452: "Floodlight Cam 2 Pro", T8453: "Garage-Control Cam Plus", T8480: "Things Cam X7",
+  T84A1: "Wall Light Cam S100", T8500: "Smart Lock C100", T8501: "Smart Lock C110", T8502: "Smart Lock C210",
+  T8503: "Retrofit Smart Lock R10", T8504: "Retrofit Smart Lock R20", T8506: "Smart Lock C220", T8510: "Smart Lock E130",
+  T8520: "Smart Lock S230", T8520P: "Smart Lock S231", T8530: "Video Smart Lock S330", T8531: "Video Smart Lock E330",
+  T8532: "Smart Lock E38", T853A: "Video Smart Lock S330", T85D0: "Smart Lock C30", T85D2: "Smart Lock C34",
+  T85F0: "Smart Lock E31", T85F1: "Smart Lock E30", T85F3: "Smart Lock E33", T85L0: "Lever Smart Lock C33",
+  T85L1: "Smart Lock C32", T85M0: "FamiLock E40", T85M1: "Smart Lock S4 Max", T85P0: "FamiLock E34",
+  T85P1: "FamiLock E35", T85V0: "FamiLock S3 Max", T8600: "eufyCam Professional Solo", T86C1: "eufy Wall Light Cam S4",
+  T86P2: "4G&Wi-Fi Spotlight Cam", T87A0: "eufy Smart Display E10", T8900: "Entry Sensor", T8910: "Motion Sensor",
+  T8920: "Water and Freeze Sensor", T8931: "Smoke Alarm Listener", T8960: "Keypad", T8970: "Siren",
+  T8B00: "SoloCam C210", T8L60: "eufy TrackLight Cam S1", T8W11: "IndoorCam C220", T8W11C: "IndoorCam C220",
+  T9000: "HomeBase Professional S1", T90E0: "eufy Entry Sensor E20", T90F0: "eufy Flood&Freeze Sensor E20", T90G0: "eufy Glass Break Sensor E10",
+  T90K0: "eufy Key Fob E10", T90M0: "eufy Motion Sensor E20", T90P0: "eufy Panic Button E10", T90R0: "eufy Indoor Siren E20",
+  T90R1: "Outdoor Siren E20", T90S0: "eufy Smoke Sensor E10",
+};
+const modelName = (m) => { const c = String(m ?? "").trim().toUpperCase(); return MODEL_NAMES[c] ?? MODEL_NAMES[c.slice(0, 5)] ?? null; };
+/** "eufyCam S4 (T8172)": the name people know, the code in brackets; just the code when there's no name. */
+const modelLabel = (m) => { const c = String(m ?? "").trim(); return c ? (modelName(c) ? `${modelName(c)} (${c})` : c) : null; };
 const GUARD = { 0: "Away", 1: "Home", 2: "Schedule", 3: "Custom 1", 4: "Custom 2", 5: "Custom 3", 6: "Off", 47: "Geofencing", 63: "Disarmed" };
 const guardName = (v) => GUARD[String(v).trim()] ?? `Mode ${v}`;
 const yesNo = (v, yes = "Yes", no = "No") => (["1", "true"].includes(String(v).trim().toLowerCase()) ? yes : ["0", "false"].includes(String(v).trim().toLowerCase()) ? no : String(v));
@@ -15,17 +53,55 @@ const signalWord = (r) => (r >= -50 ? "excellent" : r >= -60 ? "good" : r >= -70
 /** "nightVision" → "Night vision". */
 const propLabel = (k) => k.replace(/([a-z])([A-Z0-9])/g, "$1 $2").toLowerCase().replace(/^./, (c) => c.toUpperCase());
 const propText = (v) => (v === true ? "On" : v === false ? "Off" : String(v));
+/** The camera settings this page changes (the server's /settings); the others aren't shown here. */
+const SHOWN_SETTINGS = new Set(["liveResolution", "snapshot"]);
+/** Each setting's icon (the same map in every app; which ones show is SHOWN_SETTINGS). */
+const SETTING_ICON = {
+  motionDetection: "walk", sensitivity: "sliders", detectionTypes: "eye", notifications: "bell", notifyTypes: "filter",
+  clipLength: "timer", retrigger: "hourglass", endClipEarly: "stop", preRecord: "replay", audioRecording: "mic",
+  continuous: "clock", snapshot: "camera", liveResolution: "resolution", statusLed: "bulb",
+};
+const settingIcon = (key) => SETTING_ICON[key] ?? "settings";
+
+/** An info row's icon by its label (the same table in every app); null for none. page: "camera" or "homebase". */
+function factIcon(label, value, { page, route } = {}) {
+  if (/^Version \(/.test(label)) return "chip";
+  if (label === "Power") return value === "Wired" ? "plug" : "battery";
+  if (label === "Model") return page === "homebase" ? "base" : "cams";
+  if (label === "Reached" || label === "Path") return route === "local" ? "home" : "globe";
+  return FACT_ICON[label] ?? null;
+}
+const FACT_ICON = {
+  State: "power", Signal: "wifi", "Wi-Fi signal": "wifi", "Wi-Fi network": "wifi", "Wi-Fi MAC": "wifi",
+  "Firmware update": "download", Received: "download",
+  "Added to the account": "calendar", Bound: "calendar", "Firmware released": "calendar", "Secondary firmware released": "calendar",
+  "Cloud record updated": "refresh",
+  "Reached at": "network", "IP address": "network", "LAN address": "network", "IP address (reported)": "network", "IP address (record)": "network", "Local IP (record)": "network",
+  "Channel on the HomeBase": "base", HomeBase: "base", "Bluetooth MAC": "bluetooth", "WAN mode": "globe",
+  "Serial number": "tag", "Device type": "tag", SKU: "tag", Lot: "tag", "Cloud device id": "tag",
+  Firmware: "chip", "Secondary firmware": "chip", "System version": "chip", "Hardware version": "chip", "Secondary hardware": "chip", "WebRTC SDK": "chip",
+  "Guard mode": "shield", "Current mode": "shield",
+  "Alarm tone": "sound", "Alarm volume": "sound", "Prompt volume": "sound",
+  "Cloud connection": "cloud", "Time zone": "clock", "Round trip": "timer", Sessions: "link", "Lost packets": "alert", Encryption: "lock",
+  Health: "pulse", "Drive status": "drive", "Work status": "drive",
+  // readings (labels from the property keys)
+  Battery: "battery", "Night vision": "moon", "Motion detection": "walk", "Status led": "bulb", "Led status": "bulb", "Wifi rssi": "wifi",
+};
 
 // ---- shared pieces ------------------------------------------------------------------------------------------
 
-function rows(list, mono = false) {
-  return h("div.rows", list.map(([label, value]) => {
+/** ctx ({page, route}) picks the icons; mono (raw) rows have none. When any row has one, all keep the slot. */
+function rows(list, mono = false, ctx = {}) {
+  const icons = list.map(([label, value]) => (mono ? null : factIcon(label, String(value), ctx)));
+  const slot = icons.some(Boolean);
+  return h(`div.rows${slot ? ".ics" : ""}`, list.map(([label, value], i) => {
     const long = String(value).length > 42;
-    return h(`div.row${long ? ".long" : ""}${mono ? ".mono" : ""}`, h("span.row-k", label), h("span.row-v", String(value)));
+    return h(`div.row${long ? ".long" : ""}${mono ? ".mono" : ""}`, h("span.row-k", slot ? h("span.row-ic", icons[i] ? ic(icons[i]) : null) : null, label), h("span.row-v", String(value)));
   }));
 }
+/** title: the caption, or [iconName, caption] for one with its icon. */
 function section(title, ...kids) {
-  return h("section.card-section", h("h2.section-cap", title), h("div.card", ...kids));
+  return h("section.card-section", h("h2.section-cap", Array.isArray(title) ? [ic(title[0]), title[1]] : title), h("div.card", ...kids));
 }
 
 /** The facts a record and params give, with what wasn't used kept for "All info". */
@@ -55,17 +131,24 @@ function factReader(details) {
   });
   return { p, r, rest };
 }
+/** The cloud's `needUpdate` and the HomeBase's own report (param 1133 for itself, 1134 for a camera): either can say so. */
+const updateText = (...vs) => {
+  const got = vs.filter((v) => v != null);
+  return !got.length ? null : got.some((v) => yesNo(v, true, false) === true) ? "Available" : "Up to date";
+};
 const push = (list, label, value) => value != null && value !== "" && list.push([label, value]);
 
-function allInfo(rest) {
+/** `open`: as the user left it before this render (a re-render must not snap it shut). */
+function allInfo(rest, open = false) {
   const count = rest.params.length + rest.record.length;
   const body = h("div.allinfo-body");
-  if (rest.params.length) body.append(h("div.sub-cap", "Cloud params"), rows(rest.params, true));
-  if (rest.record.length) body.append(h("div.sub-cap", "Device record"), rows(rest.record, true));
+  if (rest.params.length) body.append(h("div.sub-cap", ic("cloud"), "Cloud params"), rows(rest.params, true));
+  if (rest.record.length) body.append(h("div.sub-cap", ic("list"), "Device record"), rows(rest.record, true));
   body.append(h("p.fine", "Passwords, keys, P2P ids and account details are never shown."));
-  const det = h("details.allinfo", h("summary", h("span.sum-text", h("span.sum-title"), h("span.sum-sub", `${count} more fields from the cloud and the HomeBase`)), h("span.sum-chev", { html: icon("down") })), body);
+  const det = h("details.allinfo", h("summary", h("span.toggle-ic", { html: icon("list") }), h("span.sum-text", h("span.sum-title"), h("span.sum-sub", `${count} more fields from the cloud and the HomeBase`)), h("span.sum-chev", { html: icon("down") })), body);
   const title = det.querySelector(".sum-title");
   const sync = () => (title.textContent = det.open ? "Hide the rest" : "Show everything else");
+  det.open = open;
   det.addEventListener("toggle", sync);
   sync();
   return det;
@@ -89,11 +172,14 @@ export function cameraPage(sn) {
   let details = null;
   let detailsError = null;
   let loading = true;
+  let settings = null; // [{key, group, label, help, options: [{value, label, short}], value}]
+  const settingBusy = new Set();
 
   async function load(fresh = false) {
     loading = true;
     render();
-    if (fresh) loadDevices({ pictures: false });
+    if (fresh) loadDevices({ pictures: false, fresh: true });
+    loadSettings();
     try {
       details = await api(`/api/devices/${enc(sn)}/details${fresh ? "?fresh=1" : ""}`);
       detailsError = null;
@@ -104,7 +190,51 @@ export function cameraPage(sn) {
     render();
   }
 
+  async function loadSettings() {
+    try {
+      const list = (await api(`/api/devices/${enc(sn)}/settings`)).settings.filter((s) => SHOWN_SETTINGS.has(s.key));
+      if (settingBusy.size) return;
+      settings = list;
+    } catch {
+      return;
+    }
+    render();
+  }
+
+  /** The user's choice: shown at once, put back (with a note) if the HomeBase refuses. */
+  async function changeSetting(s, value) {
+    if (settingBusy.has(s.key) || value === s.value) return;
+    const prev = s.value;
+    s.value = value;
+    settingBusy.add(s.key);
+    render();
+    try {
+      await api(`/api/devices/${enc(sn)}/settings`, { key: s.key, value });
+      toast(`${s.label}: ${s.options.find((o) => o.value === value)?.label ?? value}`);
+    } catch (e) {
+      s.value = prev;
+      toast(`Couldn't change ${s.label.toLowerCase()}: ${e.message}`);
+    }
+    settingBusy.delete(s.key);
+    render();
+  }
+
+  function settingBlock(s) {
+    const busy = settingBusy.has(s.key);
+    return h("div.setting-block",
+      h("div.setting-title", h("span.toggle-ic", { html: icon(settingIcon(s.key)) }), h("span.toggle-text", h("span.toggle-title", s.label), h("span.toggle-sub", [s.group, s.help].filter(Boolean).join(" · ")))),
+      h("div.seg", { role: "radiogroup", "aria-label": s.label }, s.options.map((o) => h("button", {
+        type: "button", class: o.value === s.value ? "on" : "", role: "radio", "aria-checked": String(o.value === s.value), disabled: busy, onclick: () => changeSetting(s, o.value),
+      }, o.label))),
+    );
+  }
+
+  // What this page shows of the shared device list: a "devices" notice for anything else needn't rebuild it.
+  const shownSig = () => { const d = store.bySn.get(sn); return JSON.stringify([d ?? null, stationOf(d)]); };
+  let renderedSig = null;
+
   function render() {
+    renderedSig = shownSig();
     const d = store.bySn.get(sn);
     const name = d?.name ?? details?.name ?? details?.record?.device_name ?? "Camera";
     if (!el.closest(".page")?.hidden) document.title = `${name} · eufyX`;
@@ -120,8 +250,7 @@ export function cameraPage(sn) {
     push(status, "State", state === "on" ? "On" : state === "off" ? "Switched off" : state === "offline" ? "Offline (not connected to the HomeBase)" : null);
     push(status, "Power", wired ? "Wired" : typeof props.battery === "number" ? `Battery, ${props.battery}%` : null);
     if (typeof props.wifiRssi === "number" && props.wifiRssi > -100) push(status, "Signal", `${props.wifiRssi} dBm (${signalWord(props.wifiRssi)})`);
-    const upd = f.r("needUpdate", "need_update");
-    if (upd) push(status, "Firmware update", yesNo(upd, "Available", "Up to date"));
+    push(status, "Firmware update", updateText(f.r("needUpdate", "need_update"), f.p(1134)));
     const created = f.r("create_time");
     if (created && Number(created) > 0) push(status, "Added to the account", dateText(created));
     const updated = f.r("update_time");
@@ -138,7 +267,7 @@ export function cameraPage(sn) {
     push(conn, "Bluetooth MAC", f.r("bt_mac"));
 
     const hardware = [];
-    push(hardware, "Model", [modelName(model), model].filter(Boolean).join(" · ") || null);
+    push(hardware, "Model", modelLabel(model));
     push(hardware, "Serial number", details?.sn ?? sn);
     push(hardware, "Firmware", firmware);
     const fwT = f.r("main_sw_time");
@@ -185,37 +314,45 @@ export function cameraPage(sn) {
     else if (typeof props.battery === "number") chips.append(h("span.hchip", batteryBadge(props.battery)));
     if (firmware) chips.append(h("span.hchip", `Firmware ${firmware}`));
 
+    const devPic = devicePic(model);
     const hero = h("div.hero.card",
       pic,
-      h("div.hero-body",
-        h("div.hero-name", h("i.state-dot", { class: state ?? "" }), h("h2", name), h("button.icon-btn", { type: "button", title: "Rename", "aria-label": "Rename", disabled: !d, html: icon("edit"), onclick: () => rename(sn, name) })),
-        h("p.hero-sub", [modelName(model) ?? model, state === "on" ? "On" : state === "off" ? "Switched off" : state === "offline" ? "Offline" : null].filter(Boolean).join(" · ")),
-        chips,
+      h("div.hero-body", { class: devPic ? "with-pic" : "" },
+        devPic ? h("img.dev-pic.hero-dev", { src: devPic, alt: "", draggable: false }) : null,
+        h("div.hero-info",
+          h("div.hero-name", h("i.state-dot", { class: state ?? "" }), h("h2", name), h("button.icon-btn", { type: "button", title: "Rename", "aria-label": "Rename", disabled: !d, html: icon("edit"), onclick: () => rename(sn, name) })),
+          h("p.hero-sub", [modelLabel(model), state === "on" ? "On" : state === "off" ? "Switched off" : state === "offline" ? "Offline" : null].filter(Boolean).join(" · ")),
+          chips,
+        ),
       ),
     );
 
     const main = h("div.detail-main");
     if (detailsError) main.append(h("p.page-error", `Couldn't load the cloud details: ${detailsError}`));
     if (loading && !details) main.append(h("div.detail-loading", spinner()));
-    if (status.length) main.append(section("Status", rows(status)));
-    const connCard = [rows(conn)];
+    const ctx = { page: "camera", route };
+    if (status.length) main.append(section(["pulse", "Status"], rows(status, false, ctx)));
+    const connCard = [rows(conn, false, ctx)];
     if (station) {
       connCard.push(h("button.link-row", { type: "button", onclick: () => go(`/homebase/${enc(station.sn)}`) },
-        h("span.link-ic", { html: icon("base") }),
+        devicePic(station.model) ? h("img.dev-pic.link-pic", { src: devicePic(station.model), alt: "", draggable: false }) : h("span.link-ic", { html: icon("base") }),
         h("span.link-text", h("span", station.name), h("span.muted", "The HomeBase it records to")),
         h("span.chev", { html: icon("right") })));
     }
-    main.append(section("Connection", ...connCard));
-    if (hardware.length) main.append(section("Hardware and firmware", rows(hardware)));
-    if (readings.length) main.append(section("Readings and settings", rows(readings)));
-    if (details) main.append(section("All info", allInfo(f.rest())));
-    main.append(h("p.fine", "Only the name can be changed here; everything else shows what the camera, the HomeBase and the eufy cloud report."));
+    main.append(section(["link", "Connection"], ...connCard));
+    if (hardware.length) main.append(section(["chip", "Hardware and firmware"], rows(hardware, false, ctx)));
+    if (settings?.length) main.append(section(["settings", "Settings"], ...settings.map(settingBlock)));
+    if (readings.length) main.append(section(["stats", "Readings and settings"], rows(readings, false, ctx)));
+    if (details) main.append(section(["list", "All info"], allInfo(f.rest(), !!el.querySelector("details.allinfo")?.open)));
+    main.append(h("p.fine", settings?.length
+      ? "The name and the settings above can be changed here; everything else shows what the camera, the HomeBase and the eufy cloud report."
+      : "Only the name can be changed here; everything else shows what the camera, the HomeBase and the eufy cloud report."));
 
     el.replaceChildren(pageHead("Camera", () => load(true)), h("div.detail-grid", h("div.detail-side", hero), main));
   }
 
   const unsub = subscribe((kind, which) => {
-    if (kind === "devices" || (kind === "picture" && which === sn)) render();
+    if ((kind === "devices" && shownSig() !== renderedSig) || (kind === "picture" && which === sn)) render();
   });
   load();
   return { el, title: "Camera", destroy: unsub };
@@ -281,7 +418,7 @@ export function homeBasePage(sn) {
   async function load(fresh = false) {
     loading = true;
     render();
-    if (fresh) loadDevices({ pictures: false });
+    if (fresh) loadDevices({ pictures: false, fresh: true });
     try {
       details = await api(`/api/devices/${enc(sn)}/details${fresh ? "?fresh=1" : ""}`);
       detailsError = null;
@@ -292,7 +429,12 @@ export function homeBasePage(sn) {
     render();
   }
 
+  // This HomeBase and what's attached to it: a "devices" notice for anything else needn't rebuild the page.
+  const shownSig = () => JSON.stringify(store.devices.filter((x) => x.sn === sn || x.stationSn === sn));
+  let renderedSig = null;
+
   function render() {
+    renderedSig = shownSig();
     const d = store.bySn.get(sn);
     const name = d?.name ?? details?.name ?? details?.record?.device_name ?? "HomeBase";
     if (!el.closest(".page")?.hidden) document.title = `${name} · eufyX`;
@@ -319,8 +461,7 @@ export function homeBasePage(sn) {
     push(status, "Prompt volume", f.p(1292));
     const cloud = f.p(1182);
     if (cloud) push(status, "Cloud connection", yesNo(cloud, "Connected", "Not connected"));
-    const upd = f.r("needUpdate", "need_update") ?? f.p(1133);
-    if (upd) push(status, "Firmware update", yesNo(upd, "Available", "Up to date"));
+    push(status, "Firmware update", updateText(f.r("needUpdate", "need_update"), f.p(1133)));
     const tz = f.r("time_zone") ?? f.p(1215);
     if (tz) push(status, "Time zone", tz.split("|")[0].split(",")[0]);
     const created = f.r("create_time");
@@ -346,7 +487,7 @@ export function homeBasePage(sn) {
     push(network, "Bluetooth MAC", f.r("bt_mac", "station_conn.bt_mac"));
 
     const hardware = [];
-    push(hardware, "Model", [modelName(model), model].filter(Boolean).join(" · ") || null);
+    push(hardware, "Model", modelLabel(model));
     push(hardware, "Serial number", details?.sn ?? sn);
     push(hardware, "Firmware", firmware);
     const fwT = f.r("main_sw_time");
@@ -369,8 +510,8 @@ export function homeBasePage(sn) {
     const chips = [guard ? `Guard: ${guard}` : null, camCount ? plural(camCount, "camera") : null, firmware ? `Firmware ${firmware}` : null].filter(Boolean);
     const hero = h("div.hero.card.hb-hero",
       h("div.hb-top",
-        h("span.hb-ic", { html: icon("base") }),
-        h("div.hb-name", h("h2", name), h("p.hero-sub", [modelName(model), model].filter(Boolean).join(" · ") || "HomeBase")),
+        devicePic(model) ? h("img.dev-pic.hb-pic", { src: devicePic(model), alt: "", draggable: false }) : h("span.hb-ic", { html: icon("base") }),
+        h("div.hb-name", h("h2", name), h("p.hero-sub", modelLabel(model) || "HomeBase")),
         routeChip,
       ),
       h("div.hb-state", { class: online ? "on" : "off" }, h("i"), h("span", !d ? "—" : online ? (route === "local" ? "Online · on your home network" : "Online") : "Offline")),
@@ -385,7 +526,10 @@ export function homeBasePage(sn) {
       const p = x.properties ?? {};
       const sub = [x.model, typeof p.battery === "number" && !isWired(x) ? `${p.battery}%` : null, cam && typeof p.wifiRssi === "number" && p.wifiRssi > -100 ? `${p.wifiRssi} dBm` : null, st === "off" ? "switched off" : st === "offline" ? "offline" : null].filter(Boolean).join(" · ");
       const pc = cam ? store.pictures.get(x.sn) : null;
-      const thumb = pc ? h("span.att-thumb", h("img", { src: pc.url, alt: "", class: pc.dual ? "dual" : "", draggable: false })) : h("span.att-ic", { html: icon(cam ? "cams" : isLock(x) ? "lock" : "base") });
+      const dp = pc ? null : devicePic(x.model);
+      const thumb = pc ? h("span.att-thumb", h("img", { src: pc.url, alt: "", class: pc.dual ? "dual" : "", draggable: false }))
+        : dp ? h("span.att-pic", h("img.dev-pic", { src: dp, alt: "", draggable: false }))
+        : h("span.att-ic", { html: icon(cam ? "cams" : isLock(x) ? "lock" : "base") });
       const kids = [thumb, h("span.att-text", h("span.att-name", cam ? h("i.state-dot", { class: st }) : null, x.name), h("span.muted", sub))];
       if (cam) kids.push(h("span.chev", { html: icon("right") }));
       devList.append(cam
@@ -396,17 +540,18 @@ export function homeBasePage(sn) {
     const main = h("div.detail-main");
     if (detailsError) main.append(h("p.page-error", `Couldn't load the cloud details: ${detailsError}`));
     if (loading && !details) main.append(h("div.detail-loading", spinner()));
-    if (status.length) main.append(section("Status", rows(status)));
-    if (network.length) main.append(section("Network", rows(network)));
-    if (hardware.length) main.append(section("Hardware and firmware", rows(hardware)));
-    main.append(section(attached.length ? `Devices on this HomeBase (${attached.length})` : "Devices on this HomeBase", devList));
-    if (details) main.append(section("All info", allInfo(f.rest())));
+    const ctx = { page: "homebase", route };
+    if (status.length) main.append(section(["pulse", "Status"], rows(status, false, ctx)));
+    if (network.length) main.append(section(["network", "Network"], rows(network, false, ctx)));
+    if (hardware.length) main.append(section(["chip", "Hardware and firmware"], rows(hardware, false, ctx)));
+    main.append(section(["cams", attached.length ? `Devices on this HomeBase (${attached.length})` : "Devices on this HomeBase"], devList));
+    if (details) main.append(section(["list", "All info"], allInfo(f.rest(), !!el.querySelector("details.allinfo")?.open)));
     main.append(h("p.fine", "Read-only: this page shows what the eufy cloud and the HomeBase report; it changes nothing."));
 
     el.replaceChildren(pageHead("HomeBase", () => load(true)), h("div.detail-grid", h("div.detail-side", hero), main));
   }
 
-  const unsub = subscribe((kind) => kind === "devices" && render());
+  const unsub = subscribe((kind) => kind === "devices" && shownSig() !== renderedSig && render());
   load();
   return { el, title: "HomeBase", destroy: unsub };
 }

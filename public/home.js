@@ -2,9 +2,9 @@
 // power), then the other devices (HomeBases first). Both groups can be rearranged by dragging; the order is saved
 // in this browser.
 
-import { h, ic, icon, prefs, plural, signalBars, batteryBadge, spinner } from "./util.js";
+import { h, ic, icon, prefs, plural, signalBars, batteryBadge, spinner, toast, devicePic } from "./util.js";
 import {
-  store, subscribe, cameras, otherDevices, camState, canSwitchPower, recordsContinuously, isWired, isHomeBase, isLock, setPower,
+  store, subscribe, cameras, otherDevices, camState, canSwitchPower, recordsContinuously, isWired, isHomeBase, isLock, setPower, setMotion,
 } from "./state.js";
 import { go } from "./router.js";
 
@@ -77,7 +77,7 @@ export function homePage() {
   subscribe((kind, sn) => {
     if (kind === "devices") render();
     else if (kind === "picture") cards.get(sn)?.picture();
-    else if (kind === "power") cards.get(sn)?.update();
+    else if (kind === "power" || kind === "motion") cards.get(sn)?.update();
   });
   render();
 
@@ -137,7 +137,9 @@ function cameraCard(sn) {
   const img = h("img.cam-shot", { alt: "", draggable: false, decoding: "async" });
   const nopic = h("span.cam-nopic", "No picture yet");
   const badge = h("span.cam-badge", { hidden: true });
+  const detOff = h("span.cam-badge.det-off", { hidden: true }, "Detection off");
   const power = powerSwitch(sn);
+  const motion = motionButton(sn);
   const actions = h("div.cam-actions");
   const pic = h(
     "div.cam-pic",
@@ -147,13 +149,13 @@ function cameraCard(sn) {
     nopic,
     h("div.cam-shade-top"),
     h("div.cam-shade-bottom"),
-    h("div.cam-top", badge, h("span.grow"), power.el),
+    h("div.cam-top", badge, detOff, h("span.grow"), power.el),
     actions,
   );
   const dot = h("i.state-dot");
   const name = h("button.cam-name", { type: "button", title: "Camera details" });
   const stats = h("span.cam-stats");
-  const el = h("article.cam-card", { role: "listitem", dataset: { sn } }, pic, h("div.cam-meta", dot, name, stats));
+  const el = h("article.cam-card", { role: "listitem", dataset: { sn } }, pic, h("div.cam-meta", dot, name, motion.el, stats));
 
   const open = () => {
     const d = store.bySn.get(sn);
@@ -208,6 +210,9 @@ function cameraCard(sn) {
     else if (typeof p.battery === "number") kids.push(batteryBadge(p.battery));
     stats.replaceChildren(...kids);
     power.update(d);
+    motion.update(d, on);
+    // Detection switched off (here or in eufy's app): the camera is on but records no events.
+    detOff.hidden = !(on && (store.motionPending.get(sn) ?? d.motion) === false);
     picture();
   }
 
@@ -232,9 +237,8 @@ function cameraCard(sn) {
 
 /**
  * A card's on/off switch over the picture's top-right corner: a small capsule whose knob (with a power glyph) slides
- * right and turns the track flat white when the camera is on. Turning on is one click. Turning off asks first: the
- * click opens a red "Turn off" pill beside the switch, which does it; clicking the switch again (or waiting 4 s)
- * cancels. While it's under way the knob sits at the new side with a spinner; a failure snaps back and says so.
+ * right and turns the track flat white when the camera is on. One click switches it either way. While it's under way
+ * the knob sits at the new side with a spinner; a failure snaps back and says so in a pill beside it.
  */
 function powerSwitch(sn) {
   const pill = h("button.pw-pill", { type: "button", tabindex: "-1" });
@@ -285,19 +289,8 @@ function powerSwitch(sn) {
     if (store.powerPending.has(sn)) return;
     const d = store.bySn.get(sn);
     const on = camState(d) === "on";
-    if (confirming) {
-      confirming = false;
-      clearTimeout(confirmTimer);
-    } else if (on) {
-      confirming = true;
-      clearTimeout(confirmTimer);
-      confirmTimer = setTimeout(() => {
-        confirming = false;
-        setPill();
-      }, 4000);
-    } else send(true);
-    setPill();
-    if (confirming) pill.focus({ preventScroll: true });
+    // One click either way (no "Turn off" question).
+    send(!on);
   });
   pill.addEventListener("click", (e) => {
     e.stopPropagation();
@@ -330,6 +323,49 @@ function powerSwitch(sn) {
   return { el, update };
 }
 
+// ---- the motion-detection switch --------------------------------------------------------------------------
+
+/**
+ * A card's motion-detection switch beside its name: a walking figure, struck through (amber while the camera is on)
+ * when detection is off. One click turns it off or back on, leaving the camera on; a spinner while the HomeBase
+ * answers, the new state shown at once and put back (with a note) if it refuses. Hidden until the camera's setting is
+ * known, and on cameras without one here.
+ */
+function motionButton(sn) {
+  const el = h("button.mdet", { type: "button", hidden: true });
+  el.addEventListener("click", async (e) => {
+    e.stopPropagation();
+    if (store.motionPending.has(sn)) return;
+    const d = store.bySn.get(sn);
+    if (typeof d?.motion !== "boolean") return;
+    const target = !d.motion;
+    try {
+      await setMotion(sn, target);
+      navigator.vibrate?.(15);
+    } catch (err) {
+      toast(`Couldn't turn motion detection ${target ? "on" : "off"}: ${err.message}`);
+    }
+  });
+
+  function update(d, camOn) {
+    const pending = store.motionPending.get(sn);
+    const busy = pending !== undefined;
+    const det = busy ? pending : d.motion;
+    el.hidden = typeof det !== "boolean";
+    if (el.hidden) return;
+    el.disabled = busy;
+    el.classList.toggle("off", !det);
+    el.classList.toggle("warn", !det && camOn);
+    el.setAttribute("aria-pressed", String(det));
+    el.setAttribute("aria-label", `${d.name}: motion detection ${det ? "on" : "off"}`);
+    el.title = busy
+      ? (det ? "Turning motion detection on…" : "Turning motion detection off…")
+      : det ? "Motion detection on: click to turn it off" : "Motion detection off: click to turn it on";
+    el.replaceChildren(busy ? spinner("xs") : ic(det ? "walk" : "walkOff"));
+  }
+  return { el, update };
+}
+
 // ---- other devices ----------------------------------------------------------------------------------------
 
 function deviceTile(sn) {
@@ -339,6 +375,7 @@ function deviceTile(sn) {
   const chev = h("span.dev-chev", { html: icon("right"), hidden: true });
   const el = h("div.dev-tile", { role: "listitem", dataset: { sn } }, iconBox, h("span.dev-text", name, sub), chev);
   let clickable = false;
+  let iconKey = null;
   el.addEventListener("click", () => clickable && go(`/homebase/${encodeURIComponent(sn)}`));
   el.addEventListener("keydown", (e) => {
     if (clickable && (e.key === "Enter" || e.key === " ")) {
@@ -356,7 +393,16 @@ function deviceTile(sn) {
     el.tabIndex = base ? 0 : -1;
     el.setAttribute("role", base ? "link" : "listitem");
     chev.hidden = !base;
-    iconBox.innerHTML = icon(lock ? "lock" : "base");
+    // eufy's product picture when there's one for the model, else the generic icon (redrawn only when that changes).
+    const pic = devicePic(d.model);
+    const key = pic ?? (lock ? "lock" : "base");
+    if (key !== iconKey) {
+      iconKey = key;
+      iconBox.classList.toggle("pic", !!pic);
+      iconBox.replaceChildren();
+      if (pic) iconBox.append(h("img.dev-pic", { src: pic, alt: "", draggable: false }));
+      else iconBox.innerHTML = icon(key);
+    }
     name.textContent = d.name;
     const p = d.properties ?? {};
     const kind = lock ? "Smart lock" : base ? "HomeBase" : d.deviceClass;

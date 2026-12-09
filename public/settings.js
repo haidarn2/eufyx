@@ -1,7 +1,7 @@
 // eufyX web — Settings (notifications, player, account, about) and the desktop notifications themselves: while a
 // page is open, each eufy push that comes in over /ws/events becomes a browser notification, per these settings.
 
-import { h, icon, api, prefs, toast } from "./util.js";
+import { h, ic, icon, api, prefs, toast } from "./util.js";
 import { store, subscribe, cameras } from "./state.js";
 import { CROSSHAIRS, crosshairSvg, crosshairStyle } from "./player.js";
 import { lowLatencySupported } from "./media.js";
@@ -9,10 +9,10 @@ import { go } from "./router.js";
 
 const KINDS = [
   ["person", "People", "person"],
-  ["ring", "Doorbell and alarms", "bell"],
+  ["ring", "Doorbell and alarms", "doorbell"],
   ["vehicle", "Vehicles", "vehicle"],
   ["pet", "Pets", "pet"],
-  ["package", "Packages", "base"],
+  ["package", "Packages", "package"],
   ["motion", "Motion", "motion"],
   ["sound", "Sound", "sound"],
 ];
@@ -82,7 +82,9 @@ export function handlePushEvent(msg) {
   const text = `${name}: ${what}`;
   const atSec = Math.floor((msg.ts ?? now) / 1000);
   const record = e.record_id != null && String(e.record_id) !== "0" ? String(e.record_id) : null;
-  const open = () => sn && go(`/player/${encodeURIComponent(sn)}?at=${atSec}${record ? `&record=${encodeURIComponent(record)}` : ""}`);
+  // The recording's file, when the push names it: played while it is still being written (see lib/underway.mjs).
+  const file = typeof e.file_path === "string" && e.file_path.endsWith(".zxvideo") ? e.file_path : null;
+  const open = () => sn && go(`/player/${encodeURIComponent(sn)}?at=${atSec}${record ? `&record=${encodeURIComponent(record)}` : ""}${file ? `&path=${encodeURIComponent(file)}` : ""}`);
   if (canNotify() && Notification.permission === "granted") {
     try {
       const note = new Notification("Eufy Security", { body: text, tag: `${sn}-${atSec}`, timestamp: msg.ts ?? now });
@@ -110,12 +112,20 @@ function toggleRow(iconName, title, sub, on, onChange, { disabled = false } = {}
     h("span.switch-ui", { "aria-hidden": "true" }),
   );
 }
-const section = (title, ...kids) => h("section.card-section", h("h2.section-cap", title), h("div.card.list-card", ...kids));
+// title: the caption, or [iconName, caption] for one with its icon.
+const section = (title, ...kids) => h("section.card-section", h("h2.section-cap", Array.isArray(title) ? [ic(title[0]), title[1]] : title), h("div.card.list-card", ...kids));
 
 export function settingsPage() {
   const el = h("div.page-inner.settings");
+  // What this page shows from the device list and the event channel: other "devices" notices leave it alone.
+  const shownSig = () => JSON.stringify([cameras().map((c) => [c.sn, c.name]), store.pushUp, store.auth?.email]);
+  let renderedSig = null;
 
   function render() {
+    renderedSig = shownSig();
+    // A new sign-out button reads "Sign out of eufy", so it must take a fresh first click too.
+    clearTimeout(armed);
+    armed = 0;
     const n = notifyPrefs();
     const kids = [h("div.page-head", h("h1.page-title", "Settings"))];
 
@@ -141,11 +151,11 @@ export function settingsPage() {
       }),
     ];
     if (n.enabled) {
-      notifCard.push(h("div.row-actions", h("button.btn", { type: "button", onclick: () => test() }, "Send a test notification")));
+      notifCard.push(h("div.row-actions", h("button.btn", { type: "button", onclick: () => test() }, ic("bell"), "Send a test notification")));
     }
-    kids.push(section("Notifications", ...notifCard));
+    kids.push(section(["bell", "Notifications"], ...notifCard));
     if (n.enabled) {
-      kids.push(section("Notify me about", ...KINDS.map(([k, label, ic]) => toggleRow(ic, label, null, !n.off.includes(k), (on) => {
+      kids.push(section(["filter", "Notify me about"], ...KINDS.map(([k, label, ic]) => toggleRow(ic, label, null, !n.off.includes(k), (on) => {
         const p = notifyPrefs();
         p.off = on ? p.off.filter((x) => x !== k) : [...new Set([...p.off, k])];
         saveNotify(p);
@@ -153,7 +163,7 @@ export function settingsPage() {
       }))));
       const cams = cameras();
       if (cams.length) {
-        kids.push(section("Cameras", ...cams.map((c) => toggleRow("camera", c.name, null, !n.muted.includes(c.sn), (on) => {
+        kids.push(section(["cams", "Cameras"], ...cams.map((c) => toggleRow("cams", c.name, null, !n.muted.includes(c.sn), (on) => {
           const p = notifyPrefs();
           p.muted = on ? p.muted.filter((x) => x !== c.sn) : [...new Set([...p.muted, c.sn])];
           saveNotify(p);
@@ -174,26 +184,26 @@ export function settingsPage() {
         prefs.set("muted", !on);
         render();
       }),
-      h("div.setting-block", h("div.setting-title", h("span.toggle-ic.on", { html: icon("target") }), h("span.toggle-text", h("span.toggle-title", "Aim crosshair"), h("span.toggle-sub", "On the S4's wide lens: drag it onto something and let go to turn the PTZ lens there."))), swatches),
+      h("div.setting-block", h("div.setting-title", h("span.toggle-ic", { html: icon("target") }), h("span.toggle-text", h("span.toggle-title", "Aim crosshair"), h("span.toggle-sub", "On the S4's wide lens: drag it onto something and let go to turn the PTZ lens there."))), swatches),
     ];
     if (lowLatencySupported) {
-      playerCard.push(h("div.setting-block", h("div.setting-title", h("span.toggle-ic.on", { html: icon("live") }), h("span.toggle-text", h("span.toggle-title", "Live mode"), h("span.toggle-sub", "Low latency decodes each frame as it arrives (about 0.1–0.3 s behind). Compatible uses the browser's video player (a few seconds behind, no sound)."))),
+      playerCard.push(h("div.setting-block", h("div.setting-title", h("span.toggle-ic", { html: icon("live") }), h("span.toggle-text", h("span.toggle-title", "Live mode"), h("span.toggle-sub", "Low latency decodes each frame as it arrives (about 0.1–0.3 s behind). Compatible uses the browser's video player (a few seconds behind, no sound)."))),
         h("div.seg", [["low-latency", "Low latency"], ["compatible", "Compatible"]].map(([v, label]) => h("button", { type: "button", class: v === mode ? "on" : "", onclick: () => {
           prefs.set("liveMode", v);
           render();
         } }, label)))));
     }
-    kids.push(section("Live and playback", ...playerCard));
+    kids.push(section(["play", "Live and playback"], ...playerCard));
 
     // Account
-    kids.push(section("Account",
+    kids.push(section(["person", "Account"],
       h("div.info-row", h("span.toggle-ic", { html: icon("mail") }), h("span.toggle-text", h("span.toggle-title", store.auth?.email ?? "Signed in"), h("span.toggle-sub", "Signed in to eufy on the eufyX server"))),
       h("button.danger-row", { type: "button", onclick: signOut, html: `${icon("logout")}<span>Sign out of eufy</span>` }),
     ));
 
     // About
-    kids.push(section("About",
-      h("div.info-row", h("span.toggle-text", h("span.toggle-title", h("span.wordmark", "eufy", h("span.wordmark-x", "X")), " for the web"), h("span.toggle-sub", "A self-hosted replacement for the eufy Security app, running on your own server.")), h("span.muted", "Version 0.1.0")),
+    kids.push(section(["info", "About"],
+      h("div.info-row", h("span.toggle-ic", { html: icon("info") }), h("span.toggle-text", h("span.toggle-title", h("span.wordmark", "eufy", h("span.wordmark-x", "X")), " for the web"), h("span.toggle-sub", "A self-hosted replacement for the eufy Security app, running on your own server.")), h("span.muted", "Version 0.1.0")),
     ));
     el.replaceChildren(...kids);
   }
@@ -234,7 +244,7 @@ export function settingsPage() {
     }
   }
 
-  subscribe((kind) => (kind === "devices" || kind === "push") && el.isConnected && render());
+  subscribe((kind) => (kind === "devices" || kind === "push") && el.isConnected && shownSig() !== renderedSig && render());
   render();
   return { el, title: "Settings", show: render };
 }

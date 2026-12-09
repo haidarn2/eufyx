@@ -48,7 +48,7 @@ for (const a of [...rail.children, ...tabbar.querySelectorAll(".nav-item")]) {
 
 refreshBtn.addEventListener("click", async () => {
   refreshBtn.classList.add("spinning");
-  await loadDevices({ pictures: false });
+  await loadDevices({ pictures: false, fresh: true });
   await Promise.allSettled(store.devices.filter(isCamera).map((d) => loadThumb(d.sn)));
   refreshBtn.classList.remove("spinning");
 });
@@ -99,6 +99,7 @@ function render(r) {
         event: r.params.get("event") ? { id: r.params.get("event"), day: r.params.get("day") } : null,
         at: r.params.get("at") ? Number(r.params.get("at")) : null,
         record: r.params.get("record"),
+        path: r.params.get("path"),
       }, {
         onClose: () => back("/cameras"),
         onEvents: (s, day) => go(`/events?sn=${encodeURIComponent(s)}&day=${day}`),

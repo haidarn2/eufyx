@@ -11,6 +11,9 @@ import { wsUrl, enc } from "./util.js";
 
 export const lowLatencySupported = "VideoDecoder" in window && "EncodedVideoChunk" in window;
 
+/** A live error that retrying won't fix: the camera is switched off. */
+const isCameraOff = (msg) => msg?.name === "CameraDisabledError" || /disabled|switched off/i.test(String(msg?.error ?? ""));
+
 const VIDEO_CODECS = {
   h265: ["hev1.1.6.L153.B0", "hvc1.1.6.L153.B0", "hev1.1.6.L153.90", "hev1.2.4.L153.B0"],
   h264: ["avc1.640033", "avc1.4d0033", "avc1.42e033"],
@@ -91,7 +94,8 @@ export class FramePlayer {
 
   /**
    * `playback: {t, speed, audio}` streams the HomeBase's 24/7 recording from unix second `t` instead of live; then
-   * seek() / setSpeed() / setAudio() / pause() / resume() steer it without reconnecting.
+   * seek() / setSpeed() / setAudio() / pause() / resume() steer it without reconnecting. `playback: {underway: {at,
+   * path}}` streams the recording still being written around unix second `at` (pause / resume only).
    */
   start(sn, { playback = null, keepRetries = false } = {}) {
     const retries = this.retries;
@@ -110,13 +114,18 @@ export class FramePlayer {
     this.jitter = 150; // current allowance, ms
     this.needKey = true;
     this.pendingMedia = null;
+    this.configJob = null;
+    this.liveError = null;
     this.firstShown = false;
     this.resetStats();
     this.audioInfo = null;
     this.setPhase("connecting");
     if (!muted && keepRetries) this.setMuted(false);
 
-    const path = playback
+    const uw = playback?.underway;
+    const path = uw
+      ? `/ws/underway?sn=${enc(sn)}&at=${Math.floor(uw.at)}${uw.path ? `&path=${enc(uw.path)}` : ""}`
+      : playback
       ? `/ws/playback?sn=${enc(sn)}&t=${Math.floor(playback.t)}&speed=${playback.speed ?? 1}&audio=${playback.audio ? 1 : 0}`
       : `/ws/live?mode=frames&sn=${enc(sn)}&lens=${enc(this.liveLens ?? "both")}`;
     const ws = (this.ws = new WebSocket(wsUrl(path)));
@@ -133,6 +142,7 @@ export class FramePlayer {
     ws.onclose = () => {
       if (this.ws !== ws || this.failed) return;
       if (!this.playback && this.reconnect(sn)) return;
+      if (this.liveError) return this.fail(this.liveError); // retries used up: say why
       if (this.phase !== "ended") {
         const why = !this.firstShown ? "Couldn't connect to the camera." : this.playback ? (this.ended ? null : "Playback stopped.") : "The live stream keeps dropping.";
         this.setPhase("ended", why);
@@ -149,15 +159,23 @@ export class FramePlayer {
   async onControl(msg) {
     if (msg.type === "config") {
       if (!msg.width || !msg.height) return; // geometry not stated yet; the next announcement will
+      const ws = this.ws;
+      if (this.configJob) {
+        // Another announcement while the browser still answers the last one: wait for that decoder (starting over
+        // would drop the keyframe kept meanwhile), then treat this one as a change to it.
+        await this.configJob;
+        if (this.ws !== ws || this.failed) return;
+      }
       if (msg.codec !== this.codec || !this.decoder || this.decoder.state === "closed") {
         this.codec = msg.codec;
         // The server sends the first keyframe right behind this: keep what arrives while the browser answers
         // (dropping it cost a whole GOP, ~2 s, before the first picture; and a held seek showed nothing).
-        const ws = this.ws;
         this.pendingMedia = [];
-        const cfg = await pickDecoderConfig(msg.codec);
+        const job = (this.configJob = pickDecoderConfig(msg.codec));
+        const cfg = await job;
         if (this.ws !== ws) return; // stopped or restarted meanwhile
-        const pending = this.pendingMedia;
+        if (this.configJob === job) this.configJob = null;
+        const pending = this.pendingMedia ?? [];
         this.pendingMedia = null;
         if (!cfg) return this.fail(`This browser can't decode ${msg.codec} with WebCodecs.`);
         this.decoderConfig = cfg;
@@ -177,7 +195,15 @@ export class FramePlayer {
       this.serverStartupMs = msg.startupMs;
     } else if (msg.type === "error") {
       if (this.onError?.(msg)) return;
-      this.fail(`${msg.error}${msg.stage ? ` (${msg.stage})` : ""}`);
+      const why = `${msg.error}${msg.stage ? ` (${msg.stage})` : ""}`;
+      // Live: a start that failed or a stream that broke gets the same bounded retries as a drop (the close below
+      // reconnects). A camera that's switched off won't come back by retrying.
+      if (!this.playback && !isCameraOff(msg)) {
+        this.liveError = why;
+        this.ws?.close();
+        return;
+      }
+      this.fail(why);
     } else if (msg.type === "flush") {
       // A seek: drop decoded and in-flight frames of the old position; the next frame is a keyframe.
       for (const f of this.queue) f.close();
@@ -577,8 +603,13 @@ export class LivePlayer {
     this.onState?.();
   }
 
-  start(sn, lens = "both") {
+  start(sn, lens = "both", { keepRetries = false } = {}) {
+    const retries = this.retries;
     this.stop();
+    this.retries = keepRetries ? retries : [];
+    this.sn = sn;
+    this.lens = lens;
+    this.liveError = null;
     this.t0 = performance.now();
     this.queue = [];
     this.sb = null;
@@ -603,7 +634,10 @@ export class LivePlayer {
       this.pump();
     };
     ws.onclose = () => {
-      if (this.ws === ws && !this.failed) this.setPhase("ended", this.firstFrame ? "The stream ended." : "Couldn't connect to the camera.");
+      if (this.ws !== ws || this.failed) return;
+      if (this.reconnect()) return;
+      if (this.liveError) return this.fail(this.liveError); // retries used up: say why
+      this.setPhase("ended", this.firstFrame ? "The stream ended." : "Couldn't connect to the camera.");
     };
 
     this.onPlaying = () => {
@@ -623,10 +657,29 @@ export class LivePlayer {
       this.setupMse(msg.codecs);
     } else if (msg.type === "error") {
       if (this.onError?.(msg)) return;
-      this.fail(`${msg.error}${msg.stage ? ` (${msg.stage})` : ""}`);
+      const why = `${msg.error}${msg.stage ? ` (${msg.stage})` : ""}`;
+      if (isCameraOff(msg)) return this.fail(why);
+      // Anything else gets the bounded retries (the close below reconnects), as in the low-latency player.
+      this.liveError = why;
+      this.ws?.close();
     } else if (msg.type === "ended") {
       this.setPhase("ended", "The stream ended.");
     }
+  }
+
+  /** The stream dropped or failed: start it again, a few times a minute at most, backing off (as FramePlayer does). */
+  reconnect() {
+    const now = Date.now();
+    this.retries = (this.retries ?? []).filter((t) => now - t < 60_000);
+    if (this.retries.length >= 5) return false;
+    this.retries.push(now);
+    const ws = this.ws;
+    this.setPhase("connecting", "Reconnecting…");
+    clearTimeout(this.retryTimer);
+    this.retryTimer = setTimeout(() => {
+      if (this.ws === ws) this.start(this.sn, this.lens, { keepRetries: true });
+    }, 800 * 2 ** Math.min(3, this.retries.length - 1));
+    return true;
   }
 
   setupMse(codecs) {
@@ -746,6 +799,7 @@ export class LivePlayer {
   stop() {
     this.failed = false;
     clearTimeout(this.startTimer);
+    clearTimeout(this.retryTimer);
     if (this.ws) {
       const ws = this.ws;
       this.ws = null;

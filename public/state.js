@@ -15,6 +15,8 @@ export const store = {
   noPicture: new Set(),
   /** sn → true while a power switch is under way (the state being asked for). */
   powerPending: new Map(),
+  /** sn → true/false while a motion-detection switch is under way (the state being asked for). */
+  motionPending: new Map(),
   auth: null,
   pushUp: null,
 };
@@ -102,13 +104,14 @@ async function probeContinuous() {
 // ---- loading -------------------------------------------------------------------------------------------
 
 let loadJob = null;
-export function loadDevices({ pictures = true } = {}) {
+/** `fresh`: past the server's minute-old list (the user's refresh, or reading back a change). The poll uses the cache. */
+export function loadDevices({ pictures = true, fresh = false } = {}) {
   if (loadJob) return loadJob;
   store.loading = true;
   notify("devices");
   loadJob = (async () => {
     try {
-      const devices = await api("/api/devices");
+      const devices = await api(`/api/devices${fresh ? "?fresh=1" : ""}`);
       devices.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
       store.devices = devices;
       store.bySn = new Map(devices.map((d) => [d.sn, d]));
@@ -185,7 +188,24 @@ export async function setPower(sn, on) {
     notify("devices");
   }
   // The cloud's copy follows a little later; read it again then.
-  setTimeout(() => loadDevices({ pictures: false }), 6000);
+  setTimeout(() => loadDevices({ pictures: false, fresh: true }), 6000);
+}
+
+/**
+ * Turn a camera's motion detection on or off (the card's walking-figure button): shown at once, put back if the
+ * HomeBase refuses. Notifies "motion" for the card.
+ */
+export async function setMotion(sn, on) {
+  store.motionPending.set(sn, on); // what the card shows meanwhile
+  notify("motion", sn);
+  try {
+    await api(`/api/devices/${enc(sn)}/settings`, { key: "motionDetection", value: on ? 1 : 0 });
+    const d = store.bySn.get(sn);
+    if (d) d.motion = on;
+  } finally {
+    store.motionPending.delete(sn);
+    notify("motion", sn);
+  }
 }
 
 /** The order the user arranged a group in (by dragging), then the given fallback order. */

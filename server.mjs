@@ -8,6 +8,7 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { readFileSync, writeFileSync, existsSync, statSync, createReadStream } from "node:fs";
 import { pipeline } from "node:stream";
+import { inspect } from "node:util";
 import { WebSocketServer } from "ws";
 import {
   EufyMega,
@@ -21,6 +22,7 @@ import { codecsFromInit, allowInBandParameterSets } from "./lib/mp4-codecs.mjs";
 import { videoOnlyInit, videoOnlyFragment } from "./lib/fmp4-video-only.mjs";
 import { Playback } from "./lib/playback.mjs";
 import { streamContinuous, continuousRanges } from "./lib/continuous.mjs";
+import { streamUnderWay } from "./lib/underway.mjs";
 import { installLensHook, applyLens, lensOf, isLensCamera, LENSES } from "./lib/lens.mjs";
 
 const ROOT = import.meta.dirname;
@@ -30,7 +32,6 @@ const ACCOUNT_FILE = path.join(ROOT, ".eufy-account.json"); // just the email, f
 const PTZ_STATE_FILE = path.join(ROOT, ".eufy-ptz-state.json"); // last tracking/linkage values set from here
 const HOST = process.env.HOST || "127.0.0.1";
 const PORT = Number(process.env.PORT || 8080);
-const logger = new ConsoleLogger(process.env.EUFY_LOG || "warn");
 /** A serial for a log line: its model prefix and last two characters (and nothing a request could smuggle in). */
 const maskSn = (sn) => {
   const s = String(sn ?? "").replace(/[^0-9A-Za-z]/g, "");
@@ -38,13 +39,26 @@ const maskSn = (sn) => {
 };
 /** A request path for a log line, serials masked. */
 const maskPath = (p) => String(p).replace(/[0-9A-Za-z]{12,}/g, maskSn);
+/** Any serial (T8 and 14 more) in a log argument, masked. Errors and objects go as their printed form. */
+const scrubLog = (a) => {
+  if (typeof a === "string") return a.replace(/T8[0-9A-Za-z]{14}/g, maskSn);
+  if (a !== null && typeof a === "object") return scrubLog(a instanceof Error ? (a.stack ?? a.message) : inspect(a));
+  return a;
+};
+// Every log line, ours and the SDK's, goes through scrubLog: error text from the cloud or P2P often names the device.
+const rawLogger = new ConsoleLogger(process.env.EUFY_LOG || "warn");
+const logger = Object.fromEntries(
+  ["debug", "info", "warn", "error"].map((level) => [level, (message, ...args) => rawLogger[level](scrubLog(message), ...args.map(scrubLog))]),
+);
+/** The console the libs log to, scrubbed the same way (they log at every level, so not gated by EUFY_LOG). */
+const libLogger = Object.fromEntries(["log", "debug", "info", "warn", "error"].map((level) => [level, (...args) => console[level](...args.map(scrubLog))]));
 // Event recordings played back from the HomeBase, cached as MP4 here (camera footage: keep it local).
-const playback = new Playback(() => requireClient(), path.join(ROOT, ".playback-cache"), console, {
+const playback = new Playback(() => requireClient(), path.join(ROOT, ".playback-cache"), libLogger, {
   stationOf: async (sn) => (await deviceRecord(sn)).stationSn,
 });
 // The S4's live start names its lens (see lib/lens.mjs): without it the camera keeps whichever lens it was last
 // asked for, and every view here expects both.
-installLensHook(console);
+installLensHook(libLogger);
 
 // ---------------------------------------------------------------------------------------------
 // eufy client + login state machine
@@ -103,6 +117,7 @@ function forgetAccount() {
   listCache = null;
   listLoad = null;
   playback.clear();
+  settingsSetHere.clear();
 }
 
 async function startLogin({ email, password, country }, { resume = false } = {}) {
@@ -287,9 +302,10 @@ function paramText(v) {
   return t;
 }
 
-async function listDevices() {
-  const client = requireClient();
-  const list = await client.getDevices();
+async function listDevices({ fresh = false } = {}) {
+  requireClient();
+  // The cached list (a minute at most): every open tab polls this. The page's own refresh asks for a fresh one.
+  const list = await deviceList({ fresh });
   return Promise.all(
     list.map(async (d) => {
       const renamed = nameOverrides.get(d.sn);
@@ -300,6 +316,7 @@ async function listDevices() {
         model: d.model,
         deviceClass: d.deviceClass,
         stationSn: d.stationSn,
+        motion: motionOf(d), // the card's quick motion-detection switch
       };
       try {
         const dev = await device(d.sn);
@@ -406,15 +423,224 @@ async function ptzCalibrate(sn) {
   return { calibrated: reply?.error_info === -503, errorInfo: reply?.error_info ?? null, ms: Date.now() - t0 };
 }
 
+// ---------------------------------------------------------------------------------------------
+// Camera settings: live view resolution, timed snapshots, motion detection
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * A few of the settings eufy's app offers, from its per-model plugin scripts (T8172 = S4, T8160 = eufyCam 3 family,
+ * T8600 = Garage) and the cloud's thing description: the Android app's DeviceSpecs table. A write is one P2P frame
+ * through the SDK's command sink, settled on the HomeBase's answer; then the cloud's copy of the param is updated as
+ * eufy's app does (else the cloud hands the old value back to the camera when it next restarts).
+ */
+const settingsFamily = (model) => {
+  const m = String(model ?? "").trim().toUpperCase();
+  return m.startsWith("T8172") ? "s4" : m.startsWith("T8160") ? "battery" : m.startsWith("T8600") ? "garage" : null;
+};
+
+/** A param's value as a whole number ("1", "60", "true"), or null. */
+function paramNum(v) {
+  if (v == null) return null;
+  const t = String(v).trim().replace(/^"|"$/g, "");
+  if (/^-?\d+(\.\d+)?$/.test(t)) return Math.trunc(Number(t));
+  return t.toLowerCase() === "true" ? 1 : t.toLowerCase() === "false" ? 0 : null;
+}
+const paramOnOff = (v) => {
+  const n = paramNum(v);
+  return n == null ? null : n !== 0 ? 1 : 0;
+};
+
+/** A JSON param: an object already, plain JSON (the station table's copy) or base64 JSON (the cloud's). */
+function paramJson(v) {
+  if (v == null) return null;
+  if (typeof v === "object") return v;
+  let text = String(v).trim();
+  if (!text) return null;
+  if (!text.startsWith("{")) {
+    if (!/^[A-Za-z0-9+/=_-]+$/.test(text)) return null;
+    text = Buffer.from(text, "base64").toString("utf8").trim();
+  }
+  try {
+    const o = JSON.parse(text);
+    return o && typeof o === "object" && !Array.isArray(o) ? o : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 2730's view mode in force: mode_0 when cur_mode is 0, 1, -1 or missing, else mode_1 (the plugin's `_assignLive2730`). */
+const activeMode2730 = (o) => {
+  const m = paramNum(o.cur_mode);
+  return m == null || m === 0 || m === 1 || m === -1 ? "mode_0" : "mode_1";
+};
+const quality2730 = (v) => {
+  const o = paramJson(v);
+  return o ? paramNum(o[activeMode2730(o)]?.quality) : null;
+};
+/** 6453 `{enable, interval}` as the interval in seconds, 0 = off. */
+const snapshotOf = (v) => {
+  const o = paramJson(v);
+  const on = paramNum(o?.enable);
+  if (on == null) return null;
+  return on === 0 ? 0 : (paramNum(o.interval) ?? 1800);
+};
+
+const choices = (...list) => list.map(([value, label, short]) => ({ value, label, short }));
+const LIVE_RES_S4 = choices([0, "Auto", "Auto"], [4, "4K Ultra", "4K"], [3, "2K HD", "2K"], [2, "Full HD (1080p)", "1080p"], [1, "720p", "720p"]);
+const LIVE_RES_BATTERY = choices([5, "Auto", "Auto"], [10, "4K Ultra", "4K"], [8, "High", "High"], [7, "Medium", "Med"], [6, "Low", "Low"]);
+const SNAPSHOT_CHOICES = choices([0, "Off", "Off"], [600, "Every 10 min", "10 min"], [900, "Every 15 min", "15 min"], [1800, "Every 30 min", "30 min"], [3600, "Every hour", "1 h"]);
+const ON_OFF = choices([1, "On", "On"], [0, "Off", "Off"]);
+const base64 = (text) => Buffer.from(text, "utf8").toString("base64");
+
+/**
+ * This model's settings, each with `read(params)` (the value, or null when the camera reports none) and
+ * `plan(value, {channel, params})` → `{cmd, cloud: [[param, text]], table: {param: text}}`: the SDK command, the cloud
+ * upload after it, and what this server shows until the camera or the cloud reports the new value.
+ */
+function cameraSettingSpecs(model) {
+  const fam = settingsFamily(model);
+  const specs = [];
+  if (fam === "s4") {
+    // 1350 / 2730 (multicamSetVideoQuailty) `{quality, mode: -1, primary_view: -1}`; 2730 holds
+    // `{mode_0: {quality}, mode_1: {quality}, cur_mode}`, uploaded with the active mode's quality changed.
+    specs.push({
+      key: "liveResolution", group: "Video", label: "Live view resolution", options: LIVE_RES_S4,
+      read: (p) => quality2730(p.get("2730")),
+      plan: (v, { channel, params }) => {
+        const cmd = { kind: "set-payload", cmd: 2730, payload: { quality: v, mode: -1, primary_view: -1 }, channel, mValue3: 0, form: "auto" };
+        const cur = paramJson(params.get("2730"));
+        if (!cur) return { cmd, cloud: [], table: { 2730: JSON.stringify({ mode_0: { quality: v } }) } };
+        const mode = activeMode2730(cur);
+        const inner = cur[mode] && typeof cur[mode] === "object" ? cur[mode] : {};
+        const text = JSON.stringify({ ...cur, [mode]: { ...inner, quality: v } });
+        return { cmd, cloud: [[2730, base64(text)]], table: { 2730: text } };
+      },
+    });
+    // 1350 / 6453 (APP_CMD_SET_SNAPSHOT, "Smart Snapshot") `{enable, interval (s)}`; off keeps eufy's default 1800.
+    specs.push({
+      key: "snapshot", group: "Recording", label: "Timed snapshots", help: "A still picture on the HomeBase every so often", options: SNAPSHOT_CHOICES,
+      read: (p) => snapshotOf(p.get("6453")),
+      plan: (v, { channel }) => {
+        const payload = { enable: v > 0 ? 1 : 0, interval: v > 0 ? v : 1800 };
+        const text = JSON.stringify(payload);
+        return { cmd: { kind: "set-payload", cmd: 6453, payload, channel, mValue3: 0, form: "auto" }, cloud: [[6453, base64(text)]], table: { 6453: text } };
+      },
+    });
+  }
+  if (fam === "battery") {
+    // 1705 (STREAMING_QUALITY_OTHER) as the direct `[channel][value][account_id]` frame; 0–3 read as their +5 match.
+    specs.push({
+      key: "liveResolution", group: "Video", label: "Live view resolution", options: LIVE_RES_BATTERY,
+      read: (p) => {
+        const n = paramNum(p.get("1705"));
+        return n != null && n >= 0 && n <= 3 ? n + 5 : n;
+      },
+      plan: (v, { channel }) => ({ cmd: { kind: "set-param", param: 1705, value: v, form: "direct-binary", channel }, cloud: [[1705, String(v)]], table: { 1705: String(v) } }),
+    });
+  }
+  if (fam === "s4" || fam === "garage") {
+    // 1700 `{commandType: 6040, data: {status}}` (INDOOR_MOTION_ENABLE).
+    specs.push({
+      key: "motionDetection", group: "Detection", label: "Motion detection", kind: "switch", options: ON_OFF,
+      read: (p) => paramOnOff(p.get("6040")),
+      plan: (v, { channel }) => ({ cmd: { kind: "set-json", param: 6040, data: { status: v }, channel }, cloud: [[6040, String(v)]], table: { 6040: String(v) } }),
+    });
+  } else if (fam === "battery") {
+    // 1011 (CAMERA_PIR) as the direct frame `{enable}`.
+    specs.push({
+      key: "motionDetection", group: "Detection", label: "Motion detection", kind: "switch", options: ON_OFF,
+      read: (p) => paramOnOff(p.get("1011")) ?? paramOnOff(p.get("6040")),
+      plan: (v, { channel }) => ({ cmd: { kind: "set-param", param: 1011, value: v, form: "direct-binary", channel }, cloud: [[1011, String(v)]], table: { 1011: String(v) } }),
+    });
+  }
+  return specs;
+}
+
+/** sn → Map(param id → {value, at}): values set here, shown until the camera or the cloud reports a newer one. */
+const settingsSetHere = new Map();
+
+/** A device's params (id as text → value): the cloud record's, then the camera's live reports, then what was set here. */
+function cameraParams(rec) {
+  const sn = rec.sn;
+  const out = new Map(Object.entries(rec.params ?? {}).map(([id, v]) => [String(id), v]));
+  for (const [id, v] of rawParams.get(`${sn}|live`) ?? []) out.set(id, v);
+  const cloudAt = rec.paramUpdatedAt ?? {};
+  for (const [id, s] of settingsSetHere.get(sn) ?? []) {
+    if ((Number(cloudAt[id]) || 0) * 1000 > s.at) continue;
+    if ((rawChanges.get(sn) ?? []).some((c) => c.source === "live" && String(c.id) === id && c.ts > s.at)) continue;
+    out.set(id, s.value);
+  }
+  return out;
+}
+
+/** Motion detection on (true) / off (false) for a camera's card, or null (unknown, or not offered here). */
+function motionOf(rec) {
+  const spec = cameraSettingSpecs(rec?.model).find((s) => s.key === "motionDetection");
+  const v = spec ? spec.read(cameraParams(rec)) : null;
+  return v == null ? null : v !== 0;
+}
+
+/** The model's settings with their current values; ones the camera reports no value for are left out. */
+async function cameraSettings(sn) {
+  const rec = await deviceRecord(sn);
+  const params = cameraParams(rec);
+  return cameraSettingSpecs(rec.model)
+    .map((s) => ({ key: s.key, group: s.group, label: s.label, kind: s.kind ?? "choice", help: s.help ?? null, options: s.options, value: s.read(params) }))
+    .filter((s) => s.value != null);
+}
+
+/** Set one of them (the user's own choice): the frame, the HomeBase's answer, then the cloud copy in the background. */
+async function setCameraSetting(sn, key, value) {
+  const client = requireClient();
+  const rec = await deviceRecord(sn);
+  const spec = cameraSettingSpecs(rec.model).find((s) => s.key === key);
+  if (!spec) throw httpError(400, "that setting can't be changed on this camera");
+  if (!Number.isInteger(value) || !spec.options.some((o) => o.value === value)) throw httpError(400, `${spec.label}: not one of its choices`);
+  const channel = await deviceChannel(sn);
+  const plan = spec.plan(value, { channel, params: cameraParams(rec) });
+  await client.commandSinkFor(sn).dispatch(plan.cmd);
+  const at = Date.now();
+  let set = settingsSetHere.get(sn);
+  if (!set) settingsSetHere.set(sn, (set = new Map()));
+  for (const [id, v] of Object.entries(plan.table)) set.set(String(id), { value: v, at });
+  logger.info(`[control ${maskSn(sn)}] ${key} set to ${value}`);
+  storeParamsInCloud(client, sn, rec.stationSn ?? sn, key, plan.cloud);
+  return value;
+}
+
+/**
+ * Store device params in eufy's cloud copy, as eufy's app does after a setting write the device accepted: the plugins'
+ * `{path: "v3/app/upload_devs_params", domain: "eufy_security", body: {device_sn, station_sn, params}}`. Only after a
+ * change the user made; one retry 30 s later.
+ */
+function storeParamsInCloud(client, sn, stationSn, what, params) {
+  if (!params.length) return;
+  const body = { device_sn: sn, station_sn: stationSn, params: params.map(([type, value]) => ({ param_type: type, param_value: String(value) })) };
+  const ids = params.map(([type]) => type).join(",");
+  (async () => {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (client !== eufy) return;
+      try {
+        await client.mega.securityAppPost("/v3/app/upload_devs_params", body);
+        logger.info(`[control ${maskSn(sn)}] ${what} stored in the cloud (param ${ids})`);
+        return;
+      } catch (e) {
+        logger.warn(`[control ${maskSn(sn)}] storing ${what} in the cloud failed${attempt === 0 ? ", trying again in 30 s" : " again; the camera has it, the cloud copy may not"}: ${maskPath(errMsg(e))}`);
+        if (attempt === 0) await new Promise((r) => setTimeout(r, 30_000));
+      }
+    }
+  })();
+}
+
 // Device records change rarely (name, channel, station); keep them a minute so a playback start or
 // a seek doesn't wait on a cloud round trip.
 const recordCache = new Map(); // sn → {rec, at}
 let listCache = null; // {list, at, client}
 let listLoad = null; // {job, client}: the cloud list in flight, shared by everyone who asks meanwhile
-/** The account's device records, from the cloud at most once a minute (a list is 1 + one-per-house POSTs). */
-async function deviceList() {
+/** The account's device records, from the cloud at most once a minute (a list is 1 + one-per-house POSTs). `fresh` skips the cache. */
+async function deviceList({ fresh = false } = {}) {
   const client = requireClient();
-  if (listCache?.client === client && Date.now() - listCache.at < 60_000) return listCache.list;
+  if (!fresh && listCache?.client === client && Date.now() - listCache.at < 60_000) return listCache.list;
   if (!listLoad || listLoad.client !== client) {
     const job = client.getDevices().then((list) => {
       if (client === eufy) {
@@ -577,6 +803,11 @@ async function streamLive(ws, sn, { rawInit = false, keepAudio = false, lens = "
 
   const t0 = Date.now();
   let videoTrackId = null; // set when we strip audio (see lib/fmp4-video-only.mjs for why)
+  // Backpressure: a viewer that can't keep up loses fragments up to the next one opening on a keyframe (the ones
+  // between need what's dropped), rather than falling further and further behind.
+  const HIGH = 4 * 1024 * 1024;
+  const LOW = 512 * 1024;
+  let skipping = false;
   for await (const frag of rec) {
     if (closed) break;
     if (frag.init) {
@@ -589,7 +820,9 @@ async function streamLive(ws, sn, { rawInit = false, keepAudio = false, lens = "
       send(ws, { type: "init", codecs, startupMs: Date.now() - t0 });
       ws.send(init);
     }
-    if (frag.data.length) ws.send(videoTrackId === null ? frag.data : videoOnlyFragment(frag.data, videoTrackId));
+    if (!skipping && ws.bufferedAmount > HIGH) skipping = true;
+    else if (skipping && frag.keyframe && ws.bufferedAmount < LOW) skipping = false;
+    if (frag.data.length && !skipping) ws.send(videoTrackId === null ? frag.data : videoOnlyFragment(frag.data, videoTrackId));
   }
   if (!closed) send(ws, { type: "ended" });
 }
@@ -883,7 +1116,7 @@ const server = http.createServer(async (req, res) => {
       broadcast({ type: "auth", auth: publicAuth() }); // other tabs go back to sign-in too
       return json(res, 200, auth);
     }
-    if (p === "/api/devices" && req.method === "GET") return json(res, 200, await listDevices());
+    if (p === "/api/devices" && req.method === "GET") return json(res, 200, await listDevices({ fresh: url.searchParams.get("fresh") === "1" }));
 
     const desc = p.match(/^\/api\/devices\/([A-Za-z0-9_-]+)\/describe$/);
     if (desc && req.method === "GET") {
@@ -907,8 +1140,9 @@ const server = http.createServer(async (req, res) => {
     const detM = p.match(/^\/api\/devices\/([A-Za-z0-9_-]+)\/details$/);
     if (detM && req.method === "GET") {
       const client = requireClient();
-      if (url.searchParams.get("fresh") === "1") recordCache.delete(detM[1]);
-      const rec = await deviceRecord(detM[1]);
+      // Fresh: past both caches (the record would otherwise come from the minute-old list).
+      const rec = url.searchParams.get("fresh") === "1" ? (await deviceList({ fresh: true })).find((d) => d.sn === detM[1]) : await deviceRecord(detM[1]);
+      if (!rec) throw httpError(404, "no such device");
       const insp = await client.inspectDevice(detM[1]).catch(() => null);
       const params = (insp?.params ?? [])
         .filter((x) => !isSecret(x.name ?? "") && !isSecret(x.label ?? ""))
@@ -927,8 +1161,17 @@ const server = http.createServer(async (req, res) => {
       const { on } = await readJson(req);
       if (typeof on !== "boolean") throw httpError(400, "on must be true or false");
       await requireClient().setProperty(powerM[1], "enabled", on);
-      logger.info(`[control ${powerM[1].slice(-4)}] switched ${on ? "on" : "off"}`);
+      logger.info(`[control ${maskSn(powerM[1])}] switched ${on ? "on" : "off"}`);
       return json(res, 200, { ok: true, on });
+    }
+
+    // Camera settings (live view resolution, timed snapshots, motion detection; see cameraSettingSpecs). GET → this
+    // model's, with their values; POST {key, value} → set one, answered once the HomeBase has accepted it.
+    const setM = p.match(/^\/api\/devices\/([A-Za-z0-9_-]+)\/settings$/);
+    if (setM && req.method === "GET") return json(res, 200, { settings: await cameraSettings(setM[1]) });
+    if (setM && req.method === "POST") {
+      const { key, value } = await readJson(req);
+      return json(res, 200, { ok: true, key: String(key ?? ""), value: await setCameraSetting(setM[1], String(key ?? ""), value) });
     }
 
     // Rename a camera: SET_DEVICE_NAME (1217), the SDK's 261-byte body at signCode 8 on the station channel (255);
@@ -948,7 +1191,7 @@ const server = http.createServer(async (req, res) => {
       );
       nameOverrides.set(nameM[1], { name, at: Date.now() });
       recordCache.delete(nameM[1]);
-      logger.info(`[control ${nameM[1].slice(-4)}] renamed`);
+      logger.info(`[control ${maskSn(nameM[1])}] renamed`);
       return json(res, 200, { ok: true, name });
     }
 
@@ -1058,11 +1301,26 @@ const server = http.createServer(async (req, res) => {
 });
 
 // ---------------------------------------------------------------------------------------------
-// WebSockets: /ws/events (broadcast), /ws/live?sn=… (one stream per socket), /ws/playback?sn=&t= (24/7)
+// WebSockets: /ws/events (broadcast), /ws/live?sn=… (one stream per socket), /ws/playback?sn=&t= (24/7),
+// /ws/underway?sn=&at=&path= (a recording still being written)
 // ---------------------------------------------------------------------------------------------
 
 const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
 const eventSockets = new Set();
+// A page that went away without closing (a sleeping laptop, a dropped Wi-Fi) leaves its socket "open", and a live
+// stream behind it: ping every 30 s, and drop a socket that didn't answer the last one.
+setInterval(() => {
+  for (const ws of wss.clients) {
+    if (ws.isAlive === false) {
+      ws.terminate();
+      continue;
+    }
+    ws.isAlive = false;
+    try {
+      ws.ping();
+    } catch {}
+  }
+}, 30_000).unref();
 
 server.on("upgrade", (req, socket, head) => {
   let url;
@@ -1072,13 +1330,15 @@ server.on("upgrade", (req, socket, head) => {
     socket.destroy();
     return;
   }
-  if (!sameOrigin(req) || !["/ws/events", "/ws/live", "/ws/playback"].includes(url.pathname)) {
+  if (!sameOrigin(req) || !["/ws/events", "/ws/live", "/ws/playback", "/ws/underway"].includes(url.pathname)) {
     socket.destroy();
     return;
   }
   wss.handleUpgrade(req, socket, head, (ws) => {
     // (A bad or oversized frame from the page closes its socket; without a listener it's an uncaught exception.)
     ws.on("error", () => {});
+    ws.isAlive = true;
+    ws.on("pong", () => (ws.isAlive = true));
     if (url.pathname === "/ws/events") {
       eventSockets.add(ws);
       ws.on("close", () => eventSockets.delete(ws));
@@ -1087,6 +1347,21 @@ server.on("upgrade", (req, socket, head) => {
       return;
     }
     const sn = url.searchParams.get("sn") ?? "";
+    if (url.pathname === "/ws/underway") {
+      // A notification's recording, still being written (the HomeBase lists it only once it ends): see lib/underway.mjs.
+      const at = Math.floor(Number(url.searchParams.get("at")));
+      const tag = `[under way ${maskSn(sn)}]`;
+      const run = async () => {
+        if (!(at > 1e9 && at < Date.now() / 1000 + 60)) throw new Error("at must be a past unix-second time");
+        await streamUnderWay({ client: requireClient(), playback, sn, path: url.searchParams.get("path"), atSec: at, ws, message: frameMessage, send, log: libLogger, tag });
+      };
+      run().catch((e) => {
+        logger.warn(tag, errMsg(e));
+        send(ws, { type: "error", error: errMsg(e) });
+        ws.close();
+      });
+      return;
+    }
     if (url.pathname === "/ws/playback") {
       const t = Math.floor(Number(url.searchParams.get("t")));
       // The page can send a seek / hold the moment the socket opens, before the stream below is ready to
@@ -1102,7 +1377,7 @@ server.on("upgrade", (req, socket, head) => {
         if (!(t > 1e9 && t < Date.now() / 1000 + 60)) throw new Error("t must be a past unix-second time");
         const rec = await deviceRecord(sn);
         const channel = await deviceChannel(sn);
-        await streamContinuous({ client: requireClient(), rec, channel, beginSec: t, ws, message: frameMessage, send, log: console, speed: Number(url.searchParams.get("speed")) || 1, audio: url.searchParams.get("audio") === "1", takeEarly });
+        await streamContinuous({ client: requireClient(), rec, channel, beginSec: t, ws, message: frameMessage, send, log: libLogger, speed: Number(url.searchParams.get("speed")) || 1, audio: url.searchParams.get("audio") === "1", takeEarly });
       };
       run().catch((e) => {
         logger.warn(`[24/7 ${maskSn(sn)}]`, errMsg(e));
