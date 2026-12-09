@@ -115,6 +115,9 @@ internal class Stations(
     private val connecting = ConcurrentHashMap.newKeySet<P2PSession>()
 
     /** The station's control session, connected and (when the station offers one) holding its level-2 key. */
+    /** The station's control session if it is open and answering, else null. */
+    fun openControlSession(stationSn: String): P2PSession? = control[stationSn]?.takeIf { it.isConnected && it.pathAnswering }
+
     suspend fun controlSession(addr: StationAddr): P2PSession =
         try { openControl(addr) } catch (e: StaleNetwork) { openControl(addr) }
 
@@ -175,7 +178,7 @@ internal class Stations(
         if (spare) pendingSpares += s
         try {
             s.awaitConnected()
-            if (!s.awaitLevel2(10_000)) throw StationKeyUnavailableException("no level-2 key from ${addr.sn}")
+            if (!s.awaitLevel2(10_000)) throw StationKeyUnavailableException("no level-2 key from ${addr.sn.takeLast(4)}")
             noteConnected(addr.sn, s, gen)
         } catch (e: Exception) {
             s.close(if (e is kotlinx.coroutines.CancellationException) "cancelled while connecting (caller went away)" else "media connect failed: ${e.message}")

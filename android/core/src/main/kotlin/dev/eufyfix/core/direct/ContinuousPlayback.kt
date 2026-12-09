@@ -191,6 +191,8 @@ private const val QUEUE_MAX_BYTES = 48L * 1024 * 1024
         private var paused = false
         private var stepOne = false
         private var queue = ArrayList<Item>()
+        /** Bytes in [queue], kept as it changes (summing it per frame and per tick walked the whole queue). */
+        private var queueBytes = 0L
         private var history = ArrayList<Item>()
         private var historyBytes = 0L
         private class Segment(val items: List<Item>, val bytes: Long)
@@ -347,7 +349,7 @@ private const val QUEUE_MAX_BYTES = 48L * 1024 * 1024
             while (k >= 0 && !queue[k].key) k--
             if (k < 0) return null
             val ts = queue[k].ts
-            while (queue.size > k) queue.removeAt(queue.size - 1)
+            while (queue.size > k) queueBytes -= queue.removeAt(queue.size - 1).data.size
             lastQueuedTs = lastQueuedVideoTs()
             return ts
         }
@@ -360,7 +362,7 @@ private const val QUEUE_MAX_BYTES = 48L * 1024 * 1024
             val resume: Long
             if (k >= 0) {
                 resume = queue[k].ts
-                while (queue.size > k) queue.removeAt(queue.size - 1)
+                while (queue.size > k) queueBytes -= queue.removeAt(queue.size - 1).data.size
                 lastQueuedTs = lastQueuedVideoTs()
             } else if (restartAt != null) resume = restartAt!!
             else if (lastQueuedTs > Long.MIN_VALUE) resume = lastQueuedTs + 1
@@ -368,8 +370,9 @@ private const val QUEUE_MAX_BYTES = 48L * 1024 * 1024
             startFeed(resume)
         }
 
-        /** Bytes waiting in the queue (only counted once it's well ahead, where the cap can matter). */
-        private fun queueBytes(): Long { var n = 0L; for (it in queue) n += it.data.size; return n }
+        private fun enqueue(i: Item) { queue += i; queueBytes += i.data.size }
+
+        private fun setQueue(items: ArrayList<Item>) { queue = items; queueBytes = items.sumOf { it.data.size.toLong() } }
 
         private fun throttle() {
             val r = restartAt
@@ -383,7 +386,7 @@ private const val QUEUE_MAX_BYTES = 48L * 1024 * 1024
                 // Far ahead in time, or (fast speeds of 4K footage: minutes ahead) in memory, or paused with a few
                 // seconds queued: pause the HomeBase's feed where it is (nothing is cut; late frames are kept).
                 val a = ahead()
-                if (a > highMs() || (a > lowMs() && queueBytes() > QUEUE_MAX_BYTES) || (paused && a >= USER_PAUSE_AHEAD_MS)) pauseFeed()
+                if (a > highMs() || (a > lowMs() && queueBytes > QUEUE_MAX_BYTES) || (paused && a >= USER_PAUSE_AHEAD_MS)) pauseFeed()
             } else if (!paused && ahead() < lowMs() && now - lastStopAt >= STOP_GAP_MS) {
                 resumeFeed()
             }
@@ -453,8 +456,8 @@ private const val QUEUE_MAX_BYTES = 48L * 1024 * 1024
                                 if (u.keyframe) {
                                     val c = AnnexB.sniffCodec(u.data) ?: lastCodec
                                     lastCodec = c
-                                    queue += Item(ts, true, true, u.data, c, u.width, u.height)
-                                } else queue += Item(ts, true, false, u.data, lastCodec, u.width, u.height)
+                                    enqueue(Item(ts, true, true, u.data, c, u.width, u.height))
+                                } else enqueue(Item(ts, true, false, u.data, lastCodec, u.width, u.height))
                             }
                         }
                     }
@@ -462,7 +465,7 @@ private const val QUEUE_MAX_BYTES = 48L * 1024 * 1024
                     val lv = lastVideoTs
                     if (gate != null || dropAudio || lv == null || raw.size <= 16 || raw[5] != 0.toByte()) return // AAC-LC only
                     statAudio++
-                    queue += Item(lv, false, false, raw.copyOfRange(16, raw.size))
+                    enqueue(Item(lv, false, false, raw.copyOfRange(16, raw.size)))
                 }
                 throttle()
             }
@@ -493,6 +496,7 @@ private const val QUEUE_MAX_BYTES = 48L * 1024 * 1024
                         if (due > now && !stepOne) break
                         if (now - due > 1000) { anchorWall = now; anchorTs = it.ts } // starved: don't burst to catch up
                         queue.removeAt(0)
+                        queueBytes -= it.data.size
                         released++
                         remember(it)
                         lastReleased = it.ts
@@ -572,7 +576,7 @@ private const val QUEUE_MAX_BYTES = 48L * 1024 * 1024
                     playDueAt = 0L
                     history = ArrayList(seg.items.subList(0, sk))
                     historyBytes = history.sumOf { it.data.size.toLong() }
-                    queue = ArrayList(seg.items.subList(sk, seg.items.size))
+                    setQueue(ArrayList(seg.items.subList(sk, seg.items.size)))
                     lastReleased = null
                     // Continue from the HomeBase at the cached footage's last keyframe (seamless): throttle() starts
                     // that feed as soon as what's queued runs below the low-water mark, which is right away.
@@ -584,13 +588,13 @@ private const val QUEUE_MAX_BYTES = 48L * 1024 * 1024
                     log("$tag seek ${java.time.Instant.ofEpochMilli(t)}: from buffer (keyframe ${t - all[k].ts} ms before)")
                     history = ArrayList(all.subList(0, k))
                     historyBytes = history.sumOf { it.data.size.toLong() }
-                    queue = ArrayList(all.subList(k, all.size))
+                    setQueue(ArrayList(all.subList(k, all.size)))
                     lastReleased = null
                     throttle()
                 } else {
                     log("$tag seek ${java.time.Instant.ofEpochMilli(t)}: refeed from the HomeBase")
                     keep(all)
-                    queue = ArrayList(); history = ArrayList(); historyBytes = 0
+                    setQueue(ArrayList()); history = ArrayList(); historyBytes = 0
                     lastReleased = null; lastQueuedTs = Long.MIN_VALUE; lastVideoTs = null
                     startFeed((Math.floorDiv(t, 1000L) - PRE_ROLL_S) * 1000, seek = true)
                 }
@@ -647,7 +651,7 @@ private const val QUEUE_MAX_BYTES = 48L * 1024 * 1024
             synchronized(lock) {
                 halt()
                 // Let go of the footage now (the handle may outlive us).
-                queue = ArrayList(); history = ArrayList(); historyBytes = 0; segments.clear()
+                setQueue(ArrayList()); history = ArrayList(); historyBytes = 0; segments.clear()
             }
             log("$tag stopped after ${(System.currentTimeMillis() - t0) / 1000} s: first frame $firstMs ms, $statVideo video, $statAudio audio, $statDropped dropped, $statFeeds feeds, $statPauses pauses / $statResumes resumes${error?.let { ", ${it.message}" } ?: ""}")
             if (notify) try { sink.onEnd(error) } catch (_: Exception) {}

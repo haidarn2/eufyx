@@ -23,7 +23,7 @@ import dev.eufyfix.core.api.RecordedEvent
 private sealed interface Screen {
     data object Home : Screen
     /** `back`: where closing the player returns (home, or the HomeBase page it was opened from). `at`: start playback there (unix s). */
-    data class Player(val sn: String, val tab: String, val event: RecordedEvent?, val at: Long? = null, val back: Screen = Home, val record: String? = null) : Screen
+    data class Player(val sn: String, val tab: String, val event: RecordedEvent?, val at: Long? = null, val back: Screen = Home, val record: String? = null, val path: String? = null) : Screen
     data class HomeBase(val sn: String) : Screen
     /** A camera's page: everything known about it, and renaming it. */
     data class Camera(val sn: String) : Screen
@@ -39,13 +39,13 @@ class MainActivity : ComponentActivity() {
     private val model: AppModel by viewModels()
 
     /** A notification was tapped: the camera, and the moment (unix seconds) or live. */
-    private class Opened(val sn: String, val at: Long?, val live: Boolean, val record: String?)
+    private class Opened(val sn: String, val at: Long?, val live: Boolean, val record: String?, val path: String?)
     private val opened = mutableStateOf<Opened?>(null)
 
     private fun takeIntent(i: android.content.Intent?) {
         val sn = i?.getStringExtra(EXTRA_SN) ?: return
         val at = i.getLongExtra(EXTRA_AT, 0L).takeIf { it > 0 }
-        opened.value = Opened(sn, at, i.getBooleanExtra(EXTRA_LIVE, false), i.getStringExtra(EXTRA_RECORD))
+        opened.value = Opened(sn, at, i.getBooleanExtra(EXTRA_LIVE, false), i.getStringExtra(EXTRA_RECORD), i.getStringExtra(EXTRA_PATH))
         i.removeExtra(EXTRA_SN)
     }
 
@@ -56,7 +56,7 @@ class MainActivity : ComponentActivity() {
 
     private val notifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         model.settings.notifyEnabled = granted
-        dev.eufyfix.app.push.PushService.sync(this)
+        dev.eufyfix.app.push.Alerts.sync(this)
     }
 
     /** Turn event notifications on (asks for the notification permission first) or off. */
@@ -66,7 +66,7 @@ class MainActivity : ComponentActivity() {
             return
         }
         model.settings.notifyEnabled = on
-        dev.eufyfix.app.push.PushService.sync(this)
+        dev.eufyfix.app.push.Alerts.sync(this)
     }
 
     companion object {
@@ -74,6 +74,7 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_AT = "at"
         const val EXTRA_LIVE = "live"
         const val EXTRA_RECORD = "record"
+        const val EXTRA_PATH = "path"
     }
 
     // Android 17+ only lets an app reach LAN devices (the HomeBase) once the user allows local network access.
@@ -119,7 +120,7 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = androidx.activity.SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
         )
         if (savedInstanceState == null) takeIntent(intent)
-        dev.eufyfix.app.push.PushService.sync(this)
+        dev.eufyfix.app.push.Alerts.sync(this)
         setContent {
             EufyTheme {
                 var screen by remember { mutableStateOf<Screen>(Screen.Home) }
@@ -133,7 +134,7 @@ class MainActivity : ComponentActivity() {
                 }
                 opened.value?.let { o ->
                     opened.value = null
-                    screen = if (o.live) Screen.Player(o.sn, "live", null) else Screen.Player(o.sn, "playback", null, o.at, record = o.record)
+                    screen = if (o.live) Screen.Player(o.sn, "live", null) else Screen.Player(o.sn, "playback", null, o.at, record = o.record, path = o.path)
                 }
                 when (val s = screen) {
                     // Saved state (scroll positions, filters) outlives trips to the player and settings.
@@ -163,7 +164,7 @@ class MainActivity : ComponentActivity() {
                     // open) starts a fresh player, and the old one's work (and its coroutines) ends with it.
                     is Screen.Player -> androidx.compose.runtime.key(s.sn, s.tab, s.event?.id, s.at, s.record) {
                         PlayerScreen(
-                            model, s.sn, s.tab, s.event, at = s.at, record = s.record, onClose = { screen = s.back },
+                            model, s.sn, s.tab, s.event, at = s.at, record = s.record, path = s.path, onClose = { screen = s.back },
                             onEvents = { sn, day ->
                                 model.eventsCamera = sn
                                 model.loadEvents(day)

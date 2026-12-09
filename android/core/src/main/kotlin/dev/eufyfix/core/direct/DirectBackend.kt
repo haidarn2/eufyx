@@ -137,14 +137,14 @@ class DirectBackend(
 
     internal suspend fun info(sn: String): DeviceInfo {
         deviceInfos().firstOrNull { it.sn == sn }?.let { return it }
-        return deviceInfos(refresh = true).firstOrNull { it.sn == sn } ?: throw NoSuchElementException("no device $sn")
+        return deviceInfos(refresh = true).firstOrNull { it.sn == sn } ?: throw NoSuchElementException("no device ${sn.takeLast(4)}")
     }
 
     internal suspend fun stationAddr(sn: String): Stations.StationAddr {
         val st = info(sn).stationSn
-        val s = deviceInfos().firstOrNull { it.sn == st } ?: throw NoSuchElementException("station $st is not in the device list")
-        val did = s.p2pDid ?: throw IllegalStateException("no P2P id for station $st")
-        val admin = info(sn).adminUserId ?: s.adminUserId ?: cloud.session?.userId ?: throw IllegalStateException("no account id for $st")
+        val s = deviceInfos().firstOrNull { it.sn == st } ?: throw NoSuchElementException("station ${st.takeLast(4)} is not in the device list")
+        val did = s.p2pDid ?: throw IllegalStateException("no P2P id for station ${st.takeLast(4)}")
+        val admin = info(sn).adminUserId ?: s.adminUserId ?: cloud.session?.userId ?: throw IllegalStateException("no account id for ${st.takeLast(4)}")
         return Stations.StationAddr(st, did, DeviceMapper.freshestLanIp(s.raw), admin, cloudLookup(st, s.raw))
     }
 
@@ -154,8 +154,8 @@ class DirectBackend(
         val stale get() = System.currentTimeMillis() - at > 12 * 3600_000L
     }
 
-    /** stationSn -> DSK key, loaded from [remoteKeys] at start. */
-    private val dskKeys = java.util.concurrent.ConcurrentHashMap<String, Dsk>().also { m ->
+    /** stationSn -> DSK key, loaded from [remoteKeys] on first use: a Keystore decrypt, kept off the main thread at start. */
+    private val dskKeys by lazy { java.util.concurrent.ConcurrentHashMap<String, Dsk>().also { m ->
         runCatching {
             val o = remoteKeys?.load()?.let { kotlinx.serialization.json.Json.parseToJsonElement(it) as? kotlinx.serialization.json.JsonObject } ?: return@runCatching
             for ((sn, v) in o) {
@@ -163,7 +163,7 @@ class DirectBackend(
                 m[sn] = Dsk(key, v["at"]?.toPlain()?.toString()?.toDoubleOrNull()?.toLong() ?: 0L, v["expires"]?.toPlain()?.toString()?.toDoubleOrNull()?.toLong())
             }
         }
-    }
+    } }
 
     private fun saveDskKeys() {
         val store = remoteKeys ?: return
@@ -185,6 +185,9 @@ class DirectBackend(
         }
     }
     private val dskJobs = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Deferred<String?>>()
+    // When the cloud last said it has no key for a station: asked again only after a minute, so address builds in
+    // between don't each wait for it.
+    private val dskMissAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
     /**
      * How to reach the station from anywhere: its DSK key and the lookup servers its `app_conn` names. Null when
@@ -198,6 +201,7 @@ class DirectBackend(
         if (servers.isEmpty()) return null
         val held = dskKeys[stationSn]?.takeIf { it.usable }
         if (held != null && held.stale) fetchDsk(stationSn, raw)
+        if (held == null && dskMissAt[stationSn]?.let { System.currentTimeMillis() - it < 60_000 } == true) return null
         val key = held?.key
             ?: kotlinx.coroutines.withTimeoutOrNull(3_000) { fetchDsk(stationSn, raw).await() }
             ?: return null
@@ -212,8 +216,9 @@ class DirectBackend(
                     val got = cloud.dskKey(stationSn, raw["category"].str)
                     if (got != null) {
                         dskKeys[stationSn] = Dsk(got.first, System.currentTimeMillis(), got.second)
+                        dskMissAt.remove(stationSn)
                         saveDskKeys()
-                    }
+                    } else dskMissAt[stationSn] = System.currentTimeMillis()
                     log("[remote] ${stationSn.takeLast(4)}: ${if (got != null) "reachable from outside the LAN (DSK key ready)" else "the cloud gave no DSK key: LAN only"}")
                     got?.first
                 } catch (e: Exception) {
@@ -223,12 +228,15 @@ class DirectBackend(
             }
         }!!
 
-    internal suspend fun controlSession(sn: String): P2PSession = stations.controlSession(stationAddr(sn))
+    // An open session is used as it is: building the address first could wait up to 3 s on the cloud for a DSK key
+    // (no key held), on every PTZ step or read.
+    internal suspend fun controlSession(sn: String): P2PSession =
+        stations.openControlSession(info(sn).stationSn) ?: stations.controlSession(stationAddr(sn))
 
     internal suspend fun cameraChannel(sn: String): Int {
         val i = info(sn)
-        if (!i.attached) throw UnsupportedOperationException("$sn is not attached to a HomeBase (only HomeBase cameras are supported)")
-        return i.channel ?: throw IllegalStateException("no channel for $sn")
+        if (!i.attached) throw UnsupportedOperationException("${sn.takeLast(4)} is not attached to a HomeBase (only HomeBase cameras are supported)")
+        return i.channel ?: throw IllegalStateException("no channel for ${sn.takeLast(4)}")
     }
 
     /**
@@ -332,7 +340,7 @@ class DirectBackend(
         handle.job = scope.launch {
             try {
                 val i = info(sn)
-                if (i.device.kind != DeviceKind.CAMERA) throw UnsupportedOperationException("$sn is not a camera")
+                if (i.device.kind != DeviceKind.CAMERA) throw UnsupportedOperationException("${sn.takeLast(4)} is not a camera")
                 if (i.device.props["enabled"] == false) throw IllegalStateException("the camera is switched off")
                 val channel = cameraChannel(sn)
                 val t0 = System.currentTimeMillis()
@@ -375,6 +383,9 @@ class DirectBackend(
 
     override fun eventPlayback(sn: String, eventId: String, sink: MediaSink): StreamHandle =
         EventPlayback.open(this, scope, sn, eventId, sink, log)
+
+    override fun recordingUnderWay(sn: String, path: String?, atSec: Long, sink: MediaSink): StreamHandle =
+        EventPlayback.openUnderWay(this, scope, sn, path, atSec, sink, log)
 
     override suspend fun continuousRanges(sn: String, fromSec: Long, toSec: Long): List<Range> =
         io { ContinuousPlayback.ranges(this, sn, fromSec, toSec) }

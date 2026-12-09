@@ -34,11 +34,16 @@ data class PushEvent(
     val recordId: String? = null,
     /** The camera's name as eufy sent it. */
     val deviceName: String? = null,
+    /** The recording's file on the station (`/zx/…/CameraNN/…/<start>.zxvideo`), when the push carries it. */
+    val filePath: String? = null,
 )
 
+/** One push as Google delivered it: eufy's key/value pairs, Google's id for it, and when it was sent (ms). */
+class PushMessage(val appData: Map<String, String>, val messageId: String?, val sentMs: Long?)
+
 object PushEvents {
-    /** Parse an MCS data message into an event; null when it isn't one of eufy's event pushes. */
-    fun parse(m: McsData): PushEvent? {
+    /** Parse a push into an event; null when it isn't one of eufy's event pushes. */
+    fun parse(m: PushMessage): PushEvent? {
         val levels = ArrayList<JsonObject>()
         val top = LinkedHashMap<String, JsonElement>()
         for ((k, v) in m.appData) {
@@ -77,11 +82,12 @@ object PushEvents {
             personName = deepest("nick_name") ?: deepest("person_name") ?: deepest("face_name"),
             recordId = p["record_id"]?.let { (it as? JsonPrimitive)?.content }?.takeIf { it.isNotBlank() && it != "0" },
             deviceName = p["name"].str?.takeIf { it.isNotBlank() },
+            filePath = deepest("file_path")?.takeIf { it.endsWith(".zxvideo") },
         )
     }
 
     /** The message as text for the log: the innermost payload, picture URLs cut at their query, long values trimmed. */
-    fun describe(m: McsData): String {
+    fun describe(m: PushMessage): String {
         val parts = ArrayList<String>()
         for ((k, v) in m.appData) {
             val text = if (k == "payload") decodePayload(v)?.toString() ?: v else v

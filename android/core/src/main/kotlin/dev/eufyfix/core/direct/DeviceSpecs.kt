@@ -4,6 +4,7 @@ import dev.eufyfix.core.api.CameraSetting
 import dev.eufyfix.core.api.CameraSetting.Kind
 import dev.eufyfix.core.api.Snooze
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 
 /**
  * Which camera settings each model offers and how each one is written: pure tables, unit-tested (DeviceSpecsTest).
@@ -36,7 +37,7 @@ internal object DeviceSpecs {
     class Plan(val wires: List<Wire>, val cloud: List<EufyCloud.CloudParam>, val table: Map<Int, String>)
 
     /** What a write needs to know besides the value. */
-    class Ctx(val model: String, val channel: Int, val nowSec: Long)
+    class Ctx(val model: String, val channel: Int, val nowSec: Long, val params: Map<Int, String> = emptyMap())
 
     class Spec(
         val key: String,
@@ -84,6 +85,9 @@ internal object DeviceSpecs {
     const val LED = 1045 // SET_LED_STATUS {ledStatus}
     const val NOTIFY_ALL = 6027 // INDOOR_NOTIFY_ALL
     const val SNOOZE = 1271
+    const val LIVE_QUALITY_S4 = 2730 // APP_CMD_MULTICAM_SET_VIDEO_QUAILTY: 1350 {quality, mode: -1, primary_view: -1}
+    const val LIVE_QUALITY_OTHER = 1705 // STREAMING_QUALITY_OTHER (T8160): direct {quality}
+    const val SNAPSHOT = 6453 // APP_CMD_SET_SNAPSHOT ("Smart Snapshot"): 1350 {enable, interval (s)}
 
     private val SENSITIVITY = opt(1 to "1 (lowest)", 2 to "2", 3 to "3", 4 to "4 (default)", 5 to "5", 6 to "6", 7 to "7 (highest)")
     private val CLIP_LENGTHS = opt(10 to "10 s", 20 to "20 s", 30 to "30 s", 45 to "45 s", 60 to "1 min", 90 to "1.5 min", 120 to "2 min", 180 to "3 min")
@@ -93,6 +97,76 @@ internal object DeviceSpecs {
     /** 6027 bits (plugin NotificationAiSwitchParser6027): the S4's per-type notification switches. */
     private val NOTIFY_TYPES_S4 = opt(2 to "Person", 512 to "Vehicle", 4 to "Pet", 1 to "Other motion", 16 to "Sound", 65536 to "Face")
     private const val NOTIFY_MASK = 524287 // the plugin clears a bit with `a &= 524287 ^ bit`
+
+    /**
+     * Live view resolution, S4 (LiveStreamingResolutionParser v6). The options and their wire values are eufy's own
+     * thing description (`get_things_list`, `live_streaming_resolution`). 2730 holds base64 JSON
+     * `{mode_0: {quality}, mode_1: {quality}, cur_mode}`: the active view mode's quality is mode_0's when cur_mode is
+     * 0, 1 or -1, else mode_1's (`_assignLive2730`); the write changes only that one and keeps the rest.
+     */
+    private fun liveResolutionS4() = Spec(
+        "liveResolution", "Video", "Live view resolution", Kind.CHOICE,
+        opt(0 to "Auto", 4 to "4K Ultra", 3 to "2K HD", 2 to "Full HD (1080p)", 1 to "720p"),
+        read = { m -> quality2730(m[LIVE_QUALITY_S4]) },
+        plan = { c, v ->
+            val wire = Wire.Payload(LIVE_QUALITY_S4, linkedMapOf("quality" to v, "mode" to -1, "primary_view" to -1), c.channel)
+            val cur = jsonParam(c.params[LIVE_QUALITY_S4])
+            if (cur == null) Plan(listOf(wire), emptyList(), emptyMap())
+            else {
+                // The stored JSON with the active mode's quality changed (as the plugin uploads it).
+                val mode = activeMode2730(cur)
+                val inner = (cur[mode] as? JsonObject) ?: JsonObject(emptyMap())
+                val text = JsonObject(cur + (mode to JsonObject(inner + ("quality" to JsonPrimitive(v))))).toString()
+                val b64 = java.util.Base64.getEncoder().encodeToString(text.toByteArray())
+                Plan(listOf(wire), listOf(cp(LIVE_QUALITY_S4, b64)), mapOf(LIVE_QUALITY_S4 to text))
+            }
+        },
+    )
+
+    /** Live view resolution, battery cameras (v16): 1705, eufy's values 5 Auto, 6 Low, 7 Medium, 8 High, 10 4K. */
+    private fun liveResolution1705() = Spec(
+        "liveResolution", "Video", "Live view resolution", Kind.CHOICE,
+        opt(5 to "Auto", 10 to "4K Ultra", 8 to "High", 7 to "Medium", 6 to "Low"),
+        // 0–3 are the same steps without high compression (the plugin shows them as Auto); read as their match.
+        read = { m -> num(m[LIVE_QUALITY_OTHER])?.let { if (it in 0..3) it + 5 else it } },
+        plan = { c, v -> plan(Wire.Direct(LIVE_QUALITY_OTHER, v, c.channel), listOf(cp(LIVE_QUALITY_OTHER, v)), LIVE_QUALITY_OTHER to "$v") },
+    )
+
+    /**
+     * "Smart Snapshot" (CameraSnapshotSettingParser): a still every N seconds, stored on the HomeBase. 6453 is JSON
+     * (base64 in the cloud) `{enable, interval}`; eufy's default is `{enable: 0, interval: 1800}`.
+     */
+    private fun snapshot() = Spec(
+        "snapshot", "Recording", "Timed snapshots", Kind.CHOICE,
+        opt(0 to "Off", 600 to "Every 10 min", 900 to "Every 15 min", 1800 to "Every 30 min", 3600 to "Every hour"),
+        help = "A still picture on the HomeBase every so often",
+        read = { m -> snapshotOf(m[SNAPSHOT]) },
+        plan = { c, v ->
+            val json = jsonString(linkedMapOf("enable" to if (v > 0) 1 else 0, "interval" to if (v > 0) v else 1800))
+            val b64 = java.util.Base64.getEncoder().encodeToString(json.toByteArray())
+            plan(Wire.Payload(SNAPSHOT, linkedMapOf("enable" to if (v > 0) 1 else 0, "interval" to if (v > 0) v else 1800), c.channel), listOf(cp(SNAPSHOT, b64)), SNAPSHOT to json)
+        },
+    )
+
+    /** A JSON param that may be base64 (the cloud's copy) or plain (the station table's). */
+    private fun jsonParam(v: String?): JsonObject? {
+        val t = v?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val text = if (t.startsWith("{")) t else runCatching { String(base64Lenient(t), Charsets.UTF_8).replace(" ", "") }.getOrNull() ?: return null
+        return parseJsonOrNull(text.trim()) as? JsonObject
+    }
+
+    fun snapshotOf(v: String?): Int? {
+        val o = jsonParam(v) ?: return null
+        val on = o["enable"].long ?: return null
+        return if (on == 0L) 0 else (o["interval"].long ?: 1800L).toInt()
+    }
+
+    private fun activeMode2730(o: JsonObject) = when (o["cur_mode"].long) { 0L, 1L, -1L, null -> "mode_0"; else -> "mode_1" }
+
+    fun quality2730(v: String?): Int? {
+        val o = jsonParam(v) ?: return null
+        return (o[activeMode2730(o)] as? JsonObject)?.get("quality").long?.toInt()
+    }
 
     private fun motion6040() = Spec(
         "motionDetection", "Detection", "Motion detection", Kind.SWITCH, help = "Detect and record motion",
@@ -195,10 +269,10 @@ internal object DeviceSpecs {
     )
 
     val S4_SPECS: List<Spec> by lazy {
-        listOf(motion6040(), sensitivity1210(alsoSolo = true), detectionTypes(), clipLength(), retrigger(), endClipEarly(), preRecord(), audioRecording(), continuous(), statusLed(), notifyTypesS4())
+        listOf(motion6040(), sensitivity1210(alsoSolo = true), detectionTypes(), clipLength(), retrigger(), endClipEarly(), preRecord(), audioRecording(), continuous(), snapshot(), liveResolutionS4(), statusLed(), notifyTypesS4())
     }
     val BATTERY_SPECS: List<Spec> by lazy {
-        listOf(motion1011(), sensitivity1210(alsoSolo = false), detectionTypes(), clipLength(), retrigger(), endClipEarly(), preRecord(), audioRecording(), statusLed())
+        listOf(motion1011(), sensitivity1210(alsoSolo = false), detectionTypes(), clipLength(), retrigger(), endClipEarly(), preRecord(), audioRecording(), liveResolution1705(), statusLed())
     }
     val GARAGE_SPECS: List<Spec> by lazy {
         listOf(motion6040(), sensitivity1276(), detectionTypes(), clipLength(), retrigger(), endClipEarly(), audioRecording(), statusLed(), notifyGarage())

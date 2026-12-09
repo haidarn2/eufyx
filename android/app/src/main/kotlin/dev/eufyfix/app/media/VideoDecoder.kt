@@ -25,6 +25,9 @@ import java.util.ArrayDeque
  */
 class VideoDecoder(
     private val listener: Listener,
+    /** One of several at once (the grid): set up for the picture's own size at normal priority, so four fit in what
+     *  the phone's hardware decoders can run together (each reserving room for 2688x3040 in realtime did not). */
+    private val compact: Boolean = false,
 ) {
     interface Listener {
         /** The decoded picture size (after crop) changed. Called on the decoder thread. */
@@ -61,6 +64,8 @@ class VideoDecoder(
     private var needKey = true
     private var generation = 0 // bumps on every rebuild; stale callbacks are ignored
     private var flushes = 0 // bumps on every flush; output buffers held for later release are dropped
+    private val failed = mutableSetOf<String>() // decoders that couldn't be set up or broke for good: tried last
+    private var codecErrors = 0 // codec failures since the last picture shown
 
     @Volatile var framesIn = 0L; private set
     @Volatile var framesOut = 0L; private set
@@ -74,7 +79,11 @@ class VideoDecoder(
             if (s == null) {
                 releaseCodec()
                 needKey = true
-            } else if (codec != null) {
+            } else if (codec == null) {
+                // A keyframe came before the view had its surface: set up from it now, rather than at the next one
+                // (up to 2 s later). Its frames are still queued.
+                lastKey?.let { (type, w, h, data) -> maybeReconfigure(type, true, w, h, data); feed() }
+            } else {
                 try {
                     codec?.setOutputSurface(s)
                 } catch (e: Exception) {
@@ -168,8 +177,13 @@ class VideoDecoder(
 
     // ---- decoder thread ------------------------------------------------------------------------
 
+    /** The last keyframe seen (decoder thread): what a codec is set up from when the surface comes after it. */
+    private var lastKey: KeyInfo? = null
+    private data class KeyInfo(val type: VideoCodec, val w: Int, val h: Int, val data: ByteArray)
+
     private fun maybeReconfigure(type: VideoCodec, keyframe: Boolean, w: Int, h: Int, data: ByteArray) {
         if (!keyframe) return
+        lastKey = KeyInfo(type, w, h, data)
         val s = surface ?: return
         // The S4's recordings switch size often (960x1080, 1920x2160, 2688x3040, 1920x1080…). With adaptive
         // playback the codec takes a new size from the keyframe's own parameter sets, so only a codec change or
@@ -179,38 +193,70 @@ class VideoDecoder(
         val changed = codec == null || type.mime != mime || nw > maxW || nh > maxH
         if (!changed) { width = nw; height = nh; return }
         releaseCodec()
-        mime = type.mime
         width = nw
         height = nh
-        val adaptive = pickAdaptive(type.mime, maxOf(nw, ADAPTIVE_W), maxOf(nh, ADAPTIVE_H))
-        maxW = adaptive?.second ?: nw
-        maxH = adaptive?.third ?: nh
-        val format = MediaFormat.createVideoFormat(type.mime, width, height).apply {
-            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(2 * 1024 * 1024, data.size * 2))
-            setInteger(MediaFormat.KEY_PRIORITY, 0) // realtime
-            if (Build.VERSION.SDK_INT >= 30) setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-            if (adaptive != null) {
-                setInteger(MediaFormat.KEY_MAX_WIDTH, maxW)
-                setInteger(MediaFormat.KEY_MAX_HEIGHT, maxH)
+        val roomW = if (compact) nw else maxOf(nw, ADAPTIVE_W)
+        val roomH = if (compact) nh else maxOf(nh, ADAPTIVE_H)
+        // Each decoder that takes the picture in turn (hardware first; one that failed here before, last): a
+        // decoder the phone has no room for right now (several streams at once) is not the end of this one.
+        val tries = candidates(type.mime, roomW, roomH, nw, nh).sortedBy { it.first in failed }
+        var last: Exception? = null
+        for ((name, adaptive) in tries.ifEmpty { listOf<Pair<String?, Boolean>>(null to false) }) {
+            var c: MediaCodec? = null
+            try {
+                val w = if (adaptive) roomW else nw
+                val h = if (adaptive) roomH else nh
+                val format = MediaFormat.createVideoFormat(type.mime, width, height).apply {
+                    setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(2 * 1024 * 1024, data.size * 2))
+                    setInteger(MediaFormat.KEY_PRIORITY, if (compact) 1 else 0) // 0 = realtime
+                    if (Build.VERSION.SDK_INT >= 30) setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                    if (adaptive) {
+                        setInteger(MediaFormat.KEY_MAX_WIDTH, w)
+                        setInteger(MediaFormat.KEY_MAX_HEIGHT, h)
+                    }
+                    for ((i, csd) in ParameterSets.csd(type, data).withIndex()) setByteBuffer("csd-$i", ByteBuffer.wrap(csd))
+                }
+                c = if (name != null) MediaCodec.createByCodecName(name) else MediaCodec.createDecoderByType(type.mime)
+                val gen = ++generation
+                c.setCallback(Callbacks(gen), handler)
+                c.configure(format, s, null, 0)
+                c.start()
+                codec = c
+                codecName = c.name
+                mime = type.mime
+                maxW = w
+                maxH = h
+                needKey = true
+                Log.i(TAG, "decoder ${c.name} ${type.mime} ${width}x$height (max ${maxW}x$maxH, hw=${hardware(c.name)}, compact=$compact)")
+                return
+            } catch (e: Exception) {
+                // A codec made but not set up is still holding a hardware instance: let it go.
+                runCatching { c?.release() }
+                name?.let { failed += it }
+                last = e
+                Log.w(TAG, "decoder ${name ?: "default"} setup failed: ${e.message}")
             }
-            for ((i, csd) in ParameterSets.csd(type, data).withIndex()) setByteBuffer("csd-$i", ByteBuffer.wrap(csd))
         }
-        val name = adaptive?.first ?: pickDecoder(type.mime, width, height)
-        try {
-            val c = if (name != null) MediaCodec.createByCodecName(name) else MediaCodec.createDecoderByType(type.mime)
-            val gen = ++generation
-            c.setCallback(Callbacks(gen), handler)
-            c.configure(format, s, null, 0)
-            c.start()
-            codec = c
-            codecName = c.name
-            needKey = true
-            Log.i(TAG, "decoder ${c.name} ${type.mime} ${width}x$height (max ${maxW}x$maxH, hw=${hardware(c.name)})")
-        } catch (e: Exception) {
-            Log.e(TAG, "decoder setup failed", e)
-            listener.onError("This phone can't decode ${type.name} ${width}x$height: ${e.message}")
-            releaseCodec()
+        Log.e(TAG, "decoder setup failed", last)
+        failed.clear() // all of them: start over at the next keyframe (one may have room by then)
+        listener.onError("This phone can't decode ${type.name} ${width}x$height: ${last?.message}")
+    }
+
+    /** (name, adaptive) for every decoder of `mime` that takes `w`x`h`: hardware before software, adaptive (with
+     *  room for `roomW`x`roomH`) first within each. */
+    private fun candidates(mime: String, roomW: Int, roomH: Int, w: Int, h: Int): List<Pair<String?, Boolean>> {
+        val all = codecList.filter { !it.isEncoder && it.supportedTypes.any { t -> t.equals(mime, true) } }
+        fun caps(info: MediaCodecInfo) = try { info.getCapabilitiesForType(mime) } catch (_: Exception) { null }
+        fun hw(info: MediaCodecInfo) = if (Build.VERSION.SDK_INT >= 29) info.isHardwareAccelerated else !info.name.startsWith("OMX.google") && !info.name.startsWith("c2.android")
+        val out = mutableListOf<Triple<String, Boolean, Boolean>>()
+        for (info in all) {
+            val c = caps(info) ?: continue
+            val v = c.videoCapabilities ?: continue
+            if (!v.isSizeSupported(w, h)) continue
+            val adaptive = c.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_AdaptivePlayback) && v.isSizeSupported(roomW, roomH)
+            out += Triple(info.name, adaptive, hw(info))
         }
+        return out.sortedWith(compareBy({ !it.third }, { !it.second })).map { it.first to it.second }
     }
 
     private fun feed() {
@@ -304,7 +350,8 @@ class VideoDecoder(
                 if (surface == null) { codec.releaseOutputBuffer(index, false); return } // parked
                 val now = System.nanoTime()
                 val at = presentTime(info.presentationTimeUs)
-                if (at < now - 250_000_000L && synchronized(lock) { pending.isNotEmpty() }) {
+                // (Never the first pictures: a codec just set up starts behind, and a skip there only delays the first.)
+                if (framesOut > 0 && at < now - 250_000_000L && synchronized(lock) { pending.isNotEmpty() }) {
                     // Far behind with more coming: skip this picture rather than show it late.
                     codec.releaseOutputBuffer(index, false)
                     dropped++
@@ -317,6 +364,7 @@ class VideoDecoder(
                 if (wait <= 2) {
                     codec.releaseOutputBuffer(index, true)
                     framesOut++
+                    codecErrors = 0
                     listener.onRendered(ptsMs)
                 } else {
                     val gen = generation
@@ -337,6 +385,14 @@ class VideoDecoder(
         override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) {
             if (gen != generation) return
             Log.w(TAG, "codec error (recoverable=${e.isRecoverable}, transient=${e.isTransient})", e)
+            // Broken for good (often: no room, other streams hold the hardware): the next build tries another decoder.
+            if (!e.isRecoverable && !e.isTransient) failed += codecName
+            // Failing again and again with no picture between: say so (the player shows an error and may retry), not
+            // a spinner forever while frames keep arriving.
+            if (++codecErrors >= 3) {
+                codecErrors = 0
+                listener.onError("The video decoder keeps failing (${e.diagnosticInfo})")
+            }
             rebuildLater()
         }
 

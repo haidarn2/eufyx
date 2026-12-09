@@ -122,9 +122,9 @@ fun CameraScreen(model: AppModel, sn: String, onClose: () -> Unit, onOpen: (Stri
                 DisableSelection { Header(device, name, facts, pic, onRename = { renaming = true }, onOpen = onOpen) }
                 detailsError?.let { Text("Couldn't load the cloud details: $it", color = C.bad, fontSize = 13.sp, modifier = Modifier.padding(top = 12.dp, start = 6.dp)) }
 
-                if (facts.status.isNotEmpty()) Section("Status") { Rows(facts.status) }
+                if (facts.status.isNotEmpty()) Section("Status", Ic.pulse) { Rows(facts.status) }
 
-                Section("Connection") {
+                Section("Connection", Ic.link) {
                     Rows(
                         listOfNotNull(
                             Fact("Reached", when (route) { "local" -> "On your home network"; "remote" -> "Over the internet"; "relay" -> "Through a eufy relay"; else -> "Not connected right now" }),
@@ -138,7 +138,9 @@ fun CameraScreen(model: AppModel, sn: String, onClose: () -> Unit, onOpen: (Stri
                                 Modifier.fillMaxWidth().clickable { onOpen("homebase") }.padding(horizontal = 14.dp, vertical = 12.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Icon(Ic.base, null, tint = C.muted, modifier = Modifier.size(18.dp))
+                                val basePic = devicePicture(station.model)
+                                if (basePic != null) DevicePicture(basePic, 28.dp)
+                                else Icon(Ic.base, null, tint = C.muted, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(10.dp))
                                 Column(Modifier.weight(1f)) {
                                     Text(station.name, color = C.text, fontSize = 14.5.sp, fontWeight = FontWeight.Medium)
@@ -153,9 +155,9 @@ fun CameraScreen(model: AppModel, sn: String, onClose: () -> Unit, onOpen: (Stri
                 // Detection · Recording · Indicators · Notifications (+ snooze) and the S4's signal test: changeable.
                 DisableSelection { CameraSettingsSections(model, sn, reload) }
 
-                if (facts.hardware.isNotEmpty()) Section("Hardware and firmware") { Rows(facts.hardware) }
-                if (facts.readings.isNotEmpty()) Section("Readings and settings") { Rows(facts.readings) }
-                Section("All info") { CamAllInfo(facts) }
+                if (facts.hardware.isNotEmpty()) Section("Hardware and firmware", Ic.chip) { Rows(facts.hardware) }
+                if (facts.readings.isNotEmpty()) Section("Readings and settings", Ic.stats) { Rows(facts.readings) }
+                Section("All info", Ic.list) { CamAllInfo(facts) }
                 Text(
                     "The name and the settings above can be changed here; the rest shows what the camera, the HomeBase and the eufy cloud report.",
                     color = C.muted, fontSize = 12.sp, modifier = Modifier.padding(start = 6.dp, top = 14.dp),
@@ -187,7 +189,10 @@ private fun Header(device: Device?, name: String, f: CamFacts, pic: dev.eufyfix.
                 ActionChip(Ic.bell, "Events") { onOpen("events") }
             }
         }
-        Column(Modifier.padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 14.dp)) {
+        val devPic = devicePicture(f.model ?: device?.model)
+        Row(Modifier.padding(start = if (devPic != null) 12.dp else 0.dp), verticalAlignment = Alignment.CenterVertically) {
+        if (devPic != null) DevicePicture(devPic, 80.dp, Modifier.padding(vertical = 10.dp))
+        Column(Modifier.weight(1f).padding(start = if (devPic != null) 8.dp else 16.dp, end = 8.dp, top = 12.dp, bottom = 14.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.size(8.dp).clip(CircleShape).background(when (state) { CameraState.ON -> C.ok; CameraState.OFFLINE -> C.bad; else -> Color(0xFF59606E) }))
                 Spacer(Modifier.width(9.dp))
@@ -195,7 +200,7 @@ private fun Header(device: Device?, name: String, f: CamFacts, pic: dev.eufyfix.
                 IconButton(onClick = onRename, enabled = device != null) { Icon(Ic.edit, "Rename", tint = C.muted, modifier = Modifier.size(19.dp)) }
             }
             Text(
-                listOfNotNull(f.modelName ?: f.model, when (state) { CameraState.ON -> "On"; CameraState.OFF -> "Switched off"; CameraState.OFFLINE -> "Offline"; null -> null }).joinToString(" · "),
+                listOfNotNull(modelLabel(f.model), when (state) { CameraState.ON -> "On"; CameraState.OFF -> "Switched off"; CameraState.OFFLINE -> "Offline"; null -> null }).joinToString(" · "),
                 color = C.muted, fontSize = 13.5.sp, modifier = Modifier.padding(start = 17.dp),
             )
             FlowRow(Modifier.padding(start = 17.dp, top = 10.dp, end = 8.dp), horizontalArrangement = Arrangement.spacedBy(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -205,6 +210,7 @@ private fun Header(device: Device?, name: String, f: CamFacts, pic: dev.eufyfix.
                 else device?.battery?.let { Battery(it) }
                 f.firmware?.let { Text("Firmware $it", color = C.muted, fontSize = 13.sp) }
             }
+        }
         }
     }
 }
@@ -283,11 +289,13 @@ private fun CamAllInfo(f: CamFacts) {
                 Modifier.fillMaxWidth().clickable { open = !open }.padding(horizontal = 14.dp, vertical = 13.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                Icon(Ic.list, null, tint = C.muted, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(10.dp))
                 Column(Modifier.weight(1f)) {
                     Text(if (open) "Hide the rest" else "Show everything else", color = C.text, fontSize = 15.sp, fontWeight = FontWeight.Medium)
                     Text("$count more fields from the cloud and the HomeBase", color = C.muted, fontSize = 12.5.sp)
                 }
-                Icon(if (open) Ic.up else Ic.down, null, tint = C.muted, modifier = Modifier.size(20.dp))
+                Icon(if (open) Ic.up else Ic.down, null, tint = C.muted, modifier = Modifier.size(18.dp))
             }
         }
         if (open) {
@@ -336,7 +344,7 @@ internal class CamFacts(
             status.add("State", when (device?.state) { CameraState.ON -> "On"; CameraState.OFF -> "Switched off"; CameraState.OFFLINE -> "Offline (not connected to the HomeBase)"; null -> null })
             status.add("Power", if (wired) "Wired" else device?.battery?.let { "Battery, $it%" })
             status.add("Signal", device?.wifiRssi?.takeIf { it > -100 }?.let { r -> "$r dBm (" + when { r >= -50 -> "excellent"; r >= -60 -> "good"; r >= -70 -> "fair"; else -> "weak" } + ")" })
-            status.add("Firmware update", (r("needUpdate", "need_update"))?.let { yesNo(it, "Available", "Up to date") })
+            status.add("Firmware update", updateText(r("needUpdate", "need_update"), p(1134)))
             status.add("Added to the account", r("create_time")?.takeIf { (it.toLongOrNull() ?: 1) > 0 }?.let { date(it) })
             status.add("Cloud record updated", r("update_time")?.takeIf { (it.toLongOrNull() ?: 1) > 0 }?.let { date(it) })
 
@@ -351,7 +359,7 @@ internal class CamFacts(
             val readings = device?.props.orEmpty().filterKeys { it !in shown && device?.props?.get(it) != null }.toSortedMap().map { (k, v) -> Fact(propLabel(k), propText(v)) }
 
             val hardware = mutableListOf<Fact>()
-            hardware.add("Model", listOfNotNull(modelName(model), model).joinToString(" · ").ifEmpty { null })
+            hardware.add("Model", modelLabel(model))
             hardware.add("Serial number", d?.sn ?: sn)
             hardware.add("Firmware", firmware)
             hardware.add("Firmware released", r("main_sw_time")?.let { date(it) })

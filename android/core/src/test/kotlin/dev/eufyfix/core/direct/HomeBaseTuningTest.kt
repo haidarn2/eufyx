@@ -35,6 +35,19 @@ class HomeBaseTuningTest {
         assertEquals("history_record_info", rows.rows[0]["table_name"].str)
     }
 
+    @Test fun zlibAnswerInChunks() {
+        val json = """{"cmd":10011,"data":[""" + (1..400).joinToString(",") { """{"record_id":$it,"device_sn":"T8172X"}""" } + "]}"
+        val z = deflate(json) + ByteArray(5) // padded, like a level-1 answer
+        DatabaseText.ZlibText().use { s ->
+            val parts = z.toList().chunked(37).map { it.toByteArray() }
+            val got = parts.map { s.push(it) }
+            // Only the chunk that ends the stream gives the text; the padding after it gives nothing.
+            assertEquals(1, got.count { it != null })
+            assertEquals(json, got.first { it != null })
+        }
+        DatabaseText.ZlibText().use { s -> assertNull(s.push("not a zlib stream at all".toByteArray())) }
+    }
+
     @Test fun plainAnswerIsNotZlib() {
         assertFalse(DatabaseText.looksZlib("""{"cmd":10011,"data":[]}""".toByteArray()))
         assertFalse(DatabaseText.looksZlib(byteArrayOf(0x78)))

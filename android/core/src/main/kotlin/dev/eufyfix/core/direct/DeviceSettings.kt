@@ -70,7 +70,9 @@ internal object DeviceSettings {
     // ---- writing ---------------------------------------------------------------------------------------------------
 
     private suspend fun ctx(b: DirectBackend, sn: String): Ctx {
-        return Ctx(b.info(sn).model, b.cameraChannel(sn), System.currentTimeMillis() / 1000)
+        // The current params too: a write that rewrites a stored JSON (the S4's 2730) keeps the rest of it.
+        val params = runCatching { params(b, sn, fresh = false).first }.getOrDefault(emptyMap())
+        return Ctx(b.info(sn).model, b.cameraChannel(sn), System.currentTimeMillis() / 1000, params)
     }
 
     /** The result code in a station's answer frame: 4 bytes, or padded to 132 (as for 1035 / 1350 / 1700). */

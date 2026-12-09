@@ -76,6 +76,12 @@ internal fun ByteArray.cString(off: Int = 0, len: Int = size - off): String {
 /** Mask a secret for logs: never print tokens/keys. */
 internal fun mask(s: String?): String = if (s.isNullOrEmpty()) "∅" else "***(${s.length})"
 
+private val SERIAL_RE = Regex("\\bT8[0-9A-Za-z]{10}([0-9A-Za-z]{4})\\b")
+private val IPV4_RE = Regex("\\b\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.(\\d{1,3})\\b")
+
+/** Text for logcat: serials cut to their last 4, IPv4 addresses to their last part. Release builds log too. */
+fun scrubIds(s: String?): String = (s ?: "").replace(SERIAL_RE, "…$1").replace(IPV4_RE, "x.x.x.$1")
+
 /** Base64 the way Node's `Buffer.from(s, "base64")` reads it: either alphabet, padding optional, junk skipped. */
 internal fun base64Lenient(s: String): ByteArray {
     val sb = StringBuilder(s.length + 3)

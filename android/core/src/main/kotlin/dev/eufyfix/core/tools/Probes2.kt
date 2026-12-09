@@ -87,6 +87,7 @@ internal object Probes2 {
             "snapimg" -> snapImg(store, args[1], args[2])
             "pb" -> pb(store, args[1], args[2].toLong(), args[3])
             "listen" -> listen(store, args[1], args.getOrNull(2)?.toLong() ?: 12)
+            "recview" -> recView(store, args[1], args[2], args.getOrNull(3)?.toLong() ?: 30_000)
             "stparams" -> stParams(store, args[1], args.getOrNull(2)?.split(",")?.map { it.toInt() }?.toSet())
             "settings", "signal" -> SettingsProbe.run(store, args)
             "ask" -> ask(store, args[1], args[2].toInt(), args.getOrNull(3) ?: "cam", args.getOrNull(4) ?: "set", args.getOrNull(5) ?: "shape")
@@ -483,6 +484,64 @@ internal object Probes2 {
 
     // ---------------------------------------------------------------------------------------------
     // Q4: unsolicited frames on an idle control session
+
+    /**
+     * APP_CMD_RECORD_VIEW (1350/1025) on its own session: a recording file played the way live is. `path` = a file, or
+     * `chase[:minutes]` to wait for a recording to start (CMD_DOWNLOAD_VIDEO sweep on the control session: −111 none,
+     * 0 = the file exists), cancel that and open the file still being written. Read-only.
+     */
+    private fun recView(store: SessionStore, sn: String, path0: String, ms: Long) = Ctx(store).use { c ->
+        runBlocking {
+            val ch = c.b.cameraChannel(sn)
+            var path = path0
+            if (path0.startsWith("chase")) {
+                val minutes = path0.substringAfter(':', "15").toLong()
+                val day = dev.eufyfix.core.api.HomeTime.today().format(java.time.format.DateTimeFormatter.BASIC_ISO_DATE)
+                val last = c.b.db.stationDay(sn, day).first.filter { (it as JsonObject)["device_sn"].str == sn }.mapNotNull { (it as JsonObject)["storage_path"].str }.maxOrNull() ?: error("no row today")
+                val prefix = last.split("/").dropLast(2).joinToString("/")
+                val ctl = c.b.controlSession(sn)
+                val answer = java.util.concurrent.atomic.AtomicReference<kotlinx.coroutines.CompletableDeferred<Int>?>(null)
+                ctl.frameListeners += { f -> if (f.commandId == Cmd.DOWNLOAD_VIDEO && f.channel == ch && f.data.size >= 4) answer.get()?.complete((f.data[0].toInt() and 0xFF) or ((f.data[1].toInt() and 0xFF) shl 8) or ((f.data[2].toInt() and 0xFF) shl 16) or (f.data[3].toInt() shl 24)) }
+                val fmt14 = java.time.format.DateTimeFormatter.ofPattern("yyyyMMddHHmmss")
+                val until = ms() + minutes * 60_000
+                out("waiting for a recording on $prefix/…")
+                var found: String? = null
+                while (found == null && ms() < until) {
+                    val sec = System.currentTimeMillis() / 1000 - 1
+                    val stamp = java.time.Instant.ofEpochSecond(sec).atZone(java.time.ZoneId.systemDefault()).format(fmt14)
+                    val p = "$prefix/$stamp/$stamp.zxvideo"
+                    val d = kotlinx.coroutines.CompletableDeferred<Int>(); answer.set(d)
+                    ctl.sendStringPair(Cmd.DOWNLOAD_VIDEO, p, ctl.adminUserId, ch)
+                    val code = kotlinx.coroutines.withTimeoutOrNull(2_000) { d.await() }
+                    if (code == 0) {
+                        found = p
+                        ctl.sendIntString(Cmd.DOWNLOAD_CANCEL, ch, 0, ctl.adminUserId, ch)
+                    } else delay(maxOf(50L, 1000 - System.currentTimeMillis() % 1000 + 50))
+                }
+                path = found ?: run { out("no recording started"); return@runBlocking }
+                out("recording under way: ${path.takeLast(40)}")
+            }
+            val s = c.open(sn, "recview")
+            val log = Log(s, echo = true, maxLen = 300)
+            val sink = CaptureSink(System.getenv("EUFY_PROBE_OUT")?.let { "$it/recview" })
+            val perSec = java.util.TreeMap<Long, Int>()
+            val t0 = ms(); sink.t0 = t0
+            sink.onVideoHook = { key, ts, w, h, _ ->
+                val k = (ms() - t0) / 1000
+                perSec.merge(k, 1, Int::plus)
+                if (perSec[k] == 1) out("  +${k}s frame stamp ${java.time.Instant.ofEpochMilli(ts).atZone(java.time.ZoneId.systemDefault()).toLocalTime()} ${w}x$h${if (key) " key" else ""}")
+            }
+            val live = dev.eufyfix.core.direct.LiveStream(s, ch, sink, true, { out(it) }, recordPath = path).start()
+            out("1350/1025 sent for ${path.takeLast(40)}")
+            delay(ms)
+            live.stop()
+            delay(500)
+            log.close()
+            sink.report("recview", ms() - t0)
+            out("frames per second: ${perSec.entries.joinToString(" ") { "${it.key}:${it.value}" }}")
+            s.close("probe done")
+        }
+    }
 
     private fun listen(store: SessionStore, sn: String, minutes: Long) = Ctx(store).use { c ->
         runBlocking {

@@ -270,7 +270,7 @@ internal object Control {
      * `error_info == -503` is "done". Up to a minute. Only on the user's confirmed request.
      */
     suspend fun calibrate(b: DirectBackend, sn: String): Calibration {
-        if (!b.info(sn).device.hasPtz) throw UnsupportedOperationException("$sn has no pan/tilt")
+        if (!b.info(sn).device.hasPtz) throw UnsupportedOperationException("${sn.takeLast(4)} has no pan/tilt")
         val ch = b.cameraChannel(sn)
         val s = b.controlSession(sn)
         if (!s.hasLevel2Key && !s.awaitLevel2(8_000)) throw IllegalStateException("the HomeBase session isn't ready (no level-2 key)")
@@ -298,7 +298,7 @@ internal object Control {
      */
     suspend fun goToPreset(b: DirectBackend, sn: String, preset: Int?, current: Int? = null): Int {
         val dev = b.info(sn).device
-        if (!dev.hasPtz) throw UnsupportedOperationException("$sn has no pan/tilt")
+        if (!dev.hasPtz) throw UnsupportedOperationException("${sn.takeLast(4)} has no pan/tilt")
         require(preset == null || preset in 0..15) { "preset must be 0–15" }
         val points = presets(b, sn)
         val enabled = points.filter { flag(it, "enable") }
@@ -316,7 +316,7 @@ internal object Control {
 
     suspend fun ptz(b: DirectBackend, sn: String, op: PtzOp) {
         val dev = b.info(sn).device
-        if (!dev.hasPtz) throw UnsupportedOperationException("$sn has no pan/tilt")
+        if (!dev.hasPtz) throw UnsupportedOperationException("${sn.takeLast(4)} has no pan/tilt")
         when (op) {
             is PtzOp.Move -> {
                 val dir = ROTATE[op.direction] ?: throw IllegalArgumentException("direction must be left/right/up/down")

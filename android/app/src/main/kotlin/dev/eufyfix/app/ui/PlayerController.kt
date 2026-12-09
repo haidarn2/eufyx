@@ -4,6 +4,7 @@ import kotlinx.coroutines.flow.first
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.asImageBitmap
 import dev.eufyfix.app.AppModel
 import dev.eufyfix.app.media.RealtimeSink
 import dev.eufyfix.app.media.StreamPlayer
@@ -13,6 +14,7 @@ import dev.eufyfix.core.api.MediaSink
 import dev.eufyfix.core.api.PtzOp
 import dev.eufyfix.core.api.StreamHandle
 import dev.eufyfix.core.api.RecordedEvent
+import dev.eufyfix.core.direct.scrubIds
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -159,6 +161,9 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         val seeking = st.seekingTo
         if (st.handingOver && pending == "cont" && seeking != null) return ((seeking / 1000) - dayStartSec()).toInt()
         if (st.handingOver && pending == "clip") clip?.let { return it.startSec }
+        // Left live for the past, live's picture still up and the switch not under way yet (the player's state lags
+        // the tap by a frame): where it's going. Live's own clock would put the playhead on "now" for a moment.
+        if (tab == "playback" && onScreen == "live") return seeking?.let { ((it / 1000) - dayStartSec()).toInt() } ?: clip?.startSec ?: aimSec
         // No picture yet (an event or a time just opened, the day still loading): where it's headed, not "now".
         return playheadSec(st.positionMs) ?: seeking?.let { ((it / 1000) - dayStartSec()).toInt() } ?: aimSec
     }
@@ -173,8 +178,9 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         return (nowSec(nowMs) - at).coerceAtLeast(0)
     }
 
-    fun open(startTab: String, event: RecordedEvent?, at: Long? = null, record: String? = null) {
+    fun open(startTab: String, event: RecordedEvent?, at: Long? = null, record: String? = null, path: String? = null) {
         wantRecord = record
+        wantPath = path
         model.playerOpen = true
         watchLive()
         watchClips()
@@ -284,6 +290,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
      * asked for a moment in the stretch that isn't saved yet (say so).
      */
     fun goLive(band: Boolean = false) {
+        picked = null
         if (!canLive) {
             message = if (device?.state == CameraState.OFFLINE) "Live isn't available: the camera is offline." else "Live isn't available: the camera is off."
             return
@@ -527,7 +534,46 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         val ok = try { model.backend.ptz(sn, PtzOp.SavePreset(i)); true } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { message = "Couldn't save preset ${i + 1}: ${e.message}"; false }
         if (ok) lockPtz(10_000, "still storing the preset")
         done(ok)
+        if (ok) {
+            presetSlots = (presetSlots ?: emptySet()) + i
+            kotlinx.coroutines.delay(2_000) // the camera stores the slot's picture with it
+            loadPresetPicture(i)
+        }
     }
+
+    /** The preset slots in use (null: not read yet), and each one's picture, for the pad's tiles. */
+    var presetSlots by mutableStateOf<Set<Int>?>(null)
+        private set
+    val presetPictures = androidx.compose.runtime.mutableStateMapOf<Int, androidx.compose.ui.graphics.ImageBitmap>()
+    private var presetsLoaded = false
+    private val presetDir get() = java.io.File(model.getApplication<android.app.Application>().cacheDir, "presets").apply { mkdirs() }
+    private fun presetFile(i: Int) = java.io.File(presetDir, "${sn.hashCode().toUInt()}_$i.jpg")
+
+    /** Once per visit: the pictures saved last time at once, then the camera's list and fresh pictures, one at a time. */
+    fun loadPresets() {
+        if (presetsLoaded) return
+        presetsLoaded = true
+        scope.launch {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                for (i in 0..3) presetFile(i).takeIf { it.exists() }?.readBytes()?.let { decodePreset(it) }?.let { presetPictures[i] = it }
+            }
+            val list = try { model.backend.ptzPresets(sn) } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: Exception) { return@launch }
+            val used = list.filter { it.enabled }.map { it.id }.toSet()
+            presetSlots = used
+            for (i in 0..3) if (i !in used) { presetPictures.remove(i); presetFile(i).delete() }
+            for (i in used.sorted()) loadPresetPicture(i)
+        }
+    }
+
+    private suspend fun loadPresetPicture(i: Int) {
+        val jpeg = try { model.backend.presetPicture(sn, i)?.jpeg } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: Exception) { null } ?: return
+        val bmp = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { decodePreset(jpeg) } ?: return
+        presetPictures[i] = bmp
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { runCatching { presetFile(i).writeBytes(jpeg) } }
+    }
+
+    private fun decodePreset(jpeg: ByteArray): androidx.compose.ui.graphics.ImageBitmap? =
+        android.graphics.BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)?.asImageBitmap()
 
     /** The PTZ lens's optical zoom (1–8×) as last set here (the camera doesn't report it). */
     var ptzZoom by mutableStateOf(model.settings.ptzZoom(sn).coerceIn(1, 8))
@@ -553,6 +599,20 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         }
     }
 
+    /**
+     * Whether the PTZ lens is turned away from home, as far as this phone knows: the camera can't be asked where it
+     * points, so this follows the moves made here (kept per camera across visits). Home clears it.
+     */
+    var ptzAway by mutableStateOf(sn in model.settings.ptzAwayCameras)
+        private set
+
+    fun markPtzAway(away: Boolean) {
+        if (ptzAway == away) return
+        ptzAway = away
+        val set = model.settings.ptzAwayCameras
+        model.settings.ptzAwayCameras = if (away) set + sn else set - sn
+    }
+
     /** A preset (null: home): the camera moves there and takes the zoom it was saved with, and the zoom rail shows it. */
     fun goToPreset(preset: Int?): Job? {
         if (ptzLocked()) return null
@@ -564,6 +624,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
                 ptzZoom = z
                 zoomKnown = true
                 presetMoved = true
+                markPtzAway(preset != null)
                 model.settings.setPtzZoom(sn, z)
             } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { message = "PTZ: ${e.message}" }
         }
@@ -571,7 +632,39 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
 
     fun ptz(op: PtzOp) = scope.launch {
         if (op is PtzOp.Move && ptzLocked()) return@launch
-        try { model.backend.ptz(sn, op) } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { message = "PTZ: ${e.message}" }
+        try {
+            model.backend.ptz(sn, op)
+            when (op) {
+                is PtzOp.Move, is PtzOp.Aim -> markPtzAway(true)
+                PtzOp.Home -> markPtzAway(false)
+                else -> {}
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { message = "PTZ: ${e.message}" }
+    }
+
+    /** The live view resolution setting (eufy's options for this model), read when the menu opens; null: none. */
+    var resolution by mutableStateOf<dev.eufyfix.core.api.CameraSetting?>(null)
+        private set
+
+    fun loadResolution() = scope.launch {
+        runCatching { model.backend.cameraSettings(sn, false) }.getOrNull()
+            ?.settings?.firstOrNull { it.key == "liveResolution" }?.let { resolution = it }
+    }
+
+    /** Only on the user's pick in the menu; the stream adapts on its own (eufy's app doesn't restart it either). */
+    fun setResolution(v: Int) {
+        val prev = resolution ?: return
+        resolution = prev.copy(value = v)
+        scope.launch {
+            try {
+                model.backend.setCameraSetting(sn, "liveResolution", v)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                resolution = prev
+                message = "Couldn't change the resolution: ${e.message}"
+            }
+        }
     }
 
     fun setNightVision(v: Int) {
@@ -604,6 +697,8 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     /** Playback at a moment (unix seconds): the event that starts there if there is one, else the 24/7 footage. */
     /** From a notification: the recording it's about, by the station's id (matched before the time). */
     private var wantRecord: String? = null
+    /** From a notification: the recording's file on the HomeBase, when the push named it. */
+    private var wantPath: String? = null
 
     fun showPlaybackAt(atSec: Long) {
         stopPlayback()
@@ -733,9 +828,9 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
                 when {
                     e != null -> playEvent(e)
                     timelineView && covered(sec) -> seekTo(sec)
-                    // Not in the list yet: the push comes while the camera is still recording. Read the day again
-                    // (not the cached answer) right away, then a few more times.
-                    else -> waitForEventAt(a)
+                    // Not in the list yet: the HomeBase lists an event only once it has finished recording. Play the
+                    // file while it is written (as the eufy app does); without one, wait for the list.
+                    else -> playUnderWay(a)
                 }
             }
             // Today: start ~10 minutes ago (or 10 minutes before the end of the footage before then, if there's a gap).
@@ -755,6 +850,61 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
             events.isNotEmpty() -> playClip(if (timelineView) events.first() else events.last())
             else -> findLatestDay()
         }
+    }
+
+    /**
+     * A notification's recording that is still being written: from its start at once, following it as it grows
+     * ([dev.eufyfix.core.api.EufyBackend.recordingUnderWay]). Shown as a clip; once it has ended, the day is read
+     * again so the finished event (same id) takes its place in the list. No recording found: wait for the list
+     * as before ([waitForEventAt]).
+     */
+    private fun playUnderWay(atSec: Long) {
+        val path = wantPath
+        val startEpoch = path?.let { Regex("""/(\d{14})\.zxvideo$""").find(it)?.groupValues?.get(1) }?.let {
+            runCatching { dev.eufyfix.core.api.HomeTime.epoch(java.time.LocalDateTime.parse(it, java.time.format.DateTimeFormatter.ofPattern("yyyyMMddHHmmss"))) }.getOrNull()
+        } ?: (atSec - 5)
+        val startSec = (startEpoch - dayStartSec()).toInt()
+        val nowSec = ((System.currentTimeMillis() / 1000) - dayStartSec()).toInt()
+        val e = RecordedEvent(wantRecord ?: "", sn, clock24(startSec), clock24(nowSec), startSec, maxOf(nowSec, startSec + 1), listOf("motion"))
+        aimSec = e.startSec
+        autoplay = null
+        tab = "playback"
+        mode = "clip"
+        clip = e
+        paused = false
+        message = null
+        val open = { sink: MediaSink ->
+            val rt = RealtimeSink(object : MediaSink by sink {
+                override fun onEnd(error: Throwable?) {
+                    if (error is NoSuchElementException) scope.launch { if (clip === e) { clip = null; mode = null; waitForEventAt(atSec) } }
+                    else sink.onEnd(error)
+                }
+            })
+            val inner = model.backend.recordingUnderWay(sn, path, atSec, rt)
+            object : StreamHandle by inner {
+                override fun close() { rt.close(); inner.close() }
+                override fun pause() { rt.paused = true; inner.pause() }
+                override fun resume() { rt.paused = false; inner.resume() }
+            }
+        }
+        val fresh = { direct("clip") { player.play(1, open = open) } }
+        if (onScreen == "live" && hasPicture(player.state.value)) switchStream("clip", 1, null, open) { if (clip === e) fresh() } else fresh()
+        // Once it has played out, the finished event (listed now) replaces the stand-in, so replay and the list work.
+        scope.launch {
+            player.state.first { clip !== e || it.phase == StreamPlayer.Phase.ENDED || it.phase == StreamPlayer.Phase.ERROR }
+            if (clip !== e) return@launch
+            kotlinx.coroutines.delay(1_500)
+            val fresh2 = runCatching { model.backend.events(sn, day.toString(), fresh = true) }.getOrNull() ?: return@launch
+            if (clip !== e) return@launch
+            events = fresh2
+            (fresh2.firstOrNull { it.id == e.id && e.id.isNotEmpty() } ?: fresh2.lastOrNull { it.startSec in (e.startSec - 3)..(e.startSec + 3) })
+                ?.let { clip = it }
+        }
+    }
+
+    private fun clock24(sec: Int): String {
+        val t = java.time.Instant.ofEpochSecond(dayStartSec() + sec).atZone(dev.eufyfix.core.api.HomeTime.zone).toLocalDateTime()
+        return t.format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"))
     }
 
     /** A notification's recording is being looked for (see [waitForEventAt]); going live cancels it. */
@@ -805,6 +955,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
     }
 
     fun tap(sec: Int) {
+        picked = null
         if (!isToday() || sec < System.currentTimeMillis() / 1000 - dayStartSec()) {
             if (covered(sec)) return seekTo(sec)
             events.firstOrNull { sec >= it.startSec - 2 && sec <= it.endSec }?.let { return playClip(it) }
@@ -812,7 +963,12 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         } else message = "That hasn't happened yet."
     }
 
+    /** The event just tapped in a list: highlighted at once, before its picture arrives (null once it has, or after
+     *  going elsewhere). */
+    var picked by mutableStateOf<String?>(null)
+
     fun playEvent(e: RecordedEvent) {
+        picked = e.id
         if (covered(e.startSec)) seekTo(e.startSec - 2) else playClip(e)
     }
 
@@ -891,6 +1047,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
      * after it (the previous one when nothing follows).
      */
     fun seekNear(sec: Int, rangesChecked: Boolean = false) {
+        picked = null
         if (sec < 0 || sec >= DAY) return crossDay(sec)
         // Past the end of what was saved when the ranges were last read, and that's a while ago (they're only
         // polled near the live edge): read them first, so footage saved since plays instead of live or a gap.
@@ -908,6 +1065,8 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
             val pf = pendingFrom(now)
             val inBand = pf != null && sec >= pf
             if (inBand || sec >= now) {
+                // An event there has its own file, saved and listed seconds after it ends: play it.
+                if (sec < now - 5) events.firstOrNull { sec >= it.startSec - 2 && sec <= it.endSec }?.let { return playClip(it) }
                 if (canLive) return goLive(band = inBand && sec < now - 5)
                 if (pf != null) {
                     showHint(pendingMessage(now - pf))
@@ -953,8 +1112,10 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
         val st = player.state.value
         // From where a seek in flight is headed (two quick -10 s are -20), else the picture on screen.
         val pos = st.seekingTo?.let { ((it / 1000) - dayStartSec()).toInt() } ?: headSec(st) ?: return
+        // 24/7: like letting the timeline rest there, so a gap plays what's next and midnight leads to the next day.
+        if (mode == "cont") return seekNear(pos + seconds)
         val target = (pos + seconds).coerceIn(0, DAY - 1)
-        if (mode == "cont") seekTo(target) else clip?.let { c -> if (covered(target)) seekTo(target) else if (target < c.startSec || target > c.endSec) tap(target) }
+        clip?.let { c -> if (covered(target)) seekTo(target) else if (target < c.startSec || target > c.endSec) tap(target) }
     }
 
     fun changeSpeed(v: Int) {
@@ -1067,7 +1228,7 @@ class PlayerController(val model: AppModel, val sn: String, private val scope: C
             contRecoverAt = now
             kotlinx.coroutines.delay(150)
             if (tab != "playback" || mode != "cont" || backgrounded) return@collect
-            android.util.Log.d("eufy-app", "24/7 stream ${if (st.phase == StreamPlayer.Phase.ERROR) "failed (${st.error})" else "ended"} at ${clock12(sec, seconds = true)}: opening it again")
+            android.util.Log.d("eufy-app", "24/7 stream ${if (st.phase == StreamPlayer.Phase.ERROR) "failed (${scrubIds(st.error)})" else "ended"} at ${clock12(sec, seconds = true)}: opening it again")
             showHint("Reconnecting to the recording…")
             stopPlayback()
             // A fresh connection: once the HomeBase's 24/7 playback is stuck, it stays stuck on that one.

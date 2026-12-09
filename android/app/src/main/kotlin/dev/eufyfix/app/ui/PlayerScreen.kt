@@ -46,6 +46,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -83,26 +84,30 @@ private val NV_OPTIONS = listOf(1 to "Infrared", 2 to "Spotlight", 0 to "Off") /
 
 @Composable
 fun PlayerScreen(
-    model: AppModel, sn: String, startTab: String, event: RecordedEvent?, at: Long? = null, record: String? = null, onClose: () -> Unit,
+    model: AppModel, sn: String, startTab: String, event: RecordedEvent?, at: Long? = null, record: String? = null, path: String? = null, onClose: () -> Unit,
     onEvents: (sn: String, day: java.time.LocalDate) -> Unit = { _, _ -> },
 ) {
     val scope = rememberCoroutineScope()
     val ctl = remember(sn) { PlayerController(model, sn, scope) }
-    val st by ctl.player.state.collectAsStateWithLifecycle()
+    // The stream's state changes several times a second (position, stats). Only the picture's size is read here;
+    // the whole state goes to the parts that show the rest, so they recompose and not the whole screen.
+    val stState = ctl.player.state.collectAsStateWithLifecycle()
+    val vw by remember(stState) { derivedStateOf { stState.value.width } }
+    val vh by remember(stState) { derivedStateOf { stState.value.height } }
     val activity = LocalContext.current as? Activity
     val appContext = LocalContext.current
     // Snapshot / record live / save a clip (MediaActions.kt).
     val media = remember(sn) { MediaActions(ctl, appContext) }
 
-    LaunchedEffect(sn) { ctl.open(startTab, event, at, record) }
+    LaunchedEffect(sn) { ctl.open(startTab, event, at, record, path) }
     DisposableEffect(sn) { onDispose { ctl.close() } }
     DisposableEffect(media) { onDispose { media.close() } }
     PlayerEventDialog(model, ctl) // the menu's "Delete this event" confirm (EventActions.kt)
     // A live recording ends when the view leaves live.
     LaunchedEffect(ctl.tab) { if (ctl.tab != "live") media.stopRecording() }
     // Picture-in-picture on leaving the app while there's a picture (Pip.kt).
-    val pipShape = if (st.width > 0 && st.height > 0) {
-        Pip.aspect(st.width, LensView.shownHeight(ctl.lens, st.width, st.height).toInt())
+    val pipShape = if (vw > 0 && vh > 0) {
+        Pip.aspect(vw, LensView.shownHeight(ctl.lens, vw, vh).toInt())
     } else null
     PipRequest(activity, pipShape)
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
@@ -161,15 +166,20 @@ fun PlayerScreen(
         val list = !ctl.timelineView
         val headerH = WindowInsets.displayCutout.asPaddingValues().calculateTopPadding() + 64.dp
         val minPanel = 300.dp
-        val below = list && !inPip && boxH - headerH - boxW * (9f / 16f) >= minPanel
-        val side = list && !inPip && !below && boxW >= 1000.dp
-        val shownH = LensView.shownHeight(ctl.lens, st.width, st.height)
-        val aspect = if (st.width > 0 && st.height > 0) (shownH / st.width).coerceIn(0.4f, 1.2f) else 9f / 16f
+        // The Events button shows / hides the day's events: as that panel (cameras without 24/7), else as a drawer
+        // (beside the picture on a wide screen, over it on a phone).
+        var eventsOpen by rememberSaveable(sn) { mutableStateOf(list) }
+        val below = list && eventsOpen && !inPip && boxH - headerH - boxW * (9f / 16f) >= minPanel
+        val side = list && eventsOpen && !inPip && !below && boxW >= 1000.dp
+        val drawer = eventsOpen && !inPip && !below && !side
+        val drawerBeside = drawer && boxW >= 700.dp
+        val shownH = LensView.shownHeight(ctl.lens, vw, vh)
+        val aspect = if (vw > 0 && vh > 0) (shownH / vw).coerceIn(0.4f, 1.2f) else 9f / 16f
         val videoH = minOf(boxW * aspect, boxH - headerH - minPanel)
         // The picture is fitted and centred: what's left under it. When that holds the strip with its transport on
         // a row of its own (~170 dp), use it, so the timeline gets the full width without covering the picture
         // (e.g. the S4's two lenses stacked in portrait).
-        val pictureH = if (st.width > 0 && st.height > 0) minOf(boxH, boxW * (shownH / st.width)) else boxW * 9f / 16f
+        val pictureH = if (vw > 0 && vh > 0) minOf(boxH, boxW * (shownH / vw)) else boxW * 9f / 16f
         val roomyStrip = (boxH - pictureH) / 2 >= 170.dp
         val panelH = boxH - headerH - videoH
         val density = androidx.compose.ui.platform.LocalDensity.current
@@ -179,15 +189,15 @@ fun PlayerScreen(
             Box(Modifier.weight(1f).fillMaxHeight()) {
                 Box(if (below) Modifier.padding(top = headerH).fillMaxWidth().height(videoH) else Modifier.fillMaxSize()) {
                     // Aiming needs the wide lens on screen (stacked, wide alone, or the main picture of PiP): LensView.
-                    val canAim = live && ctl.device?.hasPtz == true && (ctl.dualLens || LensView.stacked(st.width, st.height)) && LensView.wideVisible(ctl.lens, st.width, st.height)
+                    val canAim = live && ctl.device?.hasPtz == true && (ctl.dualLens || LensView.stacked(vw, vh)) && LensView.wideVisible(ctl.lens, vw, vh)
                     fun aimableAt(p: androidx.compose.ui.geometry.Offset, r: androidx.compose.ui.geometry.Rect) =
-                        r.contains(p) && LensView.aimable(ctl.lens, st.width, st.height, (p.x - r.left) / r.width, (p.y - r.top) / r.height)
+                        r.contains(p) && LensView.aimable(ctl.lens, vw, vh, (p.x - r.left) / r.width, (p.y - r.top) / r.height)
                     // Double-tap either side to skip 10 s: in 24/7 playback (live has nothing ahead, clips can't seek).
                     val canSkip = !live && ctl.mode == "cont"
                     val skipScope = androidx.compose.runtime.rememberCoroutineScope()
                     val tapSkip = remember(sn) { TapSkip { s -> ctl.skip(s) } }
                     VideoSurface(
-                        ctl.player, st.width, st.height, ctl.lens, Modifier.fillMaxSize(), onTwoFinger = { pinching = it },
+                        ctl.player, vw, vh, ctl.lens, Modifier.fillMaxSize(), onTwoFinger = { pinching = it },
                         wideRect = wideRect,
                         pictureRect = pictureRect,
                         onDoubleTap = if (!canSkip) null else { p, w -> tapSkip.tap(if (p.x < w / 2) -1 else 1, skipScope) },
@@ -218,13 +228,14 @@ fun PlayerScreen(
                     if (canAim && chrome && wr != null) AimCrosshair(wr, aimPos, ctl.crosshair, ctl.aimSent) { p -> ctl.aimAt(p.x, p.y) }
                     else androidx.compose.runtime.SideEffect { crosshairAt.value = null }
                     TapSkipRipple(tapSkip, Modifier.fillMaxSize())
-                    StatusOverlay(st, ctl, Modifier.align(Alignment.Center))
+                    StatusOverlay(stState, ctl, Modifier.align(Alignment.Center))
                     if (below || side) Hint(ctl, Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp))
                 }
                 if (below) Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(panelH).background(C.bg)) {
-                    PlayerStrip(ctl, st, now, roomy = false, wide = !narrow, panel = true, modifier = Modifier.padding(start = 8.dp, end = 8.dp, top = 8.dp, bottom = 4.dp))
+                    PlayerStrip(ctl, stState, now, roomy = false, wide = !narrow, panel = true, modifier = Modifier.padding(start = 8.dp, end = 8.dp, top = 8.dp, bottom = 4.dp))
                     Box(Modifier.fillMaxWidth().height(1.dp).background(C.line))
-                    ClipList(ctl, st, Modifier.weight(1f).fillMaxWidth())
+                    EventsHeader(ctl, onSeeAll = { onEvents(sn, ctl.day) }, onClose = { eventsOpen = false })
+                    ClipList(ctl, stState, Modifier.weight(1f).fillMaxWidth())
                 }
                 if (chrome) {
                     Row(
@@ -232,29 +243,34 @@ fun PlayerScreen(
                             .clearOfCutout().padding(top = 6.dp).height(52.dp).padding(horizontal = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        // Back, the camera's name and how it's reached: one see-through pill.
+                        // One see-through pill in two halves: back + the camera's name, then how it's reached (tap: stats).
                         Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
                             Row(
                                 Modifier.weight(1f, fill = false).fadeUnderCrosshair().height(40.dp).clip(RoundedCornerShape(20.dp)).background(Color(0x59000000))
-                                    .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(20.dp)).padding(end = 10.dp),
+                                    .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(20.dp)),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Box(Modifier.size(40.dp).clip(CircleShape).clickable(onClick = onClose), contentAlignment = Alignment.Center) {
+                                Row(
+                                    Modifier.weight(1f, fill = false).fillMaxHeight().clickable(onClick = onClose)
+                                        .padding(start = 10.dp, end = if (ctl.route == null) 14.dp else 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
                                     Icon(Ic.back, "Back", tint = Color.White, modifier = Modifier.size(20.dp))
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(ctl.device?.name ?: sn, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
-                                Text(ctl.device?.name ?: sn, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-                                RouteBadge(ctl.route, Modifier.padding(start = 8.dp).clip(RoundedCornerShape(12.dp)).clickable { stats = !stats }, iconOnly = tiny)
+                                RouteHalf(ctl.route, Modifier.clickable { stats = !stats }, iconOnly = tiny)
                             }
                             Spacer(Modifier.width(8.dp))
                         }
                         // Live and the recordings are this one view; beside it, the Events page (this camera, this day).
-                        Box(Modifier.fadeUnderCrosshair()) { PlayerTabs(playerActions(), selected = "", narrow = tiny) { onEvents(sn, ctl.day) } }
+                        Box(Modifier.fadeUnderCrosshair()) { PlayerTabs(playerActions(), selected = if (eventsOpen) "events" else "", narrow = tiny) { eventsOpen = !eventsOpen } }
                         Spacer(Modifier.width(2.dp))
-                        Box(Modifier.fadeUnderCrosshair()) { MoreMenu(ctl, st, onAny = poke, media = media, pip = if (Pip.supported(activity)) ({ Pip.enter(activity) }) else null) }
+                        Box(Modifier.fadeUnderCrosshair()) { MoreMenu(ctl, stState, onAny = poke, media = media, pip = if (Pip.supported(activity)) ({ Pip.enter(activity) }) else null) }
                     }
                 }
                 if (stats && chrome) StatsPanel(
-                    ctl, st,
+                    ctl, stState,
                     Modifier.align(Alignment.TopStart).clearOfCutout().padding(start = 6.dp, top = 64.dp)
                         .width(minOf(320.dp, boxW - 12.dp)).heightIn(max = (boxH - 64.dp - (if (below) panelH else if (side) 0.dp else stripH) - 12.dp).coerceAtLeast(120.dp)),
                 ) { stats = false }
@@ -264,7 +280,7 @@ fun PlayerScreen(
                         .background(Color(0x99000000), RoundedCornerShape(8.dp)).padding(horizontal = 10.dp, vertical = 6.dp))
                 }
                 if (chrome && !below && !side) PlayerStrip(
-                    ctl, st, now, roomy = roomyStrip, wide = !narrow,
+                    ctl, stState, now, roomy = roomyStrip, wide = !narrow,
                     modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                         .onSizeChanged { stripH = with(density) { it.height.toDp() } }
                         .background(androidx.compose.ui.graphics.Brush.verticalGradient(listOf(Color.Transparent, Color(0xC0000000))))
@@ -281,7 +297,7 @@ fun PlayerScreen(
                     val gapRight = with(density) { pr?.let { (boxW.toPx() - it.right).coerceAtLeast(0f).toDp() } ?: 0.dp }
                     val lift = if (below) panelH else if (side) 0.dp else stripH
                     // The PTZ lens's zoom rides above the joystick (or the pad), map-style, whenever that lens is in view.
-                    val zoomable = (ctl.dualLens || LensView.stacked(st.width, st.height)) && LensView.ptzVisible(ctl.lens, st.width, st.height)
+                    val zoomable = (ctl.dualLens || LensView.stacked(vw, vh)) && LensView.ptzVisible(ctl.lens, vw, vh)
                     Column(
                         Modifier.align(Alignment.BottomEnd).padding(bottom = lift).clearOfCutout()
                             .padding(end = gapRight + 10.dp, bottom = 4.dp).fadeUnderCrosshair(),
@@ -312,20 +328,45 @@ fun PlayerScreen(
                                 var more by rememberSaveable { mutableStateOf(false) }
                                 PtzMoreButton(Modifier.align(Alignment.BottomEnd).padding(bottom = 4.dp)) { more = true }
                                 if (more) PtzMoreSheet(ctl) { more = false }
-                            } else Box(
-                                Modifier.size(52.dp).clip(CircleShape).background(Color(0x40000000)).border(1.dp, Color(0x33FFFFFF), CircleShape)
-                                    .clickable { ptzOpen = true },
-                                contentAlignment = Alignment.Center,
-                            ) { Icon(Ic.joystick, "Pan and tilt", tint = Color.White, modifier = Modifier.size(26.dp)) }
+                            } else Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Box(
+                                    Modifier.size(52.dp).clip(CircleShape).background(Color(0x40000000)).border(1.dp, Color(0x33FFFFFF), CircleShape)
+                                        .clickable { ptzOpen = true },
+                                    contentAlignment = Alignment.Center,
+                                ) { Icon(Ic.joystick, "Pan and tilt", tint = Color.White, modifier = Modifier.size(26.dp)) }
+                                // Turned away from home (from here): one tap takes it back.
+                                if (ctl.ptzAway) {
+                                    Spacer(Modifier.height(10.dp))
+                                    Box(
+                                        Modifier.size(44.dp).clip(CircleShape).background(Color(0x40000000)).border(1.dp, Color(0x33FFFFFF), CircleShape)
+                                            .clickable { ctl.goToPreset(null) },
+                                        contentAlignment = Alignment.Center,
+                                    ) { Icon(Ic.home, "Back to home position", tint = Color.White, modifier = Modifier.size(22.dp)) }
+                                }
+                            }
                         }
                     }
                 }
             }
             if (side) Column(Modifier.width(360.dp).fillMaxHeight().background(C.bg).clearOfCutout()) {
-                PlayerStrip(ctl, st, now, roomy = false, wide = false, panel = true, modifier = Modifier.padding(start = 8.dp, end = 8.dp, top = 12.dp, bottom = 4.dp))
+                PlayerStrip(ctl, stState, now, roomy = false, wide = false, panel = true, modifier = Modifier.padding(start = 8.dp, end = 8.dp, top = 12.dp, bottom = 4.dp))
                 Box(Modifier.fillMaxWidth().height(1.dp).background(C.line))
-                ClipList(ctl, st, Modifier.weight(1f).fillMaxWidth())
+                EventsHeader(ctl, onSeeAll = { onEvents(sn, ctl.day) }, onClose = { eventsOpen = false })
+                ClipList(ctl, stState, Modifier.weight(1f).fillMaxWidth())
             }
+            if (drawerBeside) Column(Modifier.width(340.dp).fillMaxHeight().background(C.bg).clearOfCutout().padding(top = 6.dp)) {
+                EventsHeader(ctl, onSeeAll = { onEvents(sn, ctl.day) }, onClose = { eventsOpen = false })
+                ClipList(ctl, stState, Modifier.weight(1f).fillMaxWidth())
+            }
+        }
+        // A phone: the drawer over the picture's right side (the picture keeps playing beside it).
+        if (drawer && !drawerBeside) Column(
+            Modifier.align(Alignment.TopEnd).fillMaxHeight().width(minOf(340.dp, boxW * 0.86f))
+                .background(C.bg.copy(alpha = 0.97f)).clearOfCutout().padding(top = 6.dp),
+        ) {
+            EventsHeader(ctl, onSeeAll = { onEvents(sn, ctl.day) }, onClose = { eventsOpen = false })
+            // Over the picture: picking an event closes it, so the clip isn't hidden behind the list.
+            ClipList(ctl, stState, Modifier.weight(1f).fillMaxWidth(), onPicked = { eventsOpen = false })
         }
     }
     }
@@ -337,10 +378,11 @@ fun PlayerScreen(
  */
 @Composable
 private fun PlayerStrip(
-    ctl: PlayerController, st: StreamPlayer.State, now: androidx.compose.runtime.State<Long>, roomy: Boolean, wide: Boolean, modifier: Modifier,
+    ctl: PlayerController, stState: androidx.compose.runtime.State<StreamPlayer.State>, now: androidx.compose.runtime.State<Long>, roomy: Boolean, wide: Boolean, modifier: Modifier,
     /** Atop the clip list (anchored at its top): nothing may appear above the timeline, or it would move under a finger. */
     panel: Boolean = false,
 ) {
+    val st by stState
     val live = ctl.tab == "live"
     val nowMs = now.value
     val clipStyle = ctl.mode == "clip" || (ctl.mode == null && !ctl.timelineView)
@@ -536,17 +578,21 @@ private fun PlayerTabs(tabs: List<CameraAction>, selected: String, narrow: Boole
     }
 }
 
-/** Local (same network as the HomeBase) or Remote (over the internet; "Relay" when through a eufy relay). */
+/**
+ * Local (same network as the HomeBase) or Remote (over the internet; "Relay" when through a eufy relay): the right
+ * half of the player's top pill, filled with its colour and parted from the name by a line of it.
+ */
 @Composable
-private fun RouteBadge(route: String?, modifier: Modifier = Modifier, iconOnly: Boolean = false) {
+private fun RouteHalf(route: String?, modifier: Modifier = Modifier, iconOnly: Boolean = false) {
     if (route == null) return
     val local = route == "local"
     val label = when (route) { "local" -> "Local"; "relay" -> "Relay"; else -> "Remote" }
     // Local (straight to the HomeBase on this network): neon green. Over the internet: neon blue.
     val tint = if (local) Color(0xFF39FF88) else Color(0xFF3DC8FF)
+    Box(Modifier.width(1.dp).fillMaxHeight().background(tint.copy(alpha = 0.45f)))
     Row(
-        modifier.background(tint.copy(alpha = 0.16f), RoundedCornerShape(12.dp)).border(1.dp, tint.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
-            .padding(horizontal = if (iconOnly) 6.dp else 9.dp, vertical = 4.dp),
+        modifier.fillMaxHeight().background(tint.copy(alpha = 0.18f))
+            .padding(start = if (iconOnly) 9.dp else 10.dp, end = if (iconOnly) 11.dp else 14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(if (local) Ic.home else Ic.globe, label, tint = tint, modifier = Modifier.size(18.dp))
@@ -562,7 +608,8 @@ private fun RouteBadge(route: String?, modifier: Modifier = Modifier, iconOnly: 
  * rate, buffer and frame rate, with the last minute of each as a graph. Opened by tapping the connection badge.
  */
 @Composable
-private fun StatsPanel(ctl: PlayerController, st: StreamPlayer.State, modifier: Modifier, onClose: () -> Unit) {
+private fun StatsPanel(ctl: PlayerController, stState: androidx.compose.runtime.State<StreamPlayer.State>, modifier: Modifier, onClose: () -> Unit) {
+    val st by stState
     val n = 120 // samples kept: one per 0.5 s = the last minute
     val rate = remember { FloatArray(n) } // kbit/s
     val buffer = remember { FloatArray(n) } // ms
@@ -857,9 +904,10 @@ private fun shortDay(d: java.time.LocalDate): String {
 /** The menu: lens, speed, timeline zoom, sound, and the day's totals. */
 @Composable
 private fun MoreMenu(
-    ctl: PlayerController, st: StreamPlayer.State, onAny: () -> Unit, eventsInMenu: Boolean = false, onOpen: (Boolean) -> Unit = {},
+    ctl: PlayerController, stState: androidx.compose.runtime.State<StreamPlayer.State>, onAny: () -> Unit, eventsInMenu: Boolean = false, onOpen: (Boolean) -> Unit = {},
     media: MediaActions? = null, pip: (() -> Unit)? = null,
 ) {
+    val st by stState
     var open by remember { mutableStateOf(false) }
     Box {
         Box(Modifier.size(40.dp).clip(CircleShape).background(Color(0x59000000)).border(1.dp, Color(0x33FFFFFF), CircleShape).clickable { open = true; onOpen(true); onAny() }, contentAlignment = Alignment.Center) {
@@ -871,27 +919,33 @@ private fun MoreMenu(
                 // Live, the S4 sends the lens chosen (picture-in-picture too); recordings are both lenses, cropped here.
                 val pipOk = ctl.tab == "live" && ctl.dualLens
                 val inPip = ctl.lens == "pip" || ctl.lens == "pipptz"
-                if (dual) MenuRow("Lens") {
+                if (dual) MenuRow("Lens", Ic.lens) {
                     val opts = listOf("both" to "Both", "wide" to "Wide", "ptz" to "PTZ") + (if (pipOk) listOf("pip" to "PiP") else emptyList())
                     val sel = if (inPip) (if (pipOk) "pip" else "both") else ctl.lens
                     Segmented(opts, sel, small = true) { if (!(it == "pip" && inPip)) ctl.chooseLens(it); onAny() }
                 }
-                if (dual && pipOk && inPip) MenuRow("Main picture") {
+                if (dual && pipOk && inPip) MenuRow("Main picture", IcX.pip) {
                     Segmented(listOf("pip" to "Wide", "pipptz" to "PTZ"), ctl.lens, small = true) { ctl.chooseLens(it); onAny() }
                 }
-                if (ctl.tab == "playback" && ctl.timelineView && ctl.mode != "clip") MenuRow("Speed") {
+                if (ctl.tab == "playback" && ctl.timelineView && ctl.mode != "clip") MenuRow("Speed", Ic.fastForward) {
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) { for (sp in listOf(1, 2, 4, 8, 16)) Chip("$sp×", ctl.speed == sp, small = true) { ctl.changeSpeed(sp); onAny() } }
                 }
-                if (!ctl.timelineView) MenuRow("When a clip ends") {
+                if (!ctl.timelineView) MenuRow("When a clip ends", Ic.repeat) {
                     Segmented(listOf("next" to "Next", "loop" to "Loop", "stop" to "Stop"), ctl.clipEnd, small = true) { ctl.chooseClipEnd(it); onAny() }
                 }
-                if (ctl.tab == "live" && dual && ctl.device?.hasPtz == true && LensView.wideVisible(ctl.lens, st.width, st.height)) MenuRow("Aim crosshair") {
+                if (ctl.tab == "live" && dual && ctl.device?.hasPtz == true && LensView.wideVisible(ctl.lens, st.width, st.height)) MenuRow("Aim crosshair", Ic.target) {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         for (s in CrosshairStyle.entries) CrosshairSwatch(s, ctl.crosshair == s) { ctl.chooseCrosshair(s); onAny() }
                     }
                 }
+                // Live view resolution, as eufy's app offers it for this camera (short labels to fit the menu).
+                androidx.compose.runtime.LaunchedEffect(Unit) { if (ctl.tab == "live") ctl.loadResolution() }
+                val res = ctl.resolution
+                if (ctl.tab == "live" && res != null && res.options.isNotEmpty()) MenuRow("Resolution", Ic.resolution) {
+                    Segmented(res.options.map { it.value.toString() to shortResolution(it.label) }, res.value.toString(), small = true) { ctl.setResolution(it.toInt()); onAny() }
+                }
                 val nv = ctl.nightVision
-                if (ctl.tab == "live" && nv != null) MenuRow("Night vision") {
+                if (ctl.tab == "live" && nv != null) MenuRow("Night vision", Ic.moon) {
                     Segmented(NV_OPTIONS.map { it.first.toString() to it.second }, nv.toString(), small = true) { ctl.setNightVision(it.toInt()); onAny() }
                 }
                 if (media != null) MediaMenuItems(media, ctl, st, pip) { open = false; onOpen(false) }
@@ -901,7 +955,7 @@ private fun MoreMenu(
                     Spacer(Modifier.width(10.dp))
                     Text(if (ctl.muted) "Sound off" else "Sound on", color = C.text, fontSize = 14.sp)
                 }
-                if (eventsInMenu && ctl.events.isNotEmpty()) MenuRow("Events") {
+                if (eventsInMenu && ctl.events.isNotEmpty()) MenuRow("Events", Ic.bell) {
                     val current = ctl.playheadSec(st.positionMs)
                     // A plain scrolling column: the menu measures intrinsics, which lazy lists can't answer (crash).
                     Column(Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -925,15 +979,22 @@ private fun MoreMenu(
 }
 
 @Composable
-private fun MenuRow(label: String, content: @Composable () -> Unit) {
+private fun MenuRow(label: String, icon: ImageVector? = null, content: @Composable () -> Unit) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text(label, color = C.muted, fontSize = 12.sp)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (icon != null) {
+                Icon(icon, null, tint = C.muted, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(10.dp))
+            }
+            Text(label, color = C.muted, fontSize = 12.sp)
+        }
         content()
     }
 }
 
 @Composable
-private fun androidx.compose.foundation.layout.BoxScope.StatusOverlay(st: StreamPlayer.State, ctl: PlayerController, modifier: Modifier) {
+private fun androidx.compose.foundation.layout.BoxScope.StatusOverlay(stState: androidx.compose.runtime.State<StreamPlayer.State>, ctl: PlayerController, modifier: Modifier) {
+    val st by stState
     androidx.compose.animation.AnimatedVisibility(
         ctl.switching != null, Modifier.matchParentSize(),
         enter = androidx.compose.animation.fadeIn(), exit = androidx.compose.animation.fadeOut(),
@@ -1143,10 +1204,14 @@ private fun PtzPad(ctl: PlayerController) {
             PadButton(Ic.down, "Tilt down") { ctl.ptz(PtzOp.Move("down")) }
         }
         Spacer(Modifier.width(20.dp))
+        androidx.compose.runtime.LaunchedEffect(Unit) { ctl.loadPresets() }
         Column {
             Text("Presets · hold to save", color = Color(0xE6FFFFFF), fontSize = 12.sp, fontWeight = FontWeight.Medium)
-            Row(Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                for (i in 0..3) PresetChip(ctl, i)
+            // 2 × 2 tiles, each the slot's picture (its number small in the corner).
+            Column(Modifier.padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                for (row in 0..1) Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    for (col in 0..1) PresetChip(ctl, row * 2 + col)
+                }
             }
         }
     }
@@ -1162,9 +1227,12 @@ private fun PresetChip(ctl: PlayerController, i: Int) {
     val haptics = androidx.compose.ui.platform.LocalHapticFeedback.current
     var state by remember { mutableStateOf(0) } // 0 idle, 1 saving, 2 saved, 3 failed
     androidx.compose.runtime.LaunchedEffect(state) { if (state >= 2) { kotlinx.coroutines.delay(2_500); state = 0 } }
-    val bg = when (state) { 2 -> C.ok; 3 -> C.bad; else -> C.panel2 }
+    val pic = ctl.presetPictures[i]
+    val empty = ctl.presetSlots?.let { i !in it } ?: (pic == null)
+    val shape = RoundedCornerShape(9.dp)
     Box(
-        Modifier.size(40.dp).clip(RoundedCornerShape(9.dp)).background(bg)
+        Modifier.size(width = 72.dp, height = 48.dp).clip(shape).background(C.panel2)
+            .border(1.dp, when (state) { 2 -> C.ok; 3 -> C.bad; else -> Color(0x33FFFFFF) }, shape)
             .combinedClickable(
                 onClick = { ctl.goToPreset(i) },
                 onLongClick = {
@@ -1178,10 +1246,16 @@ private fun PresetChip(ctl: PlayerController, i: Int) {
             ),
         contentAlignment = Alignment.Center,
     ) {
+        if (pic != null && !empty) androidx.compose.foundation.Image(pic, "Preset ${i + 1}", Modifier.fillMaxSize(), contentScale = androidx.compose.ui.layout.ContentScale.Crop)
+        else if (state == 0) Text("Empty", color = C.muted, fontSize = 11.sp)
+        // The slot's number, small, in the corner.
+        Box(
+            Modifier.align(Alignment.TopStart).padding(3.dp).size(15.dp).clip(CircleShape).background(Color(0x99000000)),
+            contentAlignment = Alignment.Center,
+        ) { Text("${i + 1}", color = Color.White, fontSize = 9.sp, fontWeight = FontWeight.Bold, lineHeight = 9.sp) }
         when (state) {
-            1 -> CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = C.text)
-            2 -> Icon(Ic.check, "Saved preset ${i + 1}", tint = Color.White, modifier = Modifier.size(20.dp))
-            else -> Text("${i + 1}", color = C.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+            1 -> Box(Modifier.fillMaxSize().background(Color(0x66000000)), contentAlignment = Alignment.Center) { CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = Color.White) }
+            2 -> Box(Modifier.fillMaxSize().background(Color(0x66000000)), contentAlignment = Alignment.Center) { Icon(Ic.check, "Saved preset ${i + 1}", tint = Color.White, modifier = Modifier.size(20.dp)) }
         }
     }
 }
@@ -1251,4 +1325,31 @@ fun RoundIcon(icon: ImageVector, desc: String, plain: Boolean = false, big: Bool
         Modifier.size(size).clip(CircleShape).background(if (plain) Color.Transparent else Color(0x66000000)).clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) { Icon(icon, desc, tint = if (plain) C.text else Color.White, modifier = Modifier.size(if (big) 26.dp else 20.dp)) }
+}
+
+/** The day's events heading in the player's events panel / drawer: how many, a way to the Events page, and close. */
+@Composable
+private fun EventsHeader(ctl: PlayerController, onSeeAll: () -> Unit, onClose: () -> Unit) {
+    Row(Modifier.fillMaxWidth().padding(start = 14.dp, end = 4.dp, top = 4.dp, bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            "${dayLabel(ctl.day)} · ${plural(ctl.events.size, "event")}", color = C.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+            maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f),
+        )
+        Text(
+            "See all events", color = C.accent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable(onClick = onSeeAll).padding(horizontal = 8.dp, vertical = 8.dp),
+        )
+        Box(Modifier.size(40.dp).clip(CircleShape).clickable(onClick = onClose), contentAlignment = Alignment.Center) {
+            Icon(Ic.close, "Hide the events", tint = C.muted, modifier = Modifier.size(16.dp))
+        }
+    }
+}
+
+/** "Full HD (1080p)" → "1080p", "4K Ultra" → "4K", "2K HD" → "2K", "Medium" → "Med": eufy's labels, menu-sized. */
+private fun shortResolution(label: String): String = when {
+    label.startsWith("Full HD") -> "1080p"
+    label.startsWith("4K") -> "4K"
+    label.startsWith("2K") -> "2K"
+    label == "Medium" -> "Med"
+    else -> label
 }

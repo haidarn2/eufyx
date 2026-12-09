@@ -99,6 +99,100 @@ fun main(args: Array<String>) {
                 args.getOrNull(3)?.let { f -> File(f).writeText(dev.eufyfix.core.direct.toJson(ev.map { mapOf("id" to it.id, "start" to it.start, "end" to it.end, "startSec" to it.startSec, "endSec" to it.endSec, "types" to it.types) }).toString()) }
             }
         }
+        // watch <camera sn> [minutes] [play]: re-read today's station rows every 2 s and print each new or changed row
+        // (when it appeared against its start time, end time, frame_num). With "play", the first sighting of a row
+        // with no end time is downloaded at once, to see whether the station sends a recording still being written.
+        "watch" -> DirectBackend(store, log = { System.err.println(it) }).use { b ->
+            runBlocking {
+                b.devices()
+                val sn = args[1]
+                val until = System.currentTimeMillis() + (args.getOrNull(2)?.toLong() ?: 10) * 60_000
+                val play = args.getOrNull(3) == "play"
+                val seen = HashMap<String, String>()
+                val tried = HashSet<String>()
+                fun mask(s: String?) = s?.let { "…" + it.takeLast(4) } ?: "?"
+                var first = true
+                while (System.currentTimeMillis() < until) {
+                    val day = dev.eufyfix.core.api.HomeTime.today().format(java.time.format.DateTimeFormatter.BASIC_ISO_DATE)
+                    val t = System.currentTimeMillis()
+                    val rows = runCatching { b.db.stationDay(sn, day, fresh = true).first }.getOrElse { println("read failed: ${it.message}"); emptyList() }
+                    val now = dev.eufyfix.core.api.HomeTime.now().format(java.time.format.DateTimeFormatter.ofPattern("HH:mm:ss"))
+                    for (r in rows) {
+                        val id = dev.eufyfix.core.direct.StationDb.recordId(r)
+                        val o = r as? JsonObject ?: continue
+                        fun f(k: String) = (o[k] as? JsonPrimitive)?.content
+                        val sig = "${f("start_time")}|${f("end_time")}|${f("frame_num")}|${f("write_status")}|${f("storage_status")}|${f("storage_path")?.takeLast(30)}"
+                        if (seen[id] == sig) continue
+                        val was = seen[id]
+                        seen[id] = sig
+                        if (first) continue
+                        println("[$now, read ${System.currentTimeMillis() - t} ms] ${if (was == null) "NEW" else "CHANGED"} $id cam=${mask(f("device_sn"))} start=${f("start_time")} end=${f("end_time")} frames=${f("frame_num")} write=${f("write_status")} storage=${f("storage_status")} upd=${f("update_time")} path=…${f("storage_path")?.takeLast(36)}")
+                        if (was == null) println("    keys: ${o.keys.joinToString(",")}")
+                        val unfinished = f("end_time").let { it.isNullOrEmpty() || it.startsWith("0000") }
+                        if (play && unfinished && tried.add(id)) {
+                            val dsn = f("device_sn") ?: continue
+                            val sink = CaptureSink(null)
+                            sink.t0 = System.currentTimeMillis()
+                            val h = b.eventPlayback(dsn, id, sink)
+                            sink.done.await(90, java.util.concurrent.TimeUnit.SECONDS)
+                            h.close()
+                            sink.report("in-progress $id", System.currentTimeMillis() - sink.t0)
+                        }
+                    }
+                    if (first) println("watching ${rows.size} rows of $day (newest: ${rows.mapNotNull { (it as? JsonObject)?.get("start_time")?.let { s -> (s as? JsonPrimitive)?.content } }.maxOrNull()})")
+                    first = false
+                    kotlinx.coroutines.delay(2_000)
+                }
+            }
+        }
+        // underway <camera sn> [minutes]: wait for a recording to start (the file of the last second exists), then, as a
+        // notification would 4 s later, play it with recordingUnderWay (path found by its sweep) and report the timeline.
+        "crtable" -> CrScan.table(store, args[1], args.getOrNull(2)?.toInt() ?: 10000, args.getOrNull(3)?.toLong() ?: 1800)
+        "crplay" -> CrScan.play(store, args[1], args[2], args.getOrNull(3)?.toLong() ?: 30_000, args.getOrNull(4))
+        "crpath" -> CrScan.paths(store, args[1], args[2])
+        "crsweep" -> CrScan.sweep(store, args[1], args[2], args[3].toLong(), args[4].toLong(), args.getOrNull(5)?.toLong() ?: 1)
+        "crscan" -> CrScan.run(store, args[1], args.getOrNull(2)?.toLong() ?: 300)
+        "underway" -> DirectBackend(store, log = { if (it.startsWith("[event")) println(it) }).use { b ->
+            runBlocking {
+                b.devices()
+                val sn = args[1]
+                val until = System.currentTimeMillis() + (args.getOrNull(2)?.toLong() ?: 15) * 60_000
+                val ch = b.cameraChannel(sn)
+                val day = dev.eufyfix.core.api.HomeTime.today().format(java.time.format.DateTimeFormatter.BASIC_ISO_DATE)
+                val last = b.db.stationDay(sn, day).first.mapNotNull { ((it as JsonObject)["storage_path"] as? JsonPrimitive)?.content }.first { it.contains("/Camera") }
+                val folder = last.substringBefore("/Camera") + "/Camera%02d".format(ch)
+                val s = b.controlSession(sn)
+                val answer = java.util.concurrent.atomic.AtomicReference<kotlinx.coroutines.CompletableDeferred<Int>?>(null)
+                s.frameListeners += { f -> if (f.commandId == dev.eufyfix.core.direct.Cmd.DOWNLOAD_VIDEO && f.channel == ch && f.dataType == 0 && f.data.size >= 4) answer.get()?.complete((f.data[0].toInt() and 0xFF) or ((f.data[1].toInt() and 0xFF) shl 8) or ((f.data[2].toInt() and 0xFF) shl 16) or (f.data[3].toInt() shl 24)) }
+                val fmt = java.time.format.DateTimeFormatter.ofPattern("yyyyMMddHHmmss")
+                println("waiting for a recording in $folder")
+                var startSec = 0L
+                while (startSec == 0L && System.currentTimeMillis() < until) {
+                    val sec = System.currentTimeMillis() / 1000 - 1
+                    val st = java.time.Instant.ofEpochSecond(sec).atZone(dev.eufyfix.core.api.HomeTime.zone).format(fmt)
+                    val d = kotlinx.coroutines.CompletableDeferred<Int>(); answer.set(d)
+                    s.sendStringPair(dev.eufyfix.core.direct.Cmd.DOWNLOAD_VIDEO, "$folder/${st.take(6)}/$st/$st.zxvideo", s.adminUserId, ch)
+                    val code = kotlinx.coroutines.withTimeoutOrNull(1_500) { d.await() }
+                    if (code == 0) { startSec = sec; s.sendIntString(dev.eufyfix.core.direct.Cmd.DOWNLOAD_CANCEL, ch, 0, s.adminUserId, ch) }
+                    else kotlinx.coroutines.delay(maxOf(50L, 1000 - System.currentTimeMillis() % 1000 + 50))
+                }
+                if (startSec == 0L) { println("no recording started"); return@runBlocking }
+                println("recording started at ${java.time.Instant.ofEpochSecond(startSec).atZone(dev.eufyfix.core.api.HomeTime.zone).toLocalTime()}; opening 4 s later as a notification would")
+                kotlinx.coroutines.delay(4_000)
+                val sink = CaptureSink(null)
+                val t0 = System.currentTimeMillis(); sink.t0 = t0
+                val perSec = java.util.TreeMap<Long, String>()
+                sink.onVideoHook = { key, ts, _, _, _ ->
+                    val k = (System.currentTimeMillis() - t0) / 1000
+                    perSec.merge(k, "1|${System.currentTimeMillis() - ts}") { a, _ -> "${a.substringBefore('|').toInt() + 1}|${System.currentTimeMillis() - ts}" }
+                }
+                val h = b.recordingUnderWay(sn, null, startSec + 4, sink)
+                sink.done.await(4, java.util.concurrent.TimeUnit.MINUTES)
+                h.close()
+                sink.report("under way", System.currentTimeMillis() - t0)
+                println("  per second of wall time: frames|lag behind real time (ms) of the newest: ${perSec.entries.joinToString(" ") { "${it.key}:${it.value}" }}")
+            }
+        }
         "thumb" -> DirectBackend(store, log = { System.err.println(it) }).use { b ->
             runBlocking {
                 val t0 = System.currentTimeMillis()

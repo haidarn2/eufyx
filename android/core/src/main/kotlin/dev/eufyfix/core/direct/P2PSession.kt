@@ -147,6 +147,9 @@ internal class P2PSession(
     private class Held(val body: ByteArray)
     private val reorder = Array(4) { HashMap<Int, Held>() }
     private val reorderDeadline = LongArray(4)
+    /** Video reorder measurements (holes, how long a resend took to fill one, why one was given up), logged every 30 s. */
+    private var rsSince = 0L; private var rsHoles = 0; private var rsFilled = 0; private var rsWaitMax = 0L; private var rsWaitSum = 0L
+    private var rsHeldMax = 0; private var rsByCap = 0; private var rsByDeadline = 0; private var rsNextLog = 0L
     private class Pending(val header: P2PWire.FrameHeader?, var buf: ByteArray, var filled: Int)
     private val pending = arrayOfNulls<Pending>(4)
 
@@ -158,8 +161,8 @@ internal class P2PSession(
     /** Wait for the handshake; throws [P2PUnreachableException] after `timeoutMs`. */
     suspend fun awaitConnected(timeoutMs: Long = if (cloud != null) 40_000 else 20_000) {
         withTimeoutOrNull(timeoutMs) { connectedSignal.await() }
-            ?: throw P2PUnreachableException("HomeBase $stationSn could not be reached in ${timeoutMs / 1000} s (${lookupProgress()})")
-        if (closed.get()) throw P2PUnreachableException("session to $stationSn closed before connecting: $closeReason")
+            ?: throw P2PUnreachableException("HomeBase ${stationSn.takeLast(4)} could not be reached in ${timeoutMs / 1000} s (${lookupProgress()})")
+        if (closed.get()) throw P2PUnreachableException("session to ${stationSn.takeLast(4)} closed before connecting: $closeReason")
     }
 
     /** Wait for the level-2 key; false when the station offers none (or it did not arrive in time). */
@@ -267,7 +270,14 @@ internal class P2PSession(
             }
         }
         for (d in resend) sendTo(p, d)
-        for (dt in 0 until 4) if (reorder[dt].isNotEmpty() && now >= reorderDeadline[dt]) abandonHole(dt)
+        for (dt in 0 until 4) if (reorder[dt].isNotEmpty() && now >= reorderDeadline[dt]) { if (dt == P2PWire.DT_VIDEO) rsByDeadline++; abandonHole(dt) }
+        if (rsHoles > 0 && now >= rsNextLog) {
+            if (rsNextLog != 0L) {
+                log("[p2p $label] video reorder (cap $REORDER_CAP): $rsHoles holes, $rsFilled filled (avg ${if (rsFilled > 0) rsWaitSum / rsFilled else 0} ms, max $rsWaitMax ms), most held $rsHeldMax, given up $rsByCap at the cap, $rsByDeadline at the deadline")
+                rsHoles = 0; rsFilled = 0; rsWaitMax = 0; rsWaitSum = 0; rsHeldMax = 0; rsByCap = 0; rsByDeadline = 0
+            }
+            rsNextLog = now + 30_000_000_000L
+        }
     }
 
     private fun sendLookups() {
@@ -612,7 +622,11 @@ internal class P2PSession(
         }
         val held = reorder[dataType]
         if (!held.containsKey(s)) held[s] = Held(b.copyOfRange(8, len))
-        if (held.size > 128) { abandonHole(dataType); return }
+        if (dataType == P2PWire.DT_VIDEO) {
+            if (rsSince == 0L) { rsSince = System.nanoTime(); rsHoles++ }
+            rsHeldMax = maxOf(rsHeldMax, held.size)
+        }
+        if (held.size > REORDER_CAP) { if (dataType == P2PWire.DT_VIDEO) rsByCap++; abandonHole(dataType); return }
         if (held.size == 1) reorderDeadline[dataType] = System.nanoTime() + (if (dataType == P2PWire.DT_VIDEO) 700 else 250) * 1_000_000L
     }
 
@@ -626,6 +640,10 @@ internal class P2PSession(
             reassemble(dt, h.body, 0, h.body.size)
         }
         if (held.isNotEmpty()) reorderDeadline[dt] = System.nanoTime() + (if (dt == P2PWire.DT_VIDEO) 700 else 250) * 1_000_000L
+        else if (dt == P2PWire.DT_VIDEO && rsSince != 0L) {
+            val w = (System.nanoTime() - rsSince) / 1_000_000L
+            rsSince = 0L; rsFilled++; rsWaitSum += w; rsWaitMax = maxOf(rsWaitMax, w)
+        }
     }
 
     private fun abandonHole(dt: Int) {
@@ -637,7 +655,10 @@ internal class P2PSession(
         val last = lastSeq[dt]
         val earliest = held.keys.minByOrNull { (it - last) and 0xffff }!!
         lastSeq[dt] = (earliest - 1) and 0xffff
+        val video = dt == P2PWire.DT_VIDEO
+        if (video) rsSince = 0L
         drainReorder(dt)
+        if (video && held.isNotEmpty()) rsSince = System.nanoTime()
     }
 
     private fun videoGap() {
@@ -967,30 +988,45 @@ internal class P2PSession(
         val done = CompletableDeferred<List<JsonElement>>()
         val acc = java.io.ByteArrayOutputStream()
         var chunks = 0
+        // Text or zlib is decided once, from the answer's first two bytes. A compressed answer (`res_unzip: 0`) is
+        // inflated as it comes by one Inflater (complete once it reaches its end), not again from the start per chunk.
+        val kind = java.util.concurrent.atomic.AtomicInteger(KIND_UNKNOWN)
+        val zlib = java.util.concurrent.atomic.AtomicReference<DatabaseText.ZlibText?>()
+        fun settle(r: DatabaseText.Result?) {
+            when (r) {
+                is DatabaseText.Rows -> done.complete(r.rows)
+                is DatabaseText.Refused -> done.completeExceptionally(IllegalStateException("$table refused: ${r.code}"))
+                null -> {}
+            }
+        }
         dbWaiter = dbWaiter@{ chunk ->
-            acc.write(chunk)
             chunks++
-            // A compressed answer (`res_unzip: 0`): a zlib stream, complete once it inflates to its end.
-            if (DatabaseText.looksZlib(acc.toByteArray())) {
-                DatabaseText.inflate(acc.toByteArray())?.let { text ->
-                    when (val r = DatabaseText.firstTableRows(text)) {
-                        is DatabaseText.Rows -> done.complete(r.rows)
-                        is DatabaseText.Refused -> done.completeExceptionally(IllegalStateException("$table refused: ${r.code}"))
-                        null -> {}
-                    }
+            when (kind.get()) {
+                KIND_ZLIB -> {
+                    zlib.get()?.push(chunk)?.let { settle(DatabaseText.firstTableRows(it)) }
+                    return@dbWaiter
                 }
-                return@dbWaiter
+                KIND_TEXT -> acc.write(chunk)
+                else -> {
+                    acc.write(chunk)
+                    if (acc.size() < 2) return@dbWaiter
+                    val head = acc.toByteArray()
+                    if (DatabaseText.looksZlib(head)) {
+                        val z = DatabaseText.ZlibText().also { zlib.set(it) }
+                        kind.set(KIND_ZLIB)
+                        acc.reset()
+                        z.push(head)?.let { settle(DatabaseText.firstTableRows(it)) }
+                        return@dbWaiter
+                    }
+                    kind.set(KIND_TEXT)
+                }
             }
             // Re-parsing everything so far on every chunk is quadratic on a big day (and runs on the pump thread):
             // try only when this chunk could close the object, or now and then in case it ends in padding.
             var end = chunk.size - 1
             while (end >= 0 && (chunk[end].toInt() and 0xFF).let { it == 0 || it == 0x20 || it == 0x0A || it == 0x0D || it == 0x09 }) end--
             val mayClose = end >= 0 && (chunk[end] == '}'.code.toByte() || chunk[end] == ']'.code.toByte())
-            if (mayClose || chunks % 16 == 0) when (val r = DatabaseText.firstTableRows(String(acc.toByteArray(), Charsets.UTF_8))) {
-                is DatabaseText.Rows -> done.complete(r.rows)
-                is DatabaseText.Refused -> done.completeExceptionally(IllegalStateException("$table refused: ${r.code}"))
-                null -> {}
-            }
+            if (mayClose || chunks % 16 == 0) settle(DatabaseText.firstTableRows(String(acc.toByteArray(), Charsets.UTF_8)))
         }
         try {
             val inner = linkedMapOf<String, Any?>("cmd" to innerCmd)
@@ -1004,7 +1040,7 @@ internal class P2PSession(
             var rows: List<JsonElement>? = null
             while (rows == null && System.currentTimeMillis() < deadline) {
                 rows = withTimeoutOrNull(minOf(500L, maxOf(1L, deadline - System.currentTimeMillis()))) { done.await() }
-                if (rows == null && acc.size() > 0 && !DatabaseText.looksZlib(acc.toByteArray())) when (val r = DatabaseText.firstTableRows(String(acc.toByteArray(), Charsets.UTF_8))) {
+                if (rows == null && kind.get() == KIND_TEXT) when (val r = DatabaseText.firstTableRows(String(acc.toByteArray(), Charsets.UTF_8))) {
                     is DatabaseText.Rows -> rows = r.rows
                     is DatabaseText.Refused -> throw IllegalStateException("$table refused: ${r.code}")
                     null -> {}
@@ -1012,13 +1048,14 @@ internal class P2PSession(
             }
             rows ?: run {
                 dbTimedOutAt = System.currentTimeMillis()
-                throw IllegalStateException("$stationSn sent no complete $table")
+                throw IllegalStateException("${stationSn.takeLast(4)} sent no complete $table")
             }
         } catch (e: kotlinx.coroutines.CancellationException) {
             if (!done.isCompleted) dbTimedOutAt = System.currentTimeMillis()
             throw e
         } finally {
             dbWaiter = null
+            zlib.get()?.close()
         }
     }
 
@@ -1071,6 +1108,8 @@ internal class P2PSession(
     }
 
     companion object {
+        /** Datagrams held behind a hole before it's given up on (the video window is 700 ms). */
+        const val REORDER_CAP = 128
         /** Close reason when the OS refuses to send to the LAN (Android's local network permission). */
         /** The LAN gets this head start before the cloud lookup (a LAN answer takes ~0.3 s). */
         const val CLOUD_DELAY_NS = 1_200_000_000L
@@ -1093,6 +1132,10 @@ internal class P2PSession(
         /** EUFY_NO_FAST_LAN=1 turns the LAN shortcut off (for comparing, or a station that minds). */
         private val FAST_LAN = try { System.getenv("EUFY_NO_FAST_LAN") == null } catch (_: Exception) { true }
         val STATION_TABLE_QUERY = "ff00000087030000".unhex()
+        /** What a database answer turned out to be (from its first bytes). */
+        private const val KIND_UNKNOWN = 0
+        private const val KIND_TEXT = 1
+        private const val KIND_ZLIB = 2
     }
 }
 
@@ -1134,6 +1177,40 @@ internal object DatabaseText {
         } finally {
             inf.end()
         }
+    }
+
+    /** A zlib answer inflated chunk by chunk with one [java.util.zip.Inflater]; [close] when done with it. */
+    class ZlibText : AutoCloseable {
+        private val inf = java.util.zip.Inflater()
+        private val out = java.io.ByteArrayOutputStream()
+        private val buf = ByteArray(64 * 1024)
+        private var failed = false
+
+        /** Feed the next chunk: the whole text once the stream has ended (once), else null (incomplete or broken). */
+        @Synchronized
+        fun push(chunk: ByteArray): String? {
+            if (failed || inf.finished()) return null
+            try {
+                inf.setInput(chunk)
+                while (!inf.finished()) {
+                    val n = inf.inflate(buf)
+                    if (n == 0) {
+                        if (inf.needsInput()) return null // the rest is in a later chunk
+                        failed = true // a preset dictionary, or no progress: not an answer we can read
+                        return null
+                    }
+                    out.write(buf, 0, n)
+                    if (out.size() > 64 * 1024 * 1024) { failed = true; return null }
+                }
+                return String(out.toByteArray(), Charsets.UTF_8)
+            } catch (_: Exception) {
+                failed = true
+                return null
+            }
+        }
+
+        @Synchronized
+        override fun close() { failed = true; inf.end() }
     }
 
     fun firstTableRows(text: String): Result? {

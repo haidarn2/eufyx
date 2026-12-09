@@ -56,10 +56,9 @@ private val edge = Color(0x40FFFFFF)
  * A camera card's on/off switch, over the picture's top-right corner: a small see-through capsule whose knob (with a
  * power glyph) slides right and turns the track green when the camera is on.
  *
- * Turning on is one tap. Turning off asks first: the tap opens a red "Turn off" pill beside the switch, which does
- * it; tapping the switch again (or waiting 4 s) cancels, so a stray double tap never switches a camera off. While the
- * station works on it the knob sits at the new side with a spinner; success ticks, failure buzzes, snaps back and
- * says so for a few seconds.
+ * One tap switches it either way (no "Turn off" question: the user asked for one tap). While the station works on
+ * it the knob sits at the new side with a spinner; success ticks, failure buzzes, snaps back and says so in a pill
+ * beside the switch for a few seconds.
  *
  * `pending`: the state being asked for while a command runs (null when idle). `onSwitch(on, done)` sends it and calls
  * `done(null)` once the station confirmed it, or `done(error)`.
@@ -135,11 +134,7 @@ internal fun PowerSwitch(
         Box(
             Modifier.size(width = TRACK_W + 10.dp, height = 44.dp)
                 .clickable(enabled = !busy, role = Role.Switch) {
-                    when {
-                        confirming -> confirming = false
-                        on -> { confirming = true; haptics.performHapticFeedback(HapticFeedbackType.ContextClick) }
-                        else -> send(true)
-                    }
+                    send(!on)
                 }
                 .semantics {
                     contentDescription = "$name power"

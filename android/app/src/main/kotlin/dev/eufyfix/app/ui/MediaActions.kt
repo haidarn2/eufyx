@@ -213,7 +213,8 @@ class MediaActions(private val ctl: PlayerController, context: Context) {
         clipHandle = null
         savingClip = null
         scope.launch {
-            if (res.ok) {
+            // A download that stopped early (went quiet, session lost, too slow) is a cut-off clip: not shared as the event.
+            if (res.ok && res.error == null) {
                 withContext(Dispatchers.IO) { quiet { MediaSaver.publish(app, file) } }
                 ctl.showHint("Clip saved to ${MediaSaver.MOVIES}")
                 quiet { MediaSaver.share(app, file.uri, "video/mp4", title) }

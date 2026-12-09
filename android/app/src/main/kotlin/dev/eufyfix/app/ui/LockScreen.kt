@@ -112,7 +112,9 @@ fun LockCard(d: Device, onClick: () -> Unit) {
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(Modifier.size(36.dp).clip(RoundedCornerShape(10.dp)).background(stateColor(locked).copy(alpha = 0.16f)), contentAlignment = Alignment.Center) {
+        val pic = devicePicture(d.model)
+        if (pic != null) DevicePicture(pic, 40.dp)
+        else Box(Modifier.size(36.dp).clip(RoundedCornerShape(10.dp)).background(stateColor(locked).copy(alpha = 0.16f)), contentAlignment = Alignment.Center) {
             Icon(if (locked == false) IcLock.open else Ic.lock, null, tint = stateColor(locked), modifier = Modifier.size(19.dp))
         }
         Spacer(Modifier.width(12.dp))

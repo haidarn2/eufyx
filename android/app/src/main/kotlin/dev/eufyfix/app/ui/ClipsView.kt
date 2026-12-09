@@ -12,6 +12,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -25,10 +26,16 @@ import dev.eufyfix.app.media.StreamPlayer
  * rows like the Events page's, the one playing highlighted and kept in view (while live: the newest).
  */
 @Composable
-fun ClipList(ctl: PlayerController, @Suppress("UNUSED_PARAMETER") st: StreamPlayer.State, modifier: Modifier) {
+fun ClipList(ctl: PlayerController, stState: androidx.compose.runtime.State<StreamPlayer.State>, modifier: Modifier, onPicked: () -> Unit = {}) {
+    val st by stState
     val events = ctl.events
     val list = rememberLazyListState()
-    val current = ctl.clip?.id
+    // The one tapped (at once), else the clip playing, else (24/7) the event the picture is in.
+    val head = ctl.headSec(st)
+    val under = if (head == null || ctl.tab != "playback") null else events.firstOrNull { head >= it.startSec - 2 && head <= it.endSec }?.id
+    val playing = ctl.clip?.id ?: under
+    LaunchedEffect(ctl.picked, playing) { if (ctl.picked != null && ctl.picked == playing) ctl.picked = null }
+    val current = ctl.picked ?: playing
     LaunchedEffect(current, events) {
         val i = events.indexOfFirst { it.id == current }
         if (i >= 0) list.animateScrollToItem((i - 1).coerceAtLeast(0))
@@ -47,6 +54,6 @@ fun ClipList(ctl: PlayerController, @Suppress("UNUSED_PARAMETER") st: StreamPlay
         contentPadding = PaddingValues(start = 6.dp, end = 6.dp, top = 6.dp, bottom = 16.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-        items(events, key = { it.id }) { e -> EventRow(ctl.model, e, camera = null, selected = e.id == current) { ctl.playEvent(e) } }
+        items(events, key = { it.id }) { e -> EventRow(ctl.model, e, camera = null, selected = e.id == current) { ctl.playEvent(e); onPicked() } }
     }
 }

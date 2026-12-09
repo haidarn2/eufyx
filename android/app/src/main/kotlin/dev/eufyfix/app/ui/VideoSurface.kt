@@ -230,7 +230,8 @@ fun VideoSurface(
                     }
                 },
         ) {
-            androidx.compose.runtime.key(split) {
+            // The surface's callbacks hold the player they were made with: a new player gets a new surface.
+            androidx.compose.runtime.key(player, split) {
                 AndroidView(
                     factory = { ctx ->
                         SurfaceView(ctx).apply {

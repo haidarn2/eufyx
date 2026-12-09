@@ -7,3 +7,7 @@ local.properties
 captures/
 # Session tokens copied for desktop probes: never commit
 *.session.json
+# Release signing key settings (passwords): never commit
+keystore.properties
+*.jks
+*.keystore

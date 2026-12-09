@@ -120,4 +120,35 @@ class DeviceSpecsTest {
         assertEquals(1_700_007_200L, DeviceSpecs.snoozeOf("{\"snooze_time\":1700007200,\"startTime\":1700000000}", now)!!.untilSec)
         assertNull(DeviceSpecs.snoozeOf(b64("{\"snooze_time\":60,\"startTime\":1700000000}"), now)) // run out
     }
+
+    @Test fun liveResolutionS4() {
+        // The S4's 2730 as it holds it: cur_mode 9 = the dual view, whose quality is mode_1's.
+        val stored = Base64.getEncoder().encodeToString("{\"mode_0\":{\"quality\":0},\"mode_1\":{\"quality\":2},\"cur_mode\":9}".toByteArray())
+        assertEquals(2, DeviceSpecs.settings("T8172", mapOf(2730 to stored)).first { it.key == "liveResolution" }.value)
+        val p = DeviceSpecs.plan("liveResolution", 3, Ctx("T8172", 6, 1_700_000_000L, mapOf(2730 to stored)))
+        val w = p.wires.single() as Wire.Payload
+        assertEquals(2730, w.cmd)
+        assertEquals(mapOf("quality" to 3, "mode" to -1, "primary_view" to -1), w.payload)
+        assertEquals(6, w.channel)
+        // Only the active mode's quality changes in the upload.
+        val up = String(Base64.getDecoder().decode(p.cloud.single().value))
+        assertTrue(up, up.contains("\"mode_1\":{\"quality\":3}") && up.contains("\"mode_0\":{\"quality\":0}") && up.contains("\"cur_mode\":9"))
+        assertThrows(IllegalArgumentException::class.java) { DeviceSpecs.plan("liveResolution", 7, ctx("T8172")) }
+    }
+
+    @Test fun liveResolutionBattery() {
+        assertEquals(7, DeviceSpecs.settings("T8160", mapOf(1705 to "7")).first { it.key == "liveResolution" }.value)
+        assertEquals(5, DeviceSpecs.settings("T8160", mapOf(1705 to "0")).first { it.key == "liveResolution" }.value)
+        val p = DeviceSpecs.plan("liveResolution", 10, ctx("T8160", 3))
+        assertEquals(Wire.Direct(1705, 10, 3), p.wires.single())
+        assertEquals(listOf(1705 to "10"), cloud(p))
+    }
+
+    @Test fun snapshot() {
+        assertEquals(600, DeviceSpecs.settings("T8172", mapOf(6453 to "{\"enable\":1,\"interval\":600}")).first { it.key == "snapshot" }.value)
+        assertEquals(0, DeviceSpecs.snapshotOf("{\"enable\":0,\"interval\":1800}"))
+        val p = DeviceSpecs.plan("snapshot", 1800, ctx("T8172"))
+        assertEquals(mapOf("enable" to 1, "interval" to 1800), (p.wires.single() as Wire.Payload).payload)
+        assertEquals("{\"enable\":1,\"interval\":1800}", String(Base64.getDecoder().decode(p.cloud.single().value)))
+    }
 }

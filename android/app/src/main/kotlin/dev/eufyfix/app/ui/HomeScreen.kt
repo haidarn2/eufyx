@@ -303,6 +303,7 @@ fun HomeScreen(model: AppModel, onOpen: (sn: String, tab: String, event: Recorde
                         powerPending = model.powerPending[d.sn],
                         onPower = { on, done -> model.setPower(d.sn, on, done) },
                         snooze = { SnoozeButton(model, d.sn) },
+                        motion = { MotionButton(model, d.sn) },
                     )
                 }
             }
@@ -347,6 +348,7 @@ private fun CameraCard(
     d: Device, pic: CardPicture?, noPicture: Boolean, continuous: Boolean, onOpen: (String) -> Unit,
     powerPending: Boolean?, onPower: (Boolean, (Throwable?) -> Unit) -> Unit,
     snooze: @Composable () -> Unit = {},
+    motion: @Composable () -> Unit = {},
 ) {
     val state = d.state
     val off = state != CameraState.ON
@@ -370,6 +372,13 @@ private fun CameraCard(
                 Modifier.align(Alignment.TopStart).fillMaxWidth().background(Brush.verticalGradient(listOf(Color(0x73000000), Color.Transparent))).padding(10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                // Detection switched off from the card (or the camera's page): the camera is on but won't record events.
+                if (!off && Detections.bySn[d.sn] == false) {
+                    Text(
+                        "Detection off", color = Color(0xFF1A1300), fontSize = 11.sp, fontWeight = FontWeight.Bold,
+                        modifier = Modifier.clip(RoundedCornerShape(6.dp)).background(C.warn).padding(horizontal = 8.dp, vertical = 3.dp),
+                    )
+                }
                 if (off) {
                     Text(
                         if (state == CameraState.OFFLINE) "Offline" else "Off",
@@ -406,7 +415,7 @@ private fun CameraCard(
                     )
                 }
                 // Snooze this camera's notifications (a bell; struck through while snoozed).
-                if (state != CameraState.OFFLINE) { snooze(); Spacer(Modifier.width(4.dp)) }
+                if (state != CameraState.OFFLINE) { motion(); snooze(); Spacer(Modifier.width(4.dp)) }
                 if (state == CameraState.OFFLINE) WifiBars(null)
                 else if (!off) d.wifiRssi?.takeIf { it > -100 }?.let { WifiBars(it) }
                 Spacer(Modifier.width(10.dp))
@@ -542,7 +551,9 @@ private fun DeviceTile(d: Device, onClick: (() -> Unit)? = null) {
             .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier).padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(Modifier.size(36.dp).clip(RoundedCornerShape(10.dp)).background(C.panel2), contentAlignment = Alignment.Center) {
+        val pic = devicePicture(d.model)
+        if (pic != null) DevicePicture(pic, 40.dp)
+        else Box(Modifier.size(36.dp).clip(RoundedCornerShape(10.dp)).background(C.panel2), contentAlignment = Alignment.Center) {
             Icon(if (d.kind == DeviceKind.LOCK) Ic.lock else Ic.base, null, tint = Color(0xFFB9C0CD), modifier = Modifier.size(19.dp))
         }
         Spacer(Modifier.width(12.dp))

@@ -1,9 +1,7 @@
 package dev.eufyfix.app.ui
 
-import androidx.compose.animation.core.FloatExponentialDecaySpec
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animate
-import androidx.compose.animation.core.animateDecay
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -32,7 +30,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.text.TextMeasurer
@@ -60,7 +57,7 @@ val LIVE_RED = Color(0xFFFF3B30)
 
 /**
  * One day of a camera's recordings, touch-first: the white playhead stays fixed in the centre and the day
- * moves under it. Drag (with fling) to move through time, pinch to zoom (1 min .. 24 h) around the playhead,
+ * moves under it. Drag to move through time (it stops where the finger lifts, no fling), pinch to zoom (1 min .. 24 h) around the playhead,
  * tap a moment to jump to it. Nothing is seeked while a finger is down: one seek goes out when the timeline
  * comes to rest, so the HomeBase isn't asked to restart its feed on every drag movement. While playing, the
  * timeline follows the picture. Times are seconds since the day's midnight.
@@ -308,8 +305,6 @@ fun Timeline(
                 touching = true
                 riding = false
                 sentSec = null
-                val vt = VelocityTracker()
-                vt.addPosition(down.uptimeMillis, down.position)
                 var dragged = 0f
                 var moving = false
                 var pinched = false
@@ -332,32 +327,11 @@ fun Timeline(
                             center = clamp(center - dx / widthPx * spanNow)
                             c.consume()
                         }
-                        vt.addPosition(c.uptimeMillis, c.position)
                     }
                 } while (true)
                 when {
                     pinched -> touching = false // zoom only; keep playing where we are
-                    moving -> {
-                        val v = -vt.calculateVelocity().x / widthPx * spanNow // seconds of timeline per second
-                        if (abs(v) > spanNow * 0.15f && snapNow) {
-                            // Clips: a fling goes to the clip where it would have stopped (or the next one).
-                            val decay = FloatExponentialDecaySpec(frictionMultiplier = 2.2f)
-                            val to = clamp(decay.getTargetValue(center, v))
-                            val s = send(to)
-                            glideTo(s?.toFloat() ?: to, gesture)
-                        } else if (abs(v) > spanNow * 0.15f) {
-                            // A fling: seek to where it will stop right away, while it glides there.
-                            val decay = FloatExponentialDecaySpec(frictionMultiplier = 2.2f)
-                            send(clamp(decay.getTargetValue(center, v)))
-                            motion = scope.launch {
-                                animateDecay(center, v, decay) { value, _ ->
-                                    val c = clamp(value)
-                                    center = c
-                                    if (c != value) throw kotlinx.coroutines.CancellationException("edge")
-                                }
-                            }.also { j -> j.invokeOnCompletion { if (gesture == gestures) touching = false } }
-                        } else settle()
-                    }
+                    moving -> settle() // no fling: it stays exactly where the finger let go
                     else -> {
                         // Tap: play that moment and glide it to the playhead.
                         val to = clamp(center + (down.position.x - widthPx / 2) / widthPx * spanNow)

@@ -25,7 +25,7 @@ import java.util.concurrent.atomic.AtomicReference
  * replacement stream alongside the current one and switches to it on its first keyframe, so the picture keeps
  * going (e.g. the phone switched networks: the old stream plays on until the new one is ready).
  */
-class StreamPlayer {
+class StreamPlayer(compact: Boolean = false) {
     enum class Phase { IDLE, CONNECTING, PLAYING, ENDED, ERROR }
 
     data class State(
@@ -119,7 +119,7 @@ class StreamPlayer {
             }
         }
         override fun onError(message: String) = _state.update { it.copy(phase = Phase.ERROR, error = message, seekingTo = null) }
-    })
+    }, compact)
     private val decoderName: String get() = video.decoderName
     private val framesOut: Long get() = video.framesOut
     private val dropped: Long get() = video.dropped
@@ -211,8 +211,12 @@ class StreamPlayer {
 
     /** Give up on a [handover] under way: the current stream carries on. */
     fun cancelHandover() {
-        val feed = synchronized(swapLock) { pendingFeed.also { pendingFeed = null } } ?: return
+        val (feed, active) = synchronized(swapLock) { (pendingFeed to activeFeed).also { pendingFeed = null } }
+        if (feed == null) return
         _state.update { it.copy(handingOver = false, seekingTo = if (feed.seekingTo != null) null else it.seekingTo) }
+        // The current stream ended while it was being replaced (its end was held back): say so now, or the player
+        // would sit on a dead stream.
+        if (active?.ended == true) ended(active.endError)
         runCatching {
             control.execute {
                 candidate?.let { runCatching { it.close() } }
@@ -223,6 +227,7 @@ class StreamPlayer {
 
     /** The replacement's first keyframe (network thread): make it the active stream. */
     private fun promote(feed: Feed): Boolean {
+        val gen = generation.get()
         synchronized(swapLock) {
             if (pendingFeed !== feed) return false
             pendingFeed = null
@@ -240,6 +245,8 @@ class StreamPlayer {
         audio.flush()
         runCatching {
             control.execute {
+                // A play() or stop since (queued ahead of this) has replaced both: swapping now would close its stream.
+                if (generation.get() != gen) return@execute
                 val old = handle
                 handle = candidate
                 candidate = null
@@ -322,6 +329,8 @@ class StreamPlayer {
     /** One stream's way in: only the active feed reaches the decoder; a pending one waits for its first keyframe. */
     private inner class Feed : MediaSink {
         @Volatile var ended = false
+        /** Why it ended (kept while a handover was under way, to report if that is given up). */
+        @Volatile var endError: Throwable? = null
         /** A [handover]'s replacement: its pace, where it starts, and who hears how it went. */
         @Volatile var speed: Int? = null
         @Volatile var seekingTo: Long? = null
@@ -355,6 +364,7 @@ class StreamPlayer {
         }
 
         override fun onEnd(error: Throwable?) {
+            endError = error
             ended = true
             if (active()) {
                 // Being replaced: keep the last picture until the replacement arrives instead of an error.

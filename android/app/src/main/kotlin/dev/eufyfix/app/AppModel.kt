@@ -20,6 +20,7 @@ import dev.eufyfix.core.api.EufyAuth
 import dev.eufyfix.core.api.DeviceKind
 import dev.eufyfix.core.api.EufyBackend
 import dev.eufyfix.core.api.RecordedEvent
+import dev.eufyfix.core.direct.scrubIds
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -175,7 +176,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
             val all = HashMap<String, String>()
             for (cam in cams.distinctBy { it.stationSn }) {
                 runCatching { backend.people(cam.sn) }.onSuccess { all.putAll(it) }
-                    .onFailure { android.util.Log.d("eufy-app", "face roster from ${cam.stationSn?.takeLast(4)}: ${it.message}") }
+                    .onFailure { android.util.Log.d("eufy-app", "face roster from ${cam.stationSn?.takeLast(4)}: ${scrubIds(it.message)}") }
             }
             android.util.Log.d("eufy-app", "face roster: ${all.size} people (${all.values.count { dev.eufyfix.app.push.People.isStranger(it) }} unfamiliar)")
             if (all.isNotEmpty()) dev.eufyfix.app.push.People.save(getApplication(), all)
@@ -239,7 +240,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    android.util.Log.w("eufy-app", "24/7 probe for ${d.sn.takeLast(4)} failed: ${e.message ?: e}")
+                    android.util.Log.w("eufy-app", "24/7 probe for ${d.sn.takeLast(4)} failed: ${scrubIds(e.message ?: e.toString())}")
                     continue
                 }
                 android.util.Log.d("eufy-app", "24/7 probe ${d.sn.takeLast(4)}: ${r.size} ranges")
@@ -319,6 +320,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
                 backend = Backends.create(getApplication(), settings)
             }
             refresh()
+            dev.eufyfix.app.push.Alerts.sync(getApplication())
         }
     }
 
@@ -358,7 +360,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
 
     private suspend fun dropSession() {
         settings.notifyEnabled = false
-        dev.eufyfix.app.push.PushService.forget(getApplication())
+        dev.eufyfix.app.push.Alerts.forget(getApplication())
         runCatching { authApi?.signOut() }
         // Drop the backend holding the old session, so the next sign-in starts clean.
         runCatching { backend.close() }
@@ -428,7 +430,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
-            android.util.Log.w("eufy-app", "picture for ${sn.takeLast(4)} failed: ${e.message ?: e}")
+            android.util.Log.w("eufy-app", "picture for ${sn.takeLast(4)} failed: ${scrubIds(e.message ?: e.toString())}")
             if (!live) {
                 pictureFailed += sn
                 // One quick retry (a connection still coming up); after that, when the app comes back.
@@ -468,7 +470,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
-                android.util.Log.w("eufy-app", "switching ${sn.takeLast(4)} ${if (on) "on" else "off"} failed: ${e.message ?: e}")
+                android.util.Log.w("eufy-app", "switching ${sn.takeLast(4)} ${if (on) "on" else "off"} failed: ${scrubIds(e.message ?: e.toString())}")
                 e
             } finally {
                 powerPending -= sn
@@ -491,7 +493,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
-                android.util.Log.w("eufy-app", "renaming ${sn.takeLast(4)} failed: ${e.message ?: e}")
+                android.util.Log.w("eufy-app", "renaming ${sn.takeLast(4)} failed: ${scrubIds(e.message ?: e.toString())}")
                 e
             }
             done(err)
@@ -579,7 +581,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         val ok = results.mapNotNull { it.getOrNull() }
         val failed = results.firstNotNullOfOrNull { it.exceptionOrNull() }
         if (ok.isEmpty() && failed != null) {
-            android.util.Log.w("eufy-app", "events for $d failed: ${failed.message ?: failed}")
+            android.util.Log.w("eufy-app", "events for $d failed: ${scrubIds(failed.message ?: failed.toString())}")
             _events.update { s ->
                 if (s.generation != gen) s
                 else s.copy(days = s.days.map { if (it.day == d) it.copy(loading = false, error = failed.message ?: failed.toString()) else it })
@@ -710,6 +712,11 @@ class Settings(context: Context) {
     var notifyMutedCameras: Set<String>
         get() = prefs.getStringSet("notifyMuted", emptySet()) ?: emptySet()
         set(v) = prefs.edit().putStringSet("notifyMuted", v).apply()
+
+    /** PTZ cameras turned away from home from this phone (PlayerController.ptzAway). */
+    var ptzAwayCameras: Set<String>
+        get() = prefs.getStringSet("ptzAway", emptySet()) ?: emptySet()
+        set(v) = prefs.edit().putStringSet("ptzAway", v).apply()
 
     /** The PTZ aim crosshair's look (CrosshairStyle name). */
     var crosshair: String

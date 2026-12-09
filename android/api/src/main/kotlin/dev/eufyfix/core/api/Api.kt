@@ -288,6 +288,14 @@ interface EufyBackend : AutoCloseable {
      */
     fun eventPlayback(sn: String, eventId: String, sink: MediaSink): StreamHandle
 
+    /**
+     * An event recording still being written (a notification's, before the HomeBase lists it): from its start,
+     * following it until it ends. `path` is the station's file when the notification gave it, else the recording
+     * under way around `atSec` (unix seconds) is looked for. Ends with an error when there is none.
+     */
+    fun recordingUnderWay(sn: String, path: String?, atSec: Long, sink: MediaSink): StreamHandle =
+        throw UnsupportedOperationException("not supported")
+
     suspend fun continuousRanges(sn: String, fromSec: Long, toSec: Long): List<Range>
 
     /** That day's finished event recordings, oldest first. `day` = "yyyy-MM-dd". */

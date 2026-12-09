@@ -38,7 +38,10 @@ class RealtimeSink(private val out: MediaSink) : MediaSink, AutoCloseable {
                         continue
                     }
                     if (pausedAt != 0L) { t0 += System.nanoTime() - pausedAt; pausedAt = 0L }
-                    val wait = t0 + (item.ts - first) * 1_000_000 - System.nanoTime()
+                    var wait = t0 + (item.ts - first) * 1_000_000 - System.nanoTime()
+                    // Arrived late (a recording still being written, fetched in rounds; a hiccup): carry on from
+                    // here at the recorded pace, a short hold, rather than racing through what came late.
+                    if (wait < -LATE_NS) { t0 -= wait; wait = 0 }
                     if (wait <= 0) break
                     Thread.sleep(minOf(wait / 1_000_000, 30).coerceAtLeast(1))
                 }
@@ -73,5 +76,9 @@ class RealtimeSink(private val out: MediaSink) : MediaSink, AutoCloseable {
     override fun close() {
         closed = true
         thread.interrupt()
+    }
+
+    private companion object {
+        const val LATE_NS = 250_000_000L
     }
 }

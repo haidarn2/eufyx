@@ -9,6 +9,8 @@ activityCompose = "1.13.0"
 lifecycle = "2.11.1"
 coreKtx = "1.19.1"
 junit = "4.13.2"
+gmsCloudMessaging = "17.4.0"
+fragment = "1.9.1"
 
 [libraries]
 kotlinx-coroutines-core = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core", version.ref = "coroutines" }
@@ -25,6 +27,9 @@ lifecycle-runtime-compose = { module = "androidx.lifecycle:lifecycle-runtime-com
 lifecycle-viewmodel-compose = { module = "androidx.lifecycle:lifecycle-viewmodel-compose", version.ref = "lifecycle" }
 core-ktx = { module = "androidx.core:core-ktx", version.ref = "coreKtx" }
 junit = { module = "junit:junit", version.ref = "junit" }
+# Google Play services brings fragment 1.1.0, whose FragmentActivity breaks permission requests (lint: InvalidFragmentVersionForActivityResult).
+fragment = { module = "androidx.fragment:fragment", version.ref = "fragment" }
+gms-cloud-messaging = { module = "com.google.android.gms:play-services-cloud-messaging", version.ref = "gmsCloudMessaging" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

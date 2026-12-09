@@ -161,11 +161,11 @@ fun HomeBaseScreen(model: AppModel, sn: String, onClose: () -> Unit, onOpenCamer
                 Header(facts, device?.name ?: details?.record?.get("device_name") ?: "HomeBase", route, stage, attached.count { it.kind == DeviceKind.CAMERA }, storage)
                 detailsError?.let { Text("Couldn't load the cloud details: $it", color = C.bad, fontSize = 13.sp, modifier = Modifier.padding(top = 12.dp, start = 6.dp)) }
 
-                if (facts.status.isNotEmpty()) Section("Status") { Rows(facts.status) }
+                if (facts.status.isNotEmpty()) Section("Status", Ic.pulse) { Rows(facts.status, homeBase = true) }
 
-                Section("Connection") { ConnectionCard(route, link, sessions, stage, now, rtt, samples, attached) }
+                Section("Connection", Ic.link) { ConnectionCard(route, link, sessions, stage, now, rtt, samples, attached) }
 
-                Section("Storage") {
+                Section("Storage", Ic.drive) {
                     StorageCard(storage, storageError, storageLoading) {
                         storageError = null
                         storageLoading = true
@@ -179,11 +179,11 @@ fun HomeBaseScreen(model: AppModel, sn: String, onClose: () -> Unit, onOpenCamer
                 }
 
                 val network = facts.network + listOfNotNull(sessions.firstOrNull { it.peer != null }?.let { Fact("Reached at", it.peer!! + " (" + pathName(it.path) + ")") })
-                if (network.isNotEmpty()) Section("Network") { Rows(network) }
+                if (network.isNotEmpty()) Section("Network", Ic.network) { Rows(network, homeBase = true) }
 
-                if (facts.hardware.isNotEmpty()) Section("Hardware and firmware") { Rows(facts.hardware) }
+                if (facts.hardware.isNotEmpty()) Section("Hardware and firmware", Ic.chip) { Rows(facts.hardware, homeBase = true) }
 
-                Section(if (attached.isEmpty()) "Devices on this HomeBase" else "Devices on this HomeBase (${attached.size})") {
+                Section(if (attached.isEmpty()) "Devices on this HomeBase" else "Devices on this HomeBase (${attached.size})", Ic.cams) {
                     DisableSelection {
                         if (attached.isEmpty()) Text("None", color = C.muted, fontSize = 14.sp, modifier = Modifier.padding(14.dp))
                         attached.forEachIndexed { i, d ->
@@ -193,7 +193,7 @@ fun HomeBaseScreen(model: AppModel, sn: String, onClose: () -> Unit, onOpenCamer
                     }
                 }
 
-                Section("All info") { AllInfo(facts, storage) }
+                Section("All info", Ic.list) { AllInfo(facts, storage) }
                 Text(
                     "Read-only: this page shows what the eufy cloud and the HomeBase report; it changes nothing.",
                     color = C.muted, fontSize = 12.sp, modifier = Modifier.padding(start = 6.dp, top = 14.dp),
@@ -211,14 +211,16 @@ private fun Header(f: HbFacts, name: String, route: String?, stage: ConnectStage
     val shape = RoundedCornerShape(18.dp)
     Column(Modifier.fillMaxWidth().clip(shape).background(C.panel).border(1.dp, C.line, shape).padding(16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(
+            val pic = devicePicture(f.model)
+            if (pic != null) DevicePicture(pic, 72.dp)
+            else Box(
                 Modifier.size(52.dp).clip(RoundedCornerShape(14.dp)).background(Brush.linearGradient(listOf(Color(0xFF2A3140), Color(0xFF1B2029)))),
                 contentAlignment = Alignment.Center,
             ) { Icon(Ic.base, null, tint = Color(0xFFCDD3DE), modifier = Modifier.size(28.dp)) }
             Spacer(Modifier.width(14.dp))
             Column(Modifier.weight(1f)) {
                 Text(name, color = C.text, fontSize = 19.sp, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Text(listOfNotNull(f.modelName, f.model).joinToString(" · ").ifEmpty { "HomeBase" }, color = C.muted, fontSize = 13.sp)
+                Text(modelLabel(f.model) ?: "HomeBase", color = C.muted, fontSize = 13.sp)
             }
             Spacer(Modifier.width(8.dp))
             DisableSelection { RouteChip(route) }
@@ -283,12 +285,12 @@ private fun ConnectionCard(route: String?, l: LinkStats?, sessions: List<Session
         else -> (if (stage != null && stage.stage != "closed") stageText(stage.stage) else "Not connected") to C.muted
     }
     Column(Modifier.padding(vertical = 4.dp)) {
-        InfoRow("Path", path, tint)
-        InfoRow("Round trip", l?.rttMs?.let { "$it ms" } ?: "—")
-        InfoRow("Sessions", l?.sessions?.toString() ?: "0")
-        InfoRow("Received", if (l == null) "—" else "${l.datagrams} packets · ${bytes(l.bytes)}")
-        InfoRow("Lost packets", l?.gaps?.toString() ?: "—", if ((l?.gaps ?: 0) > 0) C.warn else null)
-        if (sessions.isNotEmpty()) InfoRow("Encryption", if (sessions.all { it.level2 }) "Level 2 (AES-GCM session key)" else if (sessions.any { it.level2 }) "Level 2 on ${sessions.count { it.level2 }} of ${sessions.size}" else "Level 1")
+        InfoRow("Path", path, tint, icon = if (route == "local") Ic.home else Ic.globe)
+        InfoRow("Round trip", l?.rttMs?.let { "$it ms" } ?: "—", icon = Ic.timer)
+        InfoRow("Sessions", l?.sessions?.toString() ?: "0", icon = Ic.link)
+        InfoRow("Received", if (l == null) "—" else "${l.datagrams} packets · ${bytes(l.bytes)}", icon = IcX.download)
+        InfoRow("Lost packets", l?.gaps?.toString() ?: "—", if ((l?.gaps ?: 0) > 0) C.warn else null, icon = Ic.alert)
+        if (sessions.isNotEmpty()) InfoRow("Encryption", if (sessions.all { it.level2 }) "Level 2 (AES-GCM session key)" else if (sessions.any { it.level2 }) "Level 2 on ${sessions.count { it.level2 }} of ${sessions.size}" else "Level 1", icon = Ic.lock)
         RttGraph(rtt, samples, l?.rttMs, tint.takeIf { route != null } ?: REMOTE)
         for (s in sessions) {
             RowDivider()
@@ -374,6 +376,8 @@ private fun Disk(d: StorageDisk) {
     val video = (d.videoMb ?: (total - sys - free)).coerceAtLeast(0.0)
     Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(Ic.drive, null, tint = C.muted, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(10.dp)) // the title lines up with the Health / status labels below
             Text(title, color = C.text, fontSize = 15.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
             Text(if (total > 0) "${size(free)} free of ${size(total)}" else "", color = C.muted, fontSize = 13.sp)
         }
@@ -395,9 +399,9 @@ private fun Disk(d: StorageDisk) {
             }
         }
         Spacer(Modifier.height(6.dp))
-        d.health?.let { h -> MiniRow("Health", if (h in 0..2) "No problems reported" else "Needs attention ($h)", if (h in 0..2) C.ok else C.warn) }
-        d.partedStatus?.let { MiniRow("Drive status", partedName(it)) }
-        d.workStatus?.takeIf { it != 0 }?.let { MiniRow("Work status", it.toString()) }
+        d.health?.let { h -> MiniRow("Health", if (h in 0..2) "No problems reported" else "Needs attention ($h)", if (h in 0..2) C.ok else C.warn, Ic.pulse) }
+        d.partedStatus?.let { MiniRow("Drive status", partedName(it), icon = Ic.drive) }
+        d.workStatus?.takeIf { it != 0 }?.let { MiniRow("Work status", it.toString(), icon = Ic.drive) }
     }
 }
 
@@ -411,8 +415,9 @@ private fun Legend(color: Color, text: String) {
 }
 
 @Composable
-private fun MiniRow(label: String, value: String, color: Color? = null) {
-    Row(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
+private fun MiniRow(label: String, value: String, color: Color? = null, icon: androidx.compose.ui.graphics.vector.ImageVector? = null) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+        InfoIcon(icon, icon != null)
         Text(label, color = C.muted, fontSize = 13.sp, modifier = Modifier.weight(1f))
         Text(value, color = color ?: C.text, fontSize = 13.sp)
     }
@@ -427,7 +432,9 @@ private fun AttachedRow(d: Device, onOpen: () -> Unit) {
         Modifier.fillMaxWidth().then(if (camera) Modifier.clickable(onClick = onOpen) else Modifier).padding(horizontal = 14.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(Modifier.size(36.dp).clip(RoundedCornerShape(10.dp)).background(C.panel2), contentAlignment = Alignment.Center) {
+        val pic = devicePicture(d.model)
+        if (pic != null) DevicePicture(pic, 40.dp)
+        else Box(Modifier.size(36.dp).clip(RoundedCornerShape(10.dp)).background(C.panel2), contentAlignment = Alignment.Center) {
             Icon(if (camera) Ic.cams else if (d.kind == DeviceKind.LOCK) Ic.lock else Ic.base, null, tint = Color(0xFFB9C0CD), modifier = Modifier.size(19.dp))
         }
         Spacer(Modifier.width(12.dp))
@@ -464,24 +471,26 @@ private fun AllInfo(f: HbFacts, storage: StorageInfo?) {
                 Modifier.fillMaxWidth().clickable { open = !open }.padding(horizontal = 14.dp, vertical = 13.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                Icon(Ic.list, null, tint = C.muted, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(10.dp))
                 Column(Modifier.weight(1f)) {
                     Text(if (open) "Hide the rest" else "Show everything else", color = C.text, fontSize = 15.sp, fontWeight = FontWeight.Medium)
                     Text("$count more fields from the cloud and the HomeBase", color = C.muted, fontSize = 12.5.sp)
                 }
-                Icon(if (open) Ic.up else Ic.down, null, tint = C.muted, modifier = Modifier.size(20.dp))
+                Icon(if (open) Ic.up else Ic.down, null, tint = C.muted, modifier = Modifier.size(18.dp))
             }
         }
         if (open) {
             if (f.rawParams.isNotEmpty()) {
-                SubHead("Cloud params")
+                SubHead("Cloud params", Ic.cloud)
                 Rows(f.rawParams, mono = true)
             }
             if (f.rawRecord.isNotEmpty()) {
-                SubHead("Device record")
+                SubHead("Device record", Ic.list)
                 Rows(f.rawRecord, mono = true)
             }
             if (!storage?.raw.isNullOrEmpty()) {
-                SubHead("Storage answer")
+                SubHead("Storage answer", Ic.drive)
                 Rows(storage.raw.map { (k, v) -> Fact(k, v) }, mono = true)
             }
             Text(
@@ -493,9 +502,15 @@ private fun AllInfo(f: HbFacts, storage: StorageInfo?) {
 }
 
 @Composable
-internal fun SubHead(text: String) {
+internal fun SubHead(text: String, icon: androidx.compose.ui.graphics.vector.ImageVector? = null) {
     RowDivider()
-    Text(text.uppercase(), color = C.muted, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.6.sp, modifier = Modifier.padding(start = 14.dp, top = 12.dp, bottom = 2.dp))
+    Row(Modifier.padding(start = 14.dp, top = 12.dp, bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+        if (icon != null) {
+            Icon(icon, null, tint = C.muted, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(10.dp))
+        }
+        Text(text.uppercase(), color = C.muted, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.6.sp)
+    }
 }
 
 // ---- rows -------------------------------------------------------------------------------------------------
@@ -503,26 +518,43 @@ internal fun SubHead(text: String) {
 internal class Fact(val label: String, val value: String, val color: Color? = null)
 
 @Composable
-internal fun Rows(rows: List<Fact>, mono: Boolean = false) {
+internal fun Rows(rows: List<Fact>, mono: Boolean = false, homeBase: Boolean = false) {
+    // Icons by label (none on the raw mono rows); a card with any keeps the slot on every row so the labels line up.
+    val icons = if (mono) null else rows.map { Ic.factIcon(it.label, it.value, homeBase) }
+    val slot = icons?.any { it != null } == true
     Column(Modifier.padding(vertical = 4.dp)) {
-        for (r in rows) InfoRow(r.label, r.value, r.color, mono)
+        rows.forEachIndexed { i, r -> InfoRow(r.label, r.value, r.color, mono, icons?.get(i), slot) }
     }
 }
 
 @Composable
-internal fun InfoRow(label: String, value: String, color: Color? = null, mono: Boolean = false) {
+internal fun InfoRow(label: String, value: String, color: Color? = null, mono: Boolean = false, icon: androidx.compose.ui.graphics.vector.ImageVector? = null, iconSlot: Boolean = icon != null) {
     // Long values (JSON) go under the label; short ones sit on the right.
     if (value.length > 42) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp)) {
-            Text(label, color = C.muted, fontSize = 13.sp)
-            Text(value, color = color ?: C.text, fontSize = if (mono) 12.sp else 13.5.sp, fontFamily = if (mono) FontFamily.Monospace else null, modifier = Modifier.padding(top = 2.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                InfoIcon(icon, iconSlot)
+                Text(label, color = C.muted, fontSize = 13.sp)
+            }
+            Text(value, color = color ?: C.text, fontSize = if (mono) 12.sp else 13.5.sp, fontFamily = if (mono) FontFamily.Monospace else null, modifier = Modifier.padding(start = if (iconSlot) 28.dp else 0.dp, top = 2.dp))
         }
         return
     }
     Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp), verticalAlignment = Alignment.Top) {
-        Text(label, color = C.muted, fontSize = 13.5.sp, modifier = Modifier.weight(1f).padding(end = 12.dp))
+        Row(Modifier.weight(1f).padding(end = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            InfoIcon(icon, iconSlot)
+            Text(label, color = C.muted, fontSize = 13.5.sp)
+        }
         Text(value, color = color ?: C.text, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, textAlign = TextAlign.End, fontFamily = if (mono) FontFamily.Monospace else null, modifier = Modifier.weight(1.3f, fill = false))
     }
+}
+
+/** An info row's 18 dp icon and its gap; with [slot] and no icon, just the space (so the labels line up). */
+@Composable
+private fun InfoIcon(icon: androidx.compose.ui.graphics.vector.ImageVector?, slot: Boolean) {
+    if (!slot) return
+    if (icon != null) Icon(icon, null, tint = C.muted, modifier = Modifier.size(18.dp)) else Spacer(Modifier.width(18.dp))
+    Spacer(Modifier.width(10.dp))
 }
 
 @Composable
@@ -564,7 +596,7 @@ internal class HbFacts(
             status.add("Alarm volume", p(1508))
             status.add("Prompt volume", p(1292))
             status.add("Cloud connection", p(1182)?.let { yesNo(it, "Connected", "Not connected") })
-            status.add("Firmware update", (r("needUpdate", "need_update") ?: p(1133))?.let { yesNo(it, "Available", "Up to date") })
+            status.add("Firmware update", updateText(r("needUpdate", "need_update"), p(1133)))
             status.add("Time zone", (r("time_zone") ?: p(1215))?.substringBefore('|')?.substringBefore(','))
             status.add("Added to the account", r("create_time")?.takeIf { (it.toLongOrNull() ?: 1) > 0 }?.let { date(it) })
             status.add("Cloud record updated", r("update_time")?.takeIf { (it.toLongOrNull() ?: 1) > 0 }?.let { date(it) })
@@ -584,7 +616,7 @@ internal class HbFacts(
             network.add("Bluetooth MAC", r("bt_mac", "station_conn.bt_mac"))
 
             val hardware = mutableListOf<Fact>()
-            hardware.add("Model", listOfNotNull(modelName(model), model).joinToString(" · ").ifEmpty { null })
+            hardware.add("Model", modelLabel(model))
             hardware.add("Serial number", d?.sn ?: sn)
             hardware.add("Firmware", firmware)
             hardware.add("Firmware released", r("main_sw_time")?.let { date(it) })
@@ -608,14 +640,6 @@ internal class HbFacts(
     }
 }
 
-internal fun modelName(model: String?): String? = when (model?.uppercase()?.take(5)) {
-    "T8030" -> "HomeBase 3"
-    "T8010" -> "HomeBase 2"
-    "T8002" -> "HomeBase E"
-    "T8001" -> "HomeBase"
-    else -> null
-}
-
 /** eufy guard modes (the station's 1224 / 1151 values). */
 private fun guardName(v: String): String = when (v.trim()) {
     "0" -> "Away"
@@ -628,6 +652,12 @@ private fun guardName(v: String): String = when (v.trim()) {
     "47" -> "Geofencing"
     "63" -> "Disarmed"
     else -> "Mode $v"
+}
+
+/** The cloud's `needUpdate` and the HomeBase's own report (param 1133 for itself, 1134 for a camera): either can say so. */
+internal fun updateText(vararg vs: String?): String? {
+    val got = vs.filterNotNull()
+    return if (got.isEmpty()) null else if (got.any { yesNo(it, "1", "0") == "1" }) "Available" else "Up to date"
 }
 
 internal fun yesNo(v: String, yes: String = "Yes", no: String = "No"): String = when (v.trim().lowercase()) {

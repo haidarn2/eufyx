@@ -37,12 +37,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewModelScope
@@ -51,6 +48,7 @@ import dev.eufyfix.core.api.CameraSetting
 import dev.eufyfix.core.api.CameraSettings
 import dev.eufyfix.core.api.EufyBackend
 import dev.eufyfix.core.api.Snooze
+import dev.eufyfix.core.direct.scrubIds
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import java.time.Instant
@@ -81,7 +79,7 @@ object Snoozes {
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
-                android.util.Log.w("eufy-app", "snooze ${sn.takeLast(4)} failed: ${e.message ?: e}")
+                android.util.Log.w("eufy-app", "snooze ${sn.takeLast(4)} failed: ${scrubIds(e.message ?: e.toString())}")
                 e
             }
             done(err)
@@ -150,7 +148,7 @@ private class SettingsState(val model: AppModel, val sn: String) {
     }
 }
 
-private val GROUPS = listOf("Detection", "Recording", "Indicators", "Notifications")
+private val GROUPS = listOf("Detection", "Recording", "Video", "Indicators", "Notifications")
 
 /** The settings sections for the camera page (nothing when the backend offers none for this camera). */
 @Composable
@@ -159,20 +157,20 @@ internal fun CameraSettingsSections(model: AppModel, sn: String, reload: Int) {
     LaunchedEffect(sn, reload) { st.load(fresh = reload > 0) }
     val d = st.data
     if (d == null) {
-        if (st.loading) Section("Settings") {
+        if (st.loading) Section("Settings", Ic.settings) {
             Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
                 CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = C.accent)
                 Spacer(Modifier.width(10.dp))
                 Text("Reading the camera's settings from the HomeBase…", color = C.muted, fontSize = 13.sp)
             }
-        } else st.error?.let { Section("Settings") { Text("Couldn't read the settings: $it", color = C.bad, fontSize = 13.sp, modifier = Modifier.padding(14.dp)) } }
+        } else st.error?.let { Section("Settings", Ic.settings) { Text("Couldn't read the settings: $it", color = C.bad, fontSize = 13.sp, modifier = Modifier.padding(14.dp)) } }
         return
     }
     for (g in GROUPS) {
         val items = d.settings.filter { it.group == g }
         val snooze = g == "Notifications" && d.canSnooze
         if (items.isEmpty() && !snooze) continue
-        Section(g) {
+        Section(g, Ic.settingGroupIcon(g)) {
             if (snooze) SnoozeRow(model, sn)
             items.forEachIndexed { i, s ->
                 if (i > 0 || snooze) RowDivider()
@@ -180,7 +178,7 @@ internal fun CameraSettingsSections(model: AppModel, sn: String, reload: Int) {
             }
         }
     }
-    if (d.signalTest) Section("Wi-Fi") { SignalTestRow(model, sn) }
+    if (d.signalTest) Section("Wi-Fi", Ic.wifi) { SignalTestRow(model, sn) }
     Text(
         (if (d.fromStation) "Values from the HomeBase." else "Values from eufy's cloud copy (the HomeBase's own table hasn't arrived).") +
             " A change is sent to the camera through the HomeBase and kept in eufy's cloud too.",
@@ -195,30 +193,42 @@ private fun SettingRow(st: SettingsState, s: CameraSetting) {
     val err = st.failed[s.key]
     Column(Modifier.fillMaxWidth()) {
         when (s.kind) {
-            CameraSetting.Kind.SWITCH -> LabelledRow(s.label, s.help, onClick = if (busy || v == null) null else ({ st.change(s, if (v == 0) 1 else 0) })) {
+            CameraSetting.Kind.SWITCH -> LabelledRow(s.label, s.help, onClick = if (busy || v == null) null else ({ st.change(s, if (v == 0) 1 else 0) }), icon = Ic.settingIcon(s.key), iconOn = v != null && v != 0) {
                 if (busy) Spinner() else SettingSwitch(v != null && v != 0, enabled = v != null) { st.change(s, if (it) 1 else 0) }
             }
             CameraSetting.Kind.CHOICE -> ChoiceRow(s, v, busy) { st.change(s, it) }
             CameraSetting.Kind.FLAGS -> {
-                LabelledRow(s.label, s.help, onClick = null) { if (busy) Spinner() }
+                LabelledRow(s.label, s.help, onClick = null, icon = Ic.settingIcon(s.key)) { if (busy) Spinner() }
                 for (o in s.options) {
                     val on = v != null && (v and o.value) == o.value
-                    LabelledRow("    " + o.label, null, onClick = if (busy || v == null) null else ({ st.change(s, if (on) v and o.value.inv() else v or o.value) })) {
+                    LabelledRow(o.label, null, onClick = if (busy || v == null) null else ({ st.change(s, if (on) v and o.value.inv() else v or o.value) }), icon = Ic.settingOptionIcon(s.key, o.value), iconOn = on, indent = 16.dp) {
                         SettingSwitch(on, enabled = !busy && v != null) { st.change(s, if (it) (v ?: 0) or o.value else (v ?: 0) and o.value.inv()) }
                     }
                 }
             }
         }
-        if (err != null) Text("Not changed: $err", color = C.bad, fontSize = 12.5.sp, modifier = Modifier.padding(start = 14.dp, end = 14.dp, bottom = 10.dp))
+        if (err != null) Text("Not changed: $err", color = C.bad, fontSize = 12.5.sp, modifier = Modifier.padding(start = 42.dp, end = 14.dp, bottom = 10.dp))
     }
 }
 
+/**
+ * A settings row: [icon] at the left (18 dp, like every settings icon; accent while a switch row is on, else muted), the
+ * label and help, then [trailing]. An [indent]ed row (a flags option under its header) keeps the icon's slot when it
+ * has none so the labels line up.
+ */
 @Composable
-private fun LabelledRow(label: String, help: String?, onClick: (() -> Unit)?, trailing: @Composable () -> Unit) {
+private fun LabelledRow(
+    label: String, help: String?, onClick: (() -> Unit)?, icon: ImageVector? = null, iconOn: Boolean = false, indent: Dp = 0.dp,
+    trailing: @Composable () -> Unit,
+) {
     Row(
-        Modifier.fillMaxWidth().let { if (onClick != null) it.clickable(onClick = onClick) else it }.padding(horizontal = 14.dp, vertical = 10.dp),
+        Modifier.fillMaxWidth().let { if (onClick != null) it.clickable(onClick = onClick) else it }.padding(start = 14.dp + indent, end = 14.dp, top = 10.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        if (icon != null || indent > 0.dp) {
+            if (icon != null) Icon(icon, null, tint = if (iconOn) C.accent else C.muted, modifier = Modifier.size(18.dp)) else Spacer(Modifier.width(18.dp))
+            Spacer(Modifier.width(10.dp))
+        }
         Column(Modifier.weight(1f)) {
             Text(label, color = C.text, fontSize = 15.sp, fontWeight = FontWeight.Medium)
             if (help != null) Text(help, color = C.muted, fontSize = 12.5.sp)
@@ -244,7 +254,7 @@ private fun ChoiceRow(s: CameraSetting, v: Int?, busy: Boolean, onPick: (Int) ->
     var open by remember { mutableStateOf(false) }
     val current = s.options.firstOrNull { it.value == v }?.label ?: v?.toString() ?: "Unknown"
     Box {
-        LabelledRow(s.label, s.help, onClick = if (busy) null else ({ open = true })) {
+        LabelledRow(s.label, s.help, onClick = if (busy) null else ({ open = true }), icon = Ic.settingIcon(s.key)) {
             if (busy) Spinner() else Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(current, color = C.accent, fontSize = 14.sp, fontWeight = FontWeight.Medium)
                 Icon(Ic.down, null, tint = C.muted, modifier = Modifier.size(16.dp))
@@ -273,6 +283,7 @@ private fun SnoozeRow(model: AppModel, sn: String) {
             "Snooze notifications",
             active?.let { Snoozes.untilText(it) } ?: "Pause this camera's notifications for a while",
             onClick = if (busy || active != null) null else ({ picking = true }),
+            icon = Ic.bellOff,
         ) {
             when {
                 busy -> Spinner()
@@ -283,7 +294,7 @@ private fun SnoozeRow(model: AppModel, sn: String) {
                 else -> TextButton(onClick = { picking = true }) { Text("Snooze", color = C.accent) }
             }
         }
-        err?.let { Text(it, color = C.bad, fontSize = 12.5.sp, modifier = Modifier.padding(start = 14.dp, end = 14.dp, bottom = 10.dp)) }
+        err?.let { Text(it, color = C.bad, fontSize = 12.5.sp, modifier = Modifier.padding(start = 42.dp, end = 14.dp, bottom = 10.dp)) }
     }
     if (picking) SnoozeDialog(onDismiss = { picking = false }) { minutes ->
         picking = false
@@ -339,7 +350,7 @@ internal fun SnoozeButton(model: AppModel, sn: String) {
         contentAlignment = Alignment.Center,
     ) {
         if (busy) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = C.accent)
-        else Icon(if (active != null) bellOff else Ic.bell, if (active != null) "Snoozed" else "Snooze", tint = if (active != null) C.warn else C.muted, modifier = Modifier.size(17.dp))
+        else Icon(if (active != null) Ic.bellOff else Ic.bell, if (active != null) "Snoozed" else "Snooze", tint = if (active != null) C.warn else C.muted, modifier = Modifier.size(17.dp))
     }
     if (picking) SnoozeDialog(onDismiss = { picking = false }) { m ->
         picking = false
@@ -362,12 +373,57 @@ internal fun SnoozeButton(model: AppModel, sn: String) {
     )
 }
 
-private val bellOff: ImageVector by lazy {
-    val b = ImageVector.Builder("bellOff", 24.dp, 24.dp, 24f, 24f)
-    for (d in listOf("M6.5 16.5V11a5.5 5.5 0 0 1 11 0v5.5l1.5 1.8h-14z", "M10 20.8h4", "M4 4l16 16")) {
-        b.addPath(PathParser().parsePathString(d).toNodes(), stroke = SolidColor(Color.Black), strokeLineWidth = 2f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round)
+/**
+ * Motion detection per camera as last read or set here: the home card's quick switch ([MotionButton]) and its
+ * "Detection off" badge. Turning detection off stops events (clips and alerts) but leaves the camera on: live view
+ * works and an S4 keeps recording 24/7.
+ */
+internal object Detections {
+    val bySn = mutableStateMapOf<String, Boolean>()
+    val busy = mutableStateMapOf<String, Boolean>()
+}
+
+/**
+ * The home card's motion-detection switch, beside the snooze bell: one tap turns detection off (or back on) without
+ * switching the camera off. Shows nothing until the camera's setting is known (or for one without it).
+ */
+@Composable
+internal fun MotionButton(model: AppModel, sn: String) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val haptics = androidx.compose.ui.platform.LocalHapticFeedback.current
+    LaunchedEffect(sn) {
+        if (Detections.busy[sn] == true) return@LaunchedEffect
+        runCatching { model.backend.cameraSettings(sn, false) }.getOrNull()
+            ?.settings?.firstOrNull { it.key == "motionDetection" }?.value
+            ?.let { Detections.bySn[sn] = it != 0 }
     }
-    b.build()
+    val on = Detections.bySn[sn] ?: return
+    val busy = Detections.busy[sn] == true
+    Box(
+        Modifier.size(32.dp).clip(RoundedCornerShape(50)).clickable(enabled = !busy, onClickLabel = if (on) "Turn motion detection off" else "Turn motion detection on") {
+            val target = !on
+            Detections.busy[sn] = true
+            Detections.bySn[sn] = target // shown at once; put back if the HomeBase refuses
+            model.viewModelScope.launch {
+                try {
+                    model.backend.setCameraSetting(sn, "motionDetection", if (target) 1 else 0)
+                    haptics.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.Confirm)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Detections.bySn[sn] = on
+                    haptics.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.Reject)
+                    android.widget.Toast.makeText(context, "Couldn't turn motion detection ${if (target) "on" else "off"}: ${e.message}", android.widget.Toast.LENGTH_LONG).show()
+                } finally {
+                    Detections.busy.remove(sn)
+                }
+            }
+        },
+        contentAlignment = Alignment.Center,
+    ) {
+        if (busy) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = C.accent)
+        else Icon(if (on) Ic.walk else Ic.walkOff, if (on) "Motion detection on" else "Motion detection off", tint = if (on) C.muted else C.warn, modifier = Modifier.size(18.dp))
+    }
 }
 
 // ---- Wi-Fi signal test (read-only) ------------------------------------------------------------------------
@@ -389,6 +445,7 @@ private fun SignalTestRow(model: AppModel, sn: String) {
                 else -> "Measures the camera's Wi-Fi signal (changes nothing)"
             },
             onClick = null,
+            icon = Ic.wifi,
         ) {
             if (running) Spinner() else TextButton(onClick = {
                 running = true; first = null; err = null
@@ -405,6 +462,6 @@ private fun SignalTestRow(model: AppModel, sn: String) {
                 }
             }) { Text(if (result != null) "Test again" else "Test", color = C.accent) }
         }
-        err?.let { Text("The test didn't finish: $it", color = C.bad, fontSize = 12.5.sp, modifier = Modifier.padding(start = 14.dp, end = 14.dp, bottom = 10.dp)) }
+        err?.let { Text("The test didn't finish: $it", color = C.bad, fontSize = 12.5.sp, modifier = Modifier.padding(start = 42.dp, end = 14.dp, bottom = 10.dp)) }
     }
 }

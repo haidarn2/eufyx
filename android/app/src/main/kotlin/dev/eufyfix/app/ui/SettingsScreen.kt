@@ -65,21 +65,23 @@ fun SettingsPage(model: AppModel) {
                 .padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 16.dp + LocalBottomClearance.current),
         ) {
             NotificationSettings(model, Modifier)
-            Section("Live and playback") {
+            Section("Live and playback", Ic.play) {
                 Toggle(Ic.sound, "Start with sound", "Play camera audio as soon as a stream starts.", sound) { sound = it; s.muted = !it }
             }
-            Section("Account") {
+            Section("Account", Ic.person) {
                 Row(
                     Modifier.fillMaxWidth().clickable { model.signOut() }.padding(14.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    androidx.compose.material3.Icon(Ic.lock, null, tint = C.bad, modifier = Modifier.size(20.dp))
-                    Spacer(Modifier.width(14.dp))
+                    androidx.compose.material3.Icon(Ic.logout, null, tint = C.bad, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(10.dp))
                     Text("Sign out of eufy", color = C.bad, fontSize = 15.sp, fontWeight = FontWeight.Medium)
                 }
             }
-            Section("About") {
+            Section("About", Ic.info) {
                 Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                    androidx.compose.material3.Icon(Ic.info, null, tint = C.muted, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(10.dp))
                     Text("eufyX for Android", color = C.text, fontSize = 15.sp, modifier = Modifier.weight(1f))
                     Text("Version $version", color = C.muted, fontSize = 13.sp)
                 }
@@ -90,17 +92,20 @@ fun SettingsPage(model: AppModel) {
 
 
 @Composable
-internal fun Section(title: String, content: @Composable () -> Unit) {
-    Text(
-        title.uppercase(), color = C.muted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.8.sp,
-        modifier = Modifier.padding(start = 6.dp, top = 18.dp, bottom = 8.dp),
-    )
+internal fun Section(title: String, icon: androidx.compose.ui.graphics.vector.ImageVector? = null, content: @Composable () -> Unit) {
+    Row(Modifier.padding(start = 6.dp, top = 18.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        if (icon != null) {
+            androidx.compose.material3.Icon(icon, null, tint = C.muted, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(10.dp))
+        }
+        Text(title.uppercase(), color = C.muted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.8.sp)
+    }
     val shape = RoundedCornerShape(16.dp)
     Column(Modifier.fillMaxWidth().clip(shape).background(C.panel).border(1.dp, C.line, shape)) { content() }
 }
 
 @Composable
-internal fun Divider() = androidx.compose.foundation.layout.Box(Modifier.fillMaxWidth().padding(start = 48.dp).height(1.dp).background(C.line))
+internal fun Divider() = androidx.compose.foundation.layout.Box(Modifier.fillMaxWidth().padding(start = 42.dp).height(1.dp).background(C.line))
 
 @Composable
 internal fun Toggle(icon: androidx.compose.ui.graphics.vector.ImageVector, title: String, sub: String?, on: Boolean, enabled: Boolean = true, onChange: (Boolean) -> Unit) {
@@ -108,8 +113,8 @@ internal fun Toggle(icon: androidx.compose.ui.graphics.vector.ImageVector, title
         Modifier.fillMaxWidth().clickable(enabled = enabled) { onChange(!on) }.padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        androidx.compose.material3.Icon(icon, null, tint = if (on && enabled) C.accent else C.muted, modifier = Modifier.size(20.dp))
-        Spacer(Modifier.width(14.dp))
+        androidx.compose.material3.Icon(icon, null, tint = if (on && enabled) C.accent else C.muted, modifier = Modifier.size(18.dp))
+        Spacer(Modifier.width(10.dp))
         Column(Modifier.weight(1f)) {
             Text(title, color = if (enabled) C.text else C.muted, fontSize = 15.sp, fontWeight = FontWeight.Medium)
             if (sub != null) Text(sub, color = C.muted, fontSize = 12.5.sp)

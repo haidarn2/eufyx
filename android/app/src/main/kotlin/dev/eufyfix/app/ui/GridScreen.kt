@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -53,9 +54,10 @@ import dev.eufyfix.app.media.StreamPlayer
 import dev.eufyfix.core.api.CameraState
 import dev.eufyfix.core.api.Device
 import kotlinx.coroutines.delay
+import kotlin.math.roundToInt
 
 /** At most this many live streams at once (each is its own live session on the HomeBase). */
-const val GRID_MAX = 4
+const val GRID_MAX = 8
 
 /** Which cameras the grid shows (saved on this phone), in the home screen's camera order. */
 private class GridChoice(context: Context) {
@@ -63,6 +65,10 @@ private class GridChoice(context: Context) {
     var chosen: List<String>?
         get() = prefs.getString("cams", null)?.split(',')?.filter { it.isNotBlank() }
         set(v) = prefs.edit().apply { if (v == null) remove("cams") else putString("cams", v.joinToString(",")) }.apply()
+
+    /** Each camera's live picture shape (width / height), as last seen. */
+    fun shapes(): Map<String, Float> = prefs.all.mapNotNull { (k, v) -> if (k.startsWith("shape.") && v is Float) k.removePrefix("shape.") to v else null }.toMap()
+    fun saveShape(sn: String, a: Float) = prefs.edit().putFloat("shape.$sn", a).apply()
 }
 
 private fun ordered(model: AppModel, cams: List<Device>): List<Device> {
@@ -93,16 +99,31 @@ fun GridEntry(model: AppModel, onOpen: () -> Unit) {
     }
 }
 
-/** One camera's live tile: its own player and live stream (no sound), retried a few times if it drops. */
+/**
+ * One camera's live tile: its own player and live stream (no sound). A stream that fails, drops or doesn't start
+ * in time is started again after a growing pause (2, 4, 8, 16 s); after [GIVE_UP] tries in a row without a picture
+ * the tile says so and a tap starts over.
+ */
 private class Tile(val sn: String, private val model: AppModel) {
-    val player = StreamPlayer().apply { muted = true }
-    private var running = false
-    private val retries = ArrayDeque<Long>()
+    // compact: four decoders at once must fit in the phone's hardware (see VideoDecoder).
+    val player = StreamPlayer(compact = true).apply { muted = true }
+    var running = false
+        private set
+    /** Starts since the last picture (0: playing, or not tried yet). Bumped on every start, so a failure that comes
+     *  back at once still counts as a new one. */
+    var attempt by mutableStateOf(0)
+        private set
+
+    private fun open() {
+        attempt++
+        player.play { sink -> model.backend.live(sn, sink, audio = false, lens = dev.eufyfix.core.api.Lens.of(model.settings.lensView(sn))) }
+    }
 
     fun start() {
         if (running) return
         running = true
-        player.play { sink -> model.backend.live(sn, sink, audio = false, lens = dev.eufyfix.core.api.Lens.of(model.settings.lensView(sn))) }
+        attempt = 0
+        open()
     }
 
     fun stop() {
@@ -110,15 +131,36 @@ private class Tile(val sn: String, private val model: AppModel) {
         player.stopStream()
     }
 
-    /** The stream ended or failed: start it again, at most 3 times a minute (false: giving up). */
+    val gaveUp get() = attempt > GIVE_UP
+
+    /** Why the last try didn't get a picture (shown while the next one starts). */
+    var lastError by mutableStateOf<String?>(null)
+        private set
+
+    /** The stream failed, dropped or is taking too long: start it again (false: stopped, or given up). */
     fun retry(): Boolean {
-        if (!running) return true // stopped on purpose (background): it starts again on the way back
-        val now = System.currentTimeMillis()
-        while (retries.isNotEmpty() && now - retries.first() > 60_000) retries.removeFirst()
-        if (retries.size >= 3) return false
-        retries.addLast(now)
-        player.play { sink -> model.backend.live(sn, sink, audio = false, lens = dev.eufyfix.core.api.Lens.of(model.settings.lensView(sn))) }
+        if (!running || gaveUp) return false
+        lastError = player.state.value.error ?: "no picture in ${START_DEADLINE_MS / 1000} s"
+        if (attempt == GIVE_UP) { attempt++; player.stopStream(); return false }
+        open()
         return true
+    }
+
+    /** The picture is up: the next failure starts the count again. */
+    fun playing() { attempt = 0; lastError = null }
+
+    /** Tapped after giving up: from the start. */
+    fun again() {
+        attempt = 0
+        if (running) open() else start()
+    }
+
+    companion object {
+        const val GIVE_UP = 5
+        /** A start with no picture by then is tried again (battery cameras wake in 1.5–3.3 s, ~5 s with others
+         *  streaming over the HomeBase's radio; the start itself is re-sent every 3 s meanwhile). */
+        const val START_DEADLINE_MS = 10_000L
+        const val STAGGER_MS = 350L
     }
 
     fun release() {
@@ -128,7 +170,7 @@ private class Tile(val sn: String, private val model: AppModel) {
 }
 
 /**
- * Live from several cameras at once (up to [GRID_MAX]): two across when there's room, a tap opens that camera's
+ * Live from several cameras at once (up to [GRID_MAX]): placed by [GridLayout] (best fit, PTZ cameras in their own block), a tap opens that camera's
  * player. Each tile is its own live stream, without sound; all stop when the app goes to the background (as the
  * player's does) and before a camera's player opens.
  */
@@ -141,6 +183,14 @@ fun GridScreen(model: AppModel, onOpen: (sn: String) -> Unit, onClose: () -> Uni
     val cams = remember(state.cameras, chosen) { gridCameras(model, state.cameras, chosen) }
     val tiles = remember { androidx.compose.runtime.mutableStateMapOf<String, Tile>() }
     var picking by remember { mutableStateOf(false) }
+    // Live pictures' shapes (width / height), as last seen: the layout is right from the start next time.
+    val aspects = remember { androidx.compose.runtime.mutableStateMapOf<String, Float>().apply { putAll(choice.shapes()) } }
+    fun learnShape(sn: String, a: Float) {
+        val old = aspects[sn]
+        if (old != null && kotlin.math.abs(old - a) / old < 0.03f) return
+        aspects[sn] = a
+        choice.saveShape(sn, a)
+    }
     var leaving by remember { mutableStateOf(false) }
     BackHandler(onBack = onClose)
 
@@ -148,7 +198,18 @@ fun GridScreen(model: AppModel, onOpen: (sn: String) -> Unit, onClose: () -> Uni
     LaunchedEffect(cams.map { it.sn }) {
         val want = cams.map { it.sn }.toSet()
         for (sn in tiles.keys.toList()) if (sn !in want) tiles.remove(sn)?.release()
-        for (sn in want) tiles.getOrPut(sn) { Tile(sn, model) }.start()
+        // One after another, a moment apart: four handshakes at the same instant collided on the HomeBase (two
+        // sessions given the same port), and four battery cameras waking at once over its radio left one with no
+        // video until it was asked again. The first starts at once.
+        // Battery cameras first: they take longest to wake (2–3 s against ~1 s for a wired one).
+        var first = true
+        for (sn in want.sortedBy { sn -> cams.firstOrNull { it.sn == sn }?.battery == null }) {
+            val t = tiles.getOrPut(sn) { Tile(sn, model) }
+            if (t.running) continue
+            if (!first) delay(Tile.STAGGER_MS)
+            first = false
+            t.start()
+        }
     }
     DisposableEffect(Unit) {
         model.playerOpen = true // (the home screen's background refresh waits meanwhile, as for the player)
@@ -164,7 +225,7 @@ fun GridScreen(model: AppModel, onOpen: (sn: String) -> Unit, onClose: () -> Uni
         val goBackground = Runnable { tiles.values.forEach { it.stop() } }
         val obs = androidx.lifecycle.LifecycleEventObserver { _, e ->
             if (e == androidx.lifecycle.Lifecycle.Event.ON_STOP) main.postDelayed(goBackground, BACKGROUND_GRACE_MS)
-            else if (e == androidx.lifecycle.Lifecycle.Event.ON_START) { main.removeCallbacks(goBackground); if (!leaving) tiles.values.forEach { it.start() } }
+            else if (e == androidx.lifecycle.Lifecycle.Event.ON_START) { main.removeCallbacks(goBackground); if (!leaving) tiles.values.toList().forEachIndexed { i, t -> main.postDelayed({ if (!leaving && tiles[t.sn] === t) t.start() }, i * Tile.STAGGER_MS) } }
         }
         lifecycle.addObserver(obs)
         onDispose { main.removeCallbacks(goBackground); lifecycle.removeObserver(obs) }
@@ -187,27 +248,33 @@ fun GridScreen(model: AppModel, onOpen: (sn: String) -> Unit, onClose: () -> Uni
             }
             return@Column
         }
-        BoxWithConstraints(Modifier.fillMaxSize().padding(4.dp)) {
-            val n = cams.size
-            val cols = when {
-                n == 1 -> 1
-                n == 2 -> if (maxWidth > maxHeight) 2 else 1
-                else -> 2
+        BoxWithConstraints(Modifier.fillMaxSize().padding(2.dp)) {
+            val density = androidx.compose.ui.platform.LocalDensity.current
+            val wPx = constraints.maxWidth.toFloat()
+            val hPx = constraints.maxHeight.toFloat()
+            val gapPx = with(density) { 4.dp.toPx() }
+            // Each tile's shape: its live picture's (remembered for next time), else its last picture's, else a guess.
+            val shapes = cams.map { d ->
+                aspects[d.sn] ?: state.pictures[d.sn]?.image?.let { it.width.toFloat() / it.height }
+                    ?: if (d.hasPtz) 1280f / 1440f else 16f / 9f
             }
-            val rows = (n + cols - 1) / cols
-            Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                for (r in 0 until rows) Row(Modifier.fillMaxWidth().weight(1f), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    for (c in 0 until cols) {
-                        val d = cams.getOrNull(r * cols + c)
-                        Box(Modifier.weight(1f).fillMaxSize()) {
-                            val t = d?.let { tiles[it.sn] }
-                            if (d != null && t != null) TileView(model, d, t) {
-                                // One live session per camera: the grid's go before the player opens its own.
-                                leaving = true
-                                tiles.values.forEach { it.release() }
-                                tiles.clear()
-                                onOpen(d.sn)
-                            }
+            val ptz = cams.map { it.hasPtz }
+            val cells = remember(cams.map { it.sn }, shapes, ptz, wPx, hPx) { GridLayout.arrange(shapes, ptz, wPx, hPx, gapPx) }
+            for ((i, d) in cams.withIndex()) {
+                val c = cells.getOrNull(i) ?: continue
+                val t = tiles[d.sn] ?: continue
+                // Keyed by camera: a tile's view (and its surface) never ends up showing another tile's player.
+                androidx.compose.runtime.key(d.sn) {
+                    Box(
+                        Modifier.offset { androidx.compose.ui.unit.IntOffset(c.x.roundToInt(), c.y.roundToInt()) }
+                            .size(with(density) { c.w.toDp() }, with(density) { c.h.toDp() }),
+                    ) {
+                        TileView(model, d, t, state.pictures[d.sn], onShape = { a -> learnShape(d.sn, a) }) {
+                            // One live session per camera: the grid's go before the player opens its own.
+                            leaving = true
+                            tiles.values.forEach { it.release() }
+                            tiles.clear()
+                            onOpen(d.sn)
                         }
                     }
                 }
@@ -224,18 +291,37 @@ fun GridScreen(model: AppModel, onOpen: (sn: String) -> Unit, onClose: () -> Uni
 }
 
 @Composable
-private fun TileView(model: AppModel, d: Device, t: Tile, onTap: () -> Unit) {
+private fun TileView(model: AppModel, d: Device, t: Tile, picture: dev.eufyfix.app.CardPicture?, onShape: (Float) -> Unit, onTap: () -> Unit) {
     val st by t.player.state.collectAsStateWithLifecycle()
-    // A dropped stream starts again after a moment (a few times).
-    var gaveUp by remember(t) { mutableStateOf(false) }
-    LaunchedEffect(t, st.phase) {
-        if (st.phase == StreamPlayer.Phase.ERROR || st.phase == StreamPlayer.Phase.ENDED) {
-            delay(3_000)
-            if (!t.retry()) gaveUp = true
-        } else if (st.phase == StreamPlayer.Phase.PLAYING) gaveUp = false
+    LaunchedEffect(st.width, st.height) { if (st.width > 0 && st.height > 0) onShape(st.width.toFloat() / st.height) }
+    val attempt = t.attempt
+    val gaveUp = t.gaveUp
+    // A failed or dropped stream starts again after a pause that grows with each try in a row.
+    LaunchedEffect(t, st.phase, attempt) {
+        when (st.phase) {
+            StreamPlayer.Phase.PLAYING -> t.playing()
+            StreamPlayer.Phase.ERROR, StreamPlayer.Phase.ENDED -> {
+                delay(1_000L shl attempt.coerceIn(1, 4))
+                t.retry()
+            }
+            else -> {}
+        }
+    }
+    // One that is still starting after a while (no answer, no picture): try again rather than spin.
+    LaunchedEffect(t, attempt) {
+        if (attempt == 0 || gaveUp) return@LaunchedEffect
+        delay(Tile.START_DEADLINE_MS)
+        if (t.player.state.value.phase == StreamPlayer.Phase.CONNECTING) t.retry()
     }
     Box(Modifier.fillMaxSize().clip(RoundedCornerShape(8.dp)).background(Color(0xFF07080A))) {
         VideoSurface(t.player, st.width, st.height, model.settings.lensView(d.sn), Modifier.fillMaxSize(), onTap = { _, _ -> onTap() })
+        // Until the stream's first picture: the camera's last picture (the home screen's), so every tile shows
+        // something at once instead of a black box with a spinner for the seconds a battery camera takes to wake.
+        if (picture != null && (st.phase != StreamPlayer.Phase.PLAYING || st.width == 0)) androidx.compose.foundation.Image(
+            picture.image, null, contentScale = androidx.compose.ui.layout.ContentScale.Fit,
+            colorFilter = androidx.compose.ui.graphics.ColorFilter.tint(Color(0x59000000), androidx.compose.ui.graphics.BlendMode.SrcAtop),
+            modifier = Modifier.fillMaxSize().clickable(onClick = onTap),
+        )
         Row(
             Modifier.align(Alignment.TopStart).padding(6.dp).clip(RoundedCornerShape(12.dp)).background(Color(0x80000000)).padding(horizontal = 8.dp, vertical = 3.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -248,11 +334,17 @@ private fun TileView(model: AppModel, d: Device, t: Tile, onTap: () -> Unit) {
         }
         when {
             gaveUp -> Text(
-                "Not connecting · tap to open", color = C.muted, fontSize = 12.sp,
-                modifier = Modifier.align(Alignment.Center).clickable(onClick = onTap).padding(8.dp),
+                "Not connecting · tap to retry", color = C.muted, fontSize = 12.sp,
+                modifier = Modifier.align(Alignment.Center).clip(RoundedCornerShape(12.dp)).clickable { t.again() }.padding(8.dp),
             )
-            st.phase == StreamPlayer.Phase.CONNECTING || st.phase == StreamPlayer.Phase.IDLE || st.width == 0 ->
-                CircularProgressIndicator(Modifier.align(Alignment.Center).size(22.dp), strokeWidth = 2.dp, color = Color.White)
+            st.phase != StreamPlayer.Phase.PLAYING || st.width == 0 -> Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
+                CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp, color = Color.White)
+                // Why it is starting again (the last try's error), and which try this is.
+                if (attempt > 1) Text(
+                    "Reconnecting (try $attempt)" + (t.lastError?.let { " · ${it.take(60)}" } ?: ""), color = C.muted, fontSize = 11.sp,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 6.dp, start = 8.dp, end = 8.dp),
+                )
+            }
             else -> {}
         }
     }

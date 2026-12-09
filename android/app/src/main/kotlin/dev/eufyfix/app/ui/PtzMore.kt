@@ -206,8 +206,8 @@ class PtzExtras(private val ctl: PlayerController, context: Context, private val
     val shownIdle: Int get() = local["idle"] ?: idleSeconds
     val shownSpeed: Int? get() = local["speed"] ?: speed
 
-    fun cruiseOnce() { if (!ctl.ptzLocked()) act("Playing the cruise route…", PtzOp.CruiseOnce) }
-    fun lookAround() { if (!ctl.ptzLocked()) act("Looking around…", PtzOp.LookAround) }
+    fun cruiseOnce() { if (!ctl.ptzLocked()) act("Playing the cruise route…", PtzOp.CruiseOnce) { ctl.markPtzAway(true) } }
+    fun lookAround() { if (!ctl.ptzLocked()) act("Looking around…", PtzOp.LookAround) { ctl.markPtzAway(true) } }
 
     fun goTo(p: PtzPreset) = ctl.goToPreset(p.id)
 
@@ -228,6 +228,7 @@ class PtzExtras(private val ctl: PlayerController, context: Context, private val
                 }
                 delay(4_000)
                 backend.ptz(sn, PtzOp.SetHomePreset(p.id))
+                ctl.markPtzAway(false) // parked on the new home
                 say("Preset ${p.id + 1} is now home.")
                 delay(1_500)
                 refreshPresets()
@@ -313,30 +314,30 @@ fun PtzMoreSheet(ctl: PlayerController, onDismiss: () -> Unit) {
             Text("Pan and tilt", fontWeight = FontWeight.SemiBold, fontSize = 17.sp, color = C.text)
             (x.note ?: x.busy?.let { "The camera is $it…" })?.let { Text(it, color = C.muted, fontSize = 13.sp) }
 
-            PtzSection("Turn speed") {
+            PtzSection("Turn speed", Ic.gauge) {
                 Segmented(PtzExtras.SPEEDS.map { it.first.toString() to it.second }, x.shownSpeed?.toString() ?: "", small = true) { v ->
                     PtzExtras.SPEEDS.firstOrNull { it.first.toString() == v }?.let { x.setSpeed(it.first, it.second) }
                 }
             }
 
-            PtzSection("Tracking") {
-                PtzSwitchRow("Auto-tracking", "The PTZ lens follows a person it detects", x.shownFlag("tracking", x.tracking)) { x.setFlag("tracking", it) }
-                PtzSwitchRow("Bullet → PTZ linkage", "The PTZ lens turns to what the wide lens detects", x.shownFlag("linkage", x.linkage)) { x.setFlag("linkage", it) }
-                PtzActionRow(Ic.target, if (x.busy == "calibrating") "Calibrating…" else "Calibrate pan/tilt", "Re-homes the motors: the camera sweeps for up to a minute", busy = x.busy == "calibrating", enabled = x.busy == null) { confirmCalibrate = true }
+            PtzSection("Tracking", Ic.track) {
+                PtzSwitchRow("Auto-tracking", "The PTZ lens follows a person it detects", x.shownFlag("tracking", x.tracking), Ic.track) { x.setFlag("tracking", it) }
+                PtzSwitchRow("Bullet → PTZ linkage", "The PTZ lens turns to what the wide lens detects", x.shownFlag("linkage", x.linkage), Ic.linkage) { x.setFlag("linkage", it) }
+                PtzActionRow(Ic.wrench, if (x.busy == "calibrating") "Calibrating…" else "Calibrate pan/tilt", "Re-homes the motors: the camera sweeps for up to a minute", busy = x.busy == "calibrating", enabled = x.busy == null) { confirmCalibrate = true }
             }
 
-            PtzSection("Cruise") {
-                PtzSwitchRow("Auto-cruise", "Tours the saved views on its own", x.shownFlag("autoCruise", x.autoCruise)) { x.setFlag("autoCruise", it) }
-                PtzActionRow(IcX.route, "Play the cruise route", "Visits each saved view once", enabled = x.busy == null) { x.cruiseOnce() }
+            PtzSection("Cruise", IcX.route) {
+                PtzSwitchRow("Auto-cruise", "Tours the saved views on its own", x.shownFlag("autoCruise", x.autoCruise), IcX.route) { x.setFlag("autoCruise", it) }
+                PtzActionRow(Ic.play, "Play the cruise route", "Visits each saved view once", enabled = x.busy == null) { x.cruiseOnce() }
                 PtzActionRow(IcX.rotate, "Look around 360°", "One full turn", enabled = x.busy == null) { x.lookAround() }
             }
 
-            PtzSection("Return to the default angle") {
-                PtzSwitchRow("Return home when idle", "Goes back to the home view after a while without moves", x.shownFlag("defaultAngle", x.defaultAngle)) { x.setFlag("defaultAngle", it) }
+            PtzSection("Return to the default angle", Ic.home) {
+                PtzSwitchRow("Return home when idle", "Goes back to the home view after a while without moves", x.shownFlag("defaultAngle", x.defaultAngle), Ic.home) { x.setFlag("defaultAngle", it) }
                 Segmented(PtzExtras.IDLE.map { it.toString() to PtzExtras.idleLabel(it) }, x.shownIdle.toString(), small = true) { v -> v.toIntOrNull()?.let { x.setIdle(it) } }
             }
 
-            PtzSection("Saved views") {
+            PtzSection("Saved views", Ic.bookmark) {
                 val list = x.presets
                 when {
                     list == null && x.loadError == null -> Row(verticalAlignment = Alignment.CenterVertically) {
@@ -376,16 +377,28 @@ fun PtzMoreSheet(ctl: PlayerController, onDismiss: () -> Unit) {
 }
 
 @Composable
-private fun PtzSection(title: String, content: @Composable () -> Unit) {
+private fun PtzSection(title: String, icon: ImageVector? = null, content: @Composable () -> Unit) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(title, color = C.muted, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (icon != null) {
+                Icon(icon, null, tint = C.muted, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(10.dp))
+            }
+            Text(title, color = C.muted, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+        }
         content()
     }
 }
 
 @Composable
-private fun PtzSwitchRow(label: String, tip: String, s: PtzExtras.Shown<Boolean>, onChange: (Boolean) -> Unit) {
+private fun PtzSwitchRow(label: String, tip: String, s: PtzExtras.Shown<Boolean>, icon: ImageVector? = null, onChange: (Boolean) -> Unit) {
     Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable { onChange(!s.value) }.padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        if (icon != null) {
+            // Where the action rows' icons sit (inside their 12 dp padding), so the labels line up.
+            Spacer(Modifier.width(12.dp))
+            Icon(icon, null, tint = if (s.value) C.accent else C.muted, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(10.dp))
+        }
         Column(Modifier.weight(1f)) {
             Text(label, color = C.text, fontSize = 14.sp)
             Text(tip + if (s.source == "default") " · showing eufy's default (the camera doesn't report it)" else "", color = C.muted, fontSize = 11.5.sp)

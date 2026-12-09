@@ -1,6 +1,7 @@
 package dev.eufyfix.core.direct
 
 import dev.eufyfix.core.api.AudioCodec
+import dev.eufyfix.core.api.HomeTime
 import dev.eufyfix.core.api.MediaSink
 import dev.eufyfix.core.api.StreamHandle
 import dev.eufyfix.core.api.VideoCodec
@@ -92,6 +93,140 @@ internal object EventPlayback {
             }
         }
         return h
+    }
+
+    /** Rounds of a recording under way: the next one this long after the last ended (a round itself follows the
+     *  file while it keeps growing, and ends ~2 s after the writes pause). */
+    private const val FOLLOW_EVERY_MS = 1_000L
+    /** A round of a file still empty (asked in its first second) sends nothing and never finishes: given up after this. */
+    private const val FOLLOW_FIRST_FRAME_MS = 2_500L
+    /** No new frames for this long: the recording has ended. */
+    private const val FOLLOW_QUIET_MS = 8_000L
+    private const val FOLLOW_MAX_MS = 15 * 60_000L
+
+    /**
+     * A recording still being written (a notification's event, before the station lists it), from its start, then
+     * following it until it ends.
+     *
+     * Measured on a HomeBase 3 (2026-12-08): the station lists an event only once it has finished, but its file exists
+     * from the first second, and CMD_DOWNLOAD_VIDEO of it sends what has been written so far (from the start, the
+     * first frame ~0.3 s after asking) and then its finish frame. Asked in the file's first second it is still empty:
+     * accepted, but nothing is sent and no finish frame comes. So each round downloads the file again and passes on
+     * only frames newer than the last one passed on (the stamps are the recording's own, the same in every round, and
+     * the frames after it continue the same stream for the decoder).
+     *
+     * The file is `path` (from the push, or the station's own 2037 event notice), else found by asking for the file of
+     * each second from `atSec` + 2 back to `atSec` − 45, newest first: the folder is the camera's
+     * (`<drive>/CameraNN/yyyyMM/<start>/<start>.zxvideo`, NN = channel), and −111 answers a missing one in ~15 ms.
+     */
+    fun openUnderWay(b: DirectBackend, scope: CoroutineScope, sn: String, path0: String?, atSec: Long, sink: MediaSink, log: (String) -> Unit): StreamHandle {
+        val h = object : StreamHandle {
+            @Volatile var closed = false
+            override fun close() { closed = true }
+        }
+        scope.launch {
+            try {
+                val channel = b.cameraChannel(sn)
+                val stationSn = b.info(sn).stationSn
+                val path = path0?.takeIf { StationDb.PATH_RE.matches(it) && cameraFolder(it) == channel }
+                    ?: findUnderWay(b, sn, channel, atSec, { h.closed }, log)
+                    ?: throw NoSuchElementException("no recording under way")
+                if (h.closed) return@launch
+                log("[event] following ${path.substringAfterLast('/')}")
+                var lastTs = Long.MIN_VALUE
+                var lastNewAt = System.currentTimeMillis()
+                val t0 = lastNewAt
+                var rounds = 0
+                var lastError: Throwable? = null
+                while (!h.closed) {
+                    rounds++
+                    var passed = false
+                    var newFrames = 0
+                    var any = false
+                    val roundStart = System.currentTimeMillis()
+                    val roundSink = object : MediaSink {
+                        override fun onVideo(codec: VideoCodec, keyframe: Boolean, timestampMs: Long, width: Int, height: Int, data: ByteArray) {
+                            any = true
+                            if (timestampMs <= lastTs) return
+                            passed = true
+                            lastTs = timestampMs
+                            newFrames++
+                            sink.onVideo(codec, keyframe, timestampMs, width, height, data)
+                        }
+                        override fun onAudio(timestampMs: Long, data: ByteArray, codec: AudioCodec) { if (passed) sink.onAudio(timestampMs, data, codec) }
+                        override fun onEnd(error: Throwable?) { lastError = error }
+                    }
+                    lastError = null
+                    b.db.queued(stationSn) {
+                        if (h.closed) return@queued
+                        val session = b.controlSession(sn)
+                        // An empty file (or one the station is slow to open) is let go after a while and asked again.
+                        download(session, channel, path, 0, roundSink, { h.closed || (!any && System.currentTimeMillis() - roundStart > FOLLOW_FIRST_FRAME_MS) }, log)
+                    }
+                    if (h.closed) return@launch
+                    val now = System.currentTimeMillis()
+                    if (newFrames > 0) lastNewAt = now
+                    lastError?.let { if (it is NoSuchElementException) throw it }
+                    if (now - lastNewAt >= FOLLOW_QUIET_MS || now - t0 > FOLLOW_MAX_MS) break
+                    delay(FOLLOW_EVERY_MS)
+                }
+                log("[event] ${path.substringAfterLast('/')} followed in $rounds rounds over ${System.currentTimeMillis() - t0} ms")
+                if (!h.closed) sink.onEnd(if (lastTs == Long.MIN_VALUE) (lastError ?: IllegalStateException("the station sent nothing")) else null)
+            } catch (e: Throwable) {
+                if (!h.closed) try { sink.onEnd(e) } catch (_: Exception) {}
+            }
+        }
+        return h
+    }
+
+    /** The NN of a path's `CameraNN` folder. */
+    private fun cameraFolder(path: String): Int? = Regex("/Camera(\\d+)/").find(path)?.groupValues?.get(1)?.toIntOrNull()
+
+    /** See [openUnderWay]: the newest file that exists among the seconds around `atSec`, or null. */
+    private suspend fun findUnderWay(b: DirectBackend, sn: String, channel: Int, atSec: Long, closed: () -> Boolean, log: (String) -> Unit): String? {
+        val zone = HomeTime.zone
+        val day = java.time.Instant.ofEpochSecond(atSec).atZone(zone).toLocalDate()
+        // The drive: from a row of this camera (else any camera of the station) on that day or the one before.
+        val rows = b.db.stationDay(sn, day.format(java.time.format.DateTimeFormatter.BASIC_ISO_DATE)).first +
+            b.db.stationDay(sn, day.minusDays(1).format(java.time.format.DateTimeFormatter.BASIC_ISO_DATE)).first
+        val paths = rows.mapNotNull { r -> r["storage_path"].str?.takeIf { StationDb.PATH_RE.matches(it) }?.let { it to (r["device_sn"].str == sn) } }
+        val sample = paths.firstOrNull { it.second }?.first ?: paths.firstOrNull()?.first ?: return null
+        val drive = sample.substringBefore("/Camera")
+        val folder = "$drive/Camera%02d".format(channel)
+        // (The day reads above take the station queue themselves; the sweep takes it as one block.)
+        return b.db.queued(b.info(sn).stationSn) { if (closed()) null else sweep(b, sn, channel, folder, atSec, log) }
+    }
+
+    private suspend fun sweep(b: DirectBackend, sn: String, channel: Int, folder: String, atSec: Long, log: (String) -> Unit): String? {
+        val zone = HomeTime.zone
+        val session = b.controlSession(sn)
+        val answer = java.util.concurrent.atomic.AtomicReference<CompletableDeferred<Int>?>(null)
+        val l: (P2PFrame) -> Unit = { f -> if (f.commandId == Cmd.DOWNLOAD_VIDEO && f.channel == channel && f.dataType == 0 && f.data.size >= 4) answer.get()?.complete(f.data.i32le(0)) }
+        val stamp = java.time.format.DateTimeFormatter.ofPattern("yyyyMMddHHmmss")
+        val t0 = System.currentTimeMillis()
+        session.frameListeners += l
+        try {
+            for (sec in (atSec + 2) downTo (atSec - 45)) {
+                val at = java.time.Instant.ofEpochSecond(sec).atZone(zone)
+                val s = at.format(stamp)
+                val p = "$folder/${s.take(6)}/$s/$s.zxvideo"
+                val d = CompletableDeferred<Int>()
+                answer.set(d)
+                session.sendStringPair(Cmd.DOWNLOAD_VIDEO, p, session.adminUserId, channel)
+                val code = kotlinx.coroutines.withTimeoutOrNull(1_500) { d.await() }
+                if (code == MISSING) continue
+                // Found (0), or no answer (the station busy with it): either way stop the transfer it may have begun.
+                val received = java.util.concurrent.atomic.AtomicBoolean(false)
+                cancel(session, channel, received, java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis()))
+                if (code == 0) { log("[event] under way: ${s} found in ${System.currentTimeMillis() - t0} ms"); return p }
+                log("[event] ${s}: ${code ?: "no answer"}")
+                return null
+            }
+        } finally {
+            session.frameListeners -= l
+        }
+        log("[event] nothing under way around ${java.time.Instant.ofEpochSecond(atSec).atZone(zone).format(stamp)}")
+        return null
     }
 
     private suspend fun download(session: P2PSession, channel: Int, path: String, frameNum: Int, sink: MediaSink, closed: () -> Boolean, log: (String) -> Unit) {

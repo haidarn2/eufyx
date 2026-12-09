@@ -32,6 +32,12 @@ internal class LiveStream(
     private val log: (String) -> Unit,
     /** What a dual-lens camera should send; null for every other camera (today's start, untouched). */
     private val lens: Lens? = null,
+    /**
+     * A recording file on the station to play instead of live (APP_CMD_RECORD_VIEW, 1350/1025 `{key, filepath,
+     * ClientOS, channel}`: the eufy plugin's event-clip open for a HomeBase 3 before 4.2.0.0). Same key exchange and
+     * frames as live.
+     */
+    private val recordPath: String? = null,
     private val onStopped: () -> Unit = {},
 ) {
     companion object {
@@ -54,6 +60,7 @@ internal class LiveStream(
         fun stacked(w: Int, h: Int) = w > 0 && h > w * 0.9f
 
         const val SWITCH_CMD = 6202
+        const val RECORD_VIEW_CMD = 1025
         /** How long to wait for the stacked picture after asking for it before showing whatever comes. */
         const val BOTH_WAIT_MS = 2_000L
         /** How long PTZ / picture-in-picture wait out recording keyframes before showing whatever comes. */
@@ -148,6 +155,11 @@ internal class LiveStream(
         } else {
             val r = rsa ?: Crypto.generateRsa1024().also { rsa = it }
             key = r.modulusHex; clientOs = "Android"
+        }
+        if (recordPath != null) {
+            val ok = session.sendMediaPayloadLevel2(RECORD_VIEW_CMD, channel, linkedMapOf("key" to key, "filepath" to recordPath, "ClientOS" to clientOs, "channel" to channel))
+            if (!ok) log("[record ch$channel] open not sent (no level-2 key)")
+            return
         }
         val payload = linkedMapOf<String, Any?>(
             "ClientOS" to clientOs, "accountId" to session.adminUserId, "camera_type" to 0, "entrytype" to 0,
