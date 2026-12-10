@@ -1,6 +1,7 @@
 //! Camera pictures: JPEG → an egui image at about the size it's shown, decoded by Windows (WIC). WIC's JPEG decoder
 //! scales in the DCT when asked for a smaller size, so a 4K snapshot costs a fraction of a full decode. A stacked
-//! dual-lens picture (taller than wide) keeps only its top half, the wide lens. Runs off the UI thread.
+//! dual-lens picture (taller than wide: wide lens on top, PTZ lens below) can keep just one lens. Runs off the UI
+//! thread.
 
 use std::cell::RefCell;
 
@@ -25,9 +26,20 @@ fn factory() -> Option<IWICImagingFactory> {
     })
 }
 
-/// Decode `jpeg` to at most `max_w` pixels wide (never upscaled). `crop_dual`: keep the top half of a picture that's
-/// taller than ~wide (a stacked dual-lens camera's wide lens).
-pub fn decode(jpeg: &[u8], max_w: u32, crop_dual: bool) -> Option<egui::ColorImage> {
+/// What to keep of a stacked dual-lens picture; any other picture is kept whole.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Keep {
+    /// The whole picture (both lenses, if stacked).
+    Whole,
+    /// The top half, the wide lens: camera cards.
+    Wide,
+    /// The bottom half, the PTZ lens: event pictures.
+    Ptz,
+}
+
+/// Decode `jpeg` to at most `max_w` pixels wide (never upscaled), cropped to one lens by `keep` when it's stacked
+/// ([crate::video::stacked]).
+pub fn decode(jpeg: &[u8], max_w: u32, keep: Keep) -> Option<egui::ColorImage> {
     let f = factory()?;
     unsafe {
         let stream = f.CreateStream().ok()?;
@@ -39,7 +51,7 @@ pub fn decode(jpeg: &[u8], max_w: u32, crop_dual: bool) -> Option<egui::ColorIma
         if w == 0 || h == 0 {
             return None;
         }
-        let dual = crop_dual && h as f32 > w as f32 * 0.9;
+        let dual = keep != Keep::Whole && crate::video::stacked(w, h);
         let tw = w.min(max_w.max(16));
         let th = ((h as u64 * tw as u64) / w as u64).max(1) as u32;
         let mut src: IWICBitmapSource = frame.into();
@@ -51,7 +63,8 @@ pub fn decode(jpeg: &[u8], max_w: u32, crop_dual: bool) -> Option<egui::ColorIma
         let (ow, oh) = if dual { (tw, (th / 2).max(1)) } else { (tw, th) };
         if dual {
             let c = f.CreateBitmapClipper().ok()?;
-            let r = WICRect { X: 0, Y: 0, Width: ow as i32, Height: oh as i32 };
+            let y = if keep == Keep::Ptz { th - oh } else { 0 };
+            let r = WICRect { X: 0, Y: y as i32, Width: ow as i32, Height: oh as i32 };
             c.Initialize(&src, &r).ok()?;
             src = c.into();
         }
@@ -65,4 +78,38 @@ pub fn decode(jpeg: &[u8], max_w: u32, crop_dual: bool) -> Option<egui::ColorIma
 }
 
 /// Decode at full size (captcha pictures: small, any format WIC reads, PNG included).
-pub fn decode_any(bytes: &[u8]) -> Option<egui::ColorImage> { decode(bytes, 4096, false) }
+pub fn decode_any(bytes: &[u8]) -> Option<egui::ColorImage> { decode(bytes, 4096, Keep::Whole) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stacked picture (red wide lens over a blue PTZ lens) keeps the half asked for; a one-lens picture stays whole.
+    #[test]
+    fn stacked_halves() {
+        let p = std::env::temp_dir().join(format!("eufyx-stacked-test-{}.jpg", std::process::id()));
+        let (w, h) = (32usize, 64usize);
+        let mut bgr = Vec::with_capacity(w * h * 3);
+        for y in 0..h {
+            for _ in 0..w {
+                bgr.extend_from_slice(if y < h / 2 { &[0, 0, 255] } else { &[255, 0, 0] });
+            }
+        }
+        crate::files::write_jpeg(&p, w as u32, h as u32, &bgr).unwrap();
+        let d = std::fs::read(&p).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        let centre = |img: &egui::ColorImage| img[(img.width() / 2, img.height() / 2)];
+        let wide = decode(&d, 64, Keep::Wide).unwrap();
+        assert_eq!([wide.width(), wide.height()], [32, 32]);
+        assert!(centre(&wide).r() > 200 && centre(&wide).b() < 60, "{:?}", centre(&wide));
+        let ptz = decode(&d, 64, Keep::Ptz).unwrap();
+        assert_eq!([ptz.width(), ptz.height()], [32, 32]);
+        assert!(centre(&ptz).b() > 200 && centre(&ptz).r() < 60, "{:?}", centre(&ptz));
+        assert_eq!(decode(&d, 64, Keep::Whole).unwrap().height(), 64);
+
+        crate::files::write_jpeg(&p, 32, 18, &bgr[..32 * 18 * 3]).unwrap();
+        let d = std::fs::read(&p).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        assert_eq!(decode(&d, 64, Keep::Ptz).unwrap().height(), 18);
+    }
+}

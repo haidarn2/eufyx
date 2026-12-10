@@ -1,7 +1,7 @@
 // eufyX web — the app: sign-in, the shell (header, side rail or floating tab bar), the pages, the player, and the
 // live event channel. Talks only to the local server (REST + WebSockets).
 
-import { $, h, icon, api, wsUrl, brandMark, wordmark, toast } from "./util.js";
+import { $, h, icon, api, wsUrl, brandMark, wordmark } from "./util.js";
 import { store, notify, subscribe, loadDevices, loadThumb, isCamera } from "./state.js";
 import { route, go, back, onRoute } from "./router.js";
 import { signInView } from "./signin.js";
@@ -22,8 +22,14 @@ const TABS = [
 const signin = signInView();
 const pushDot = h("span.push-dot", { title: "Live events" });
 const refreshBtn = h("button.icon-btn", { type: "button", title: "Refresh devices and pictures", "aria-label": "Refresh", html: icon("refresh") });
+// After the name: the server's version, and while a newer release is out a button to Settings, which says how to
+// update (the web files are replaced by hand).
+const versionEl = h("span.app-version");
+const updateBtn = h("a.update-btn", { href: "#/settings", hidden: true });
 const topbar = h("header.topbar",
   h("a.brand", { href: "#/cameras", "aria-label": "eufyX: Cameras" }, brandMark(), wordmark()),
+  versionEl,
+  updateBtn,
   h("span.grow"),
   pushDot,
   refreshBtn,
@@ -237,5 +243,8 @@ try {
   renderAuth({ status: "error", error: `Can't reach the eufyX server: ${e.message}` });
 }
 connectEvents();
-// A newer release: say so once (Settings has the details).
-api("/api/update").then((u) => { if (u.available) toast(`eufyX ${u.latest} is available`, { action: "Details", onAction: () => go("/settings"), timeout: 10000 }); }).catch(() => {});
+api("/api/update").then((u) => {
+  versionEl.textContent = u.version ? `v${u.version}` : "";
+  updateBtn.textContent = `Update to ${u.latest}`;
+  updateBtn.hidden = !u.available;
+}).catch(() => {});

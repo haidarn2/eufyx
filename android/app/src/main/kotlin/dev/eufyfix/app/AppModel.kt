@@ -14,6 +14,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.eufyfix.app.backend.Backends
+import dev.eufyfix.app.ui.LensView
 import dev.eufyfix.core.api.AuthState
 import dev.eufyfix.core.api.Device
 import dev.eufyfix.core.api.EufyAuth
@@ -619,7 +620,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
             }
-        val bmp = withContext(Dispatchers.Default) { decodeCard(jpeg, targetWidth = 480) } ?: return null
+        val bmp = withContext(Dispatchers.Default) { decodeCard(jpeg, targetWidth = 480, ptzLens = true) } ?: return null
         return bmp.asImageBitmap().also { eventPics.put(key, it) }
     }
 
@@ -636,10 +637,11 @@ class AppModel(app: Application) : AndroidViewModel(app) {
 
     companion object {
         /**
-         * Decode a card picture at about card size. A stacked dual-lens picture (taller than wide) is cropped to
-         * its top half, the wide lens, without decoding the rest.
+         * Decode a card or event picture at about the size it's shown. A stacked dual-lens picture (wide lens over PTZ
+         * lens, [LensView.stacked]) is cropped to one lens without decoding the rest: the wide lens (top half) for a
+         * card, the PTZ lens (bottom half) with `ptzLens` (event pictures).
          */
-        fun decodeCard(jpeg: ByteArray, targetWidth: Int = 1080): Bitmap? {
+        fun decodeCard(jpeg: ByteArray, targetWidth: Int = 1080, ptzLens: Boolean = false): Bitmap? {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, bounds)
             val w = bounds.outWidth
@@ -651,9 +653,9 @@ class AppModel(app: Application) : AndroidViewModel(app) {
                 inSampleSize = sample
                 inPreferredConfig = Bitmap.Config.ARGB_8888 // RGB_565 banded visibly on night pictures
             }
-            return if (h > w * 0.9) {
+            return if (LensView.stacked(w, h)) {
                 val dec = if (Build.VERSION.SDK_INT >= 31) BitmapRegionDecoder.newInstance(jpeg, 0, jpeg.size) else @Suppress("DEPRECATION") BitmapRegionDecoder.newInstance(jpeg, 0, jpeg.size, false)
-                dec?.decodeRegion(Rect(0, 0, w, h / 2), opts).also { dec?.recycle() }
+                dec?.decodeRegion(if (ptzLens) Rect(0, h / 2, w, h) else Rect(0, 0, w, h / 2), opts).also { dec?.recycle() }
             } else BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, opts)
         }
     }

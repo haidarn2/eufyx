@@ -47,7 +47,7 @@ object Updates {
         data class Available(val release: Release) : State
         data class Downloading(val release: Release, val progress: Float) : State
         /** Handed to Android's installer (it asks, then replaces the app). */
-        data object Installing : State
+        data class Installing(val release: Release) : State
         data class Failed(val message: String) : State
     }
 
@@ -63,11 +63,27 @@ object Updates {
     fun auto(context: Context) = prefs(context).getBoolean("autoUpdate", true)
     fun setAuto(context: Context, on: Boolean) = prefs(context).edit().putBoolean("autoUpdate", on).apply()
 
-    /** At start: check when it's on and the last check is old enough. */
+    /**
+     * At start: check when it's on and the last check is old enough, or found a release (what was found isn't kept
+     * when Android ends the app, and the header's Update button needs it).
+     */
     fun maybeCheck(context: Context) {
         val p = prefs(context)
-        if (!auto(context) || System.currentTimeMillis() - p.getLong("updateCheckedAt", 0) < EVERY_MS) return
+        if (!auto(context)) return
+        if (!p.getBoolean("updateFound", false) && System.currentTimeMillis() - p.getLong("updateCheckedAt", 0) < EVERY_MS) return
         check(context, asked = false)
+    }
+
+    /**
+     * The app is back in front: an install whose confirmation was left unanswered (no word from Android since) can
+     * be started again. (Answered, Android's word comes within moments, or the app is replaced.)
+     */
+    fun resumed() {
+        val s = _state.value as? State.Installing ?: return
+        scope.launch {
+            kotlinx.coroutines.delay(3_000)
+            _state.compareAndSet(s, State.Available(s.release))
+        }
     }
 
     fun check(context: Context, asked: Boolean) {
@@ -77,7 +93,7 @@ object Updates {
         scope.launch {
             _state.value = runCatching { latest(app) }.fold(
                 onSuccess = { rel ->
-                    prefs(app).edit().putLong("updateCheckedAt", System.currentTimeMillis()).apply()
+                    prefs(app).edit().putLong("updateCheckedAt", System.currentTimeMillis()).putBoolean("updateFound", rel != null).apply()
                     if (rel != null) State.Available(rel) else State.UpToDate
                 },
                 onFailure = { if (asked) State.Failed(it.message ?: "no answer") else State.Idle },
@@ -90,7 +106,7 @@ object Updates {
         val app = context.applicationContext
         _state.value = State.Downloading(rel, 0f)
         scope.launch {
-            _state.value = runCatching { downloadAndInstall(app, rel); State.Installing }
+            _state.value = runCatching { downloadAndInstall(app, rel); State.Installing(rel) }
                 .getOrElse { State.Failed(it.message ?: "the download failed") }
         }
     }
@@ -160,6 +176,8 @@ object Updates {
                     context.startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                 }
                 PackageInstaller.STATUS_SUCCESS -> _state.value = State.Idle
+                // Turned down at Android's prompt: not a failure, the update is still there to take.
+                PackageInstaller.STATUS_FAILURE_ABORTED -> (_state.value as? State.Installing)?.let { _state.value = State.Available(it.release) }
                 else -> _state.value = State.Failed(intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: "Android didn't install it")
             }
         }

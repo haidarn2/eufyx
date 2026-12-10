@@ -74,9 +74,10 @@ export JAVA_HOME="/c/Program Files/Eclipse Adoptium/jdk-21.0.13.10002-hotspot"
 adb isn't on PATH: `%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe` (use `ANDROID_SERIAL` when an emulator is
 up too). The phone has run the release build since 2026-12-08: install over it with
 `adb install -r app/build/outputs/apk/release/app-release.apk`. A debug build can't install over it (another key)
-without an uninstall, which wipes the sign-in: don't do that without asking. The release build hides the core's log;
-to read it on the phone, build the release with `isDebuggable = true` for that run (same key, installs over it),
-then put the normal release back. The release app updates itself from GitHub releases (Settings → About), so a
+without an uninstall, which wipes the sign-in: don't do that without asking. The release build hides the core's log and
+leaves out the app's debug and info logging (`app/proguard-release-logs.pro`); to read them on the phone, build the
+release with `isDebuggable = true` for that run (same key, installs over it, keeps them), then put the normal release
+back. The release app updates itself from GitHub releases (Settings → About), so a
 phone left on an old build offers the newest release. Smoke-test on the emulator (AVD `eufyfix`) first. The phone
 is a foldable with two displays: `screencap` needs `-d <display id>`.
 

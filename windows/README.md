@@ -54,10 +54,13 @@ moves under it. Its right end today is live; everything left of it is the record
 
 **Live grid.** Up to 8 cameras live at once, sound off. Tiles are placed by a best-fit layout
 (`app/src/grid_layout.rs`, a port of the Android app's): each tile keeps its picture shape, PTZ cameras get their own
-block, and the arrangement that shows the most picture wins. Pick which cameras to show; click a tile to open its
-player. The tiles start together; the core gives their handshakes to the HomeBase one at a time, live views before
-the control session and the spare (lookups that arrive together get the same session port, which only one session
-can have; see `android/core/PROTOCOL.md`).
+block, and the arrangement that shows the most picture wins. The S4 is always two tiles, Fixed and PTZ, from its one
+stream. Drag a tile onto another to swap them: held there, the tiles slide to the layout the swap would give and an
+empty slot shows where it would land; tiles slide to new places (but jump while the window is resized). "Save layout"
+keeps the order.
+Pick which cameras to show; a tile's right-click menu opens its player. The tiles start together; the core gives their
+handshakes to the HomeBase one at a time, live views before the control session and the spare (lookups that arrive
+together get the same session port, which only one session can have; see `android/core/PROTOCOL.md`).
 
 **Events tab.** Every camera's events, newest first, as one feed across days. Filter by camera and by what was
 detected. Click one to play it. Each event has a download button (the one playing also has delete), and "Choose
@@ -111,8 +114,8 @@ the mouse wheel behave as they do in Windows browsers.
 ## Updates
 
 The app looks for a new release on GitHub 20 seconds after it starts and then twice a day (Settings → About →
-"Check for updates" turns that off; "Check now" asks at once). When there is one, a note says so: **Update**
-downloads the release's `eufyx-<ver>-windows-x64.exe`, checks it against the release's `SHA256SUMS.txt`, renames
+"Check for updates" turns that off; "Check now" asks at once). The version shows at the top of the Cameras page; when there is
+one, an **Update to …** button appears beside it (and in Settings → About). It downloads the release's `eufyx-<ver>-windows-x64.exe`, checks it against the release's `SHA256SUMS.txt`, renames
 the running exe to `eufyx.exe.old` (removed at the next start), puts the new one in its place and restarts. The new
 copy waits up to 10 s for the old one to quit. A folder the app can't write to (Program Files) fails with a
 message; download the release by hand there. The same version re-published counts as new when its exe differs and
@@ -120,8 +123,8 @@ was uploaded after this one was written, so a build made here is never "updated"
 
 ## Install and run
 
-Download `eufyx-0.3.0-windows-x64.zip` from the
-[v0.3.0 release](https://github.com/haidarn2/eufyx/releases/tag/v0.3.0), unzip it anywhere and run `eufyx.exe`.
+Download `eufyx-0.4.0-windows-x64.zip` from the
+[v0.4.0 release](https://github.com/haidarn2/eufyx/releases/tag/v0.4.0), unzip it anywhere and run `eufyx.exe`.
 Sign in with your eufy account (email, password, country; then a captcha or an emailed code if eufy asks). If
 SmartScreen warns about an unrecognised app, choose More info → Run anyway.
 

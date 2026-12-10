@@ -2,6 +2,7 @@ package dev.eufyfix.app.ui
 
 import android.content.Context
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.VectorConverter
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -43,6 +44,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -59,6 +61,11 @@ import kotlin.math.roundToInt
 
 /** At most this many live streams at once (each is its own live session on the HomeBase). */
 const val GRID_MAX = 8
+
+/** A picked-up tile waits at most this long for the live copies' first frames (frames come every 70 ms or so). */
+private const val LIFT_WAIT_MS = 400L
+/** How long a tile takes to slide to another place, and a card let go to settle into its own. */
+private const val SLIDE_MS = 220
 
 /** Which cameras the grid shows (saved on this phone), in the home screen's camera order. */
 private class GridChoice(context: Context) {
@@ -118,7 +125,7 @@ fun GridEntry(model: AppModel, onOpen: () -> Unit) {
  * in time is started again after a growing pause (2, 4, 8, 16 s); after [GIVE_UP] tries in a row without a picture
  * the tile says so and a tap starts over.
  */
-private class Tile(val sn: String, private val model: AppModel, /** The lens asked for ("both" while shown apart). */ var lens: String) {
+private class Tile(val sn: String, private val model: AppModel, /** The lens asked for ("both" for a dual-lens camera's two tiles). */ val lens: String) {
     // compact: four decoders at once must fit in the phone's hardware (see VideoDecoder).
     val player = StreamPlayer(compact = true).apply { muted = true }
     var running = false
@@ -131,13 +138,6 @@ private class Tile(val sn: String, private val model: AppModel, /** The lens ask
     private fun open() {
         attempt++
         player.play { sink -> model.backend.live(sn, sink, audio = false, lens = dev.eufyfix.core.api.Lens.of(lens)) }
-    }
-
-    /** Asked for another lens: start again with it. */
-    fun relens(l: String) {
-        if (l == lens) return
-        lens = l
-        if (running) { attempt = 0; open() }
     }
 
     fun start() {
@@ -194,9 +194,10 @@ private class Tile(val sn: String, private val model: AppModel, /** The lens ask
  * block), a tap opens that camera's player. Each camera is its own live stream, without sound; all stop when the app
  * goes to the background (as the player's does) and before a camera's player opens.
  *
- * Press and hold a tile (unzoomed) to pick it up like a card and drop it on another of its kind: the two change
- * places. A dual-lens camera can be shown as two tiles, one per lens, from its one stream. That order and split are a
- * working layout: "Save" keeps it for next time, "Reset" goes back to the default.
+ * A dual-lens camera is two tiles, one per lens, from its one stream. Press and hold a tile (unzoomed) to pick it up
+ * like a card; held over another tile, that one slides into the card's place (an empty slot shows where the card would
+ * land), and letting go there swaps them, the card settling into its slot. That order is a working layout: "Save"
+ * keeps it for next time, "Reset" goes back to the default.
  */
 @Composable
 fun GridScreen(model: AppModel, onOpen: (sn: String) -> Unit, onClose: () -> Unit) {
@@ -214,8 +215,9 @@ fun GridScreen(model: AppModel, onOpen: (sn: String) -> Unit, onClose: () -> Uni
     var savedBig by remember { mutableStateOf(choice.big) }
     var big by remember { mutableStateOf(choice.big.takeIf { it.isNotEmpty() }) }
     val keys = GridOrder.fit(camKeys, order)
-    val apart = keys.filter { GridOrder.partOf(it) != null }.map { GridOrder.snOf(it) }.toSet()
-    fun lensOf(sn: String) = if (sn in apart) dev.eufyfix.core.api.Lens.BOTH.id else model.settings.lensView(sn)
+    val bigKeys = big?.let { GridOrder.bigFit(camKeys, it) }
+    // A dual-lens camera's two tiles need both lenses in the frame.
+    fun lensOf(sn: String) = if (cams.any { it.sn == sn && isDual(it) }) dev.eufyfix.core.api.Lens.BOTH.id else model.settings.lensView(sn)
     val lensFor by androidx.compose.runtime.rememberUpdatedState(::lensOf)
     val tiles = remember { androidx.compose.runtime.mutableStateMapOf<String, Tile>() }
     val hubs = remember { HashMap<String, LensHub>() }
@@ -229,9 +231,37 @@ fun GridScreen(model: AppModel, onOpen: (sn: String) -> Unit, onClose: () -> Uni
         choice.saveShape(key, a)
     }
     var leaving by remember { mutableStateOf(false) }
-    // A tile picked up (its key), and how far it has been moved.
+    // A tile picked up (its key), and how far it has been moved. Let go, the card settles into its place: from where
+    // it was let go (dropFrom), dropAt of the way (0..1); then it's put down.
     var lifted by remember { mutableStateOf<String?>(null) }
     var liftBy by remember { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
+    // Where in its tile it was picked up (the finger stays at that spot of the card as it shrinks).
+    var liftAt by remember { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
+    var dropFrom by remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
+    val dropAt = remember { androidx.compose.animation.core.Animatable(0f) }
+    // The held card's size, against its cell's (a big tile's shrinks).
+    val liftScale = remember { androidx.compose.animation.core.Animatable(1f) }
+    LaunchedEffect(dropFrom) {
+        if (dropFrom == null) return@LaunchedEffect
+        dropAt.snapTo(0f)
+        dropAt.animateTo(1f, androidx.compose.animation.core.tween(SLIDE_MS, easing = androidx.compose.animation.core.FastOutSlowInEasing))
+        lifted = null
+        liftBy = androidx.compose.ui.geometry.Offset.Zero
+        // (Back to the start for the next one: read before this effect starts again, it would put that card in
+        // its place for a frame.)
+        dropAt.snapTo(0f)
+        dropFrom = null
+    }
+    // While a tile is picked up, every other tile is shown as a copy of its picture too (see below): which copies
+    // have drawn.
+    val copyShown = remember { androidx.compose.runtime.mutableStateMapOf<String, Boolean>() }
+    // The lifted card's live copy has drawn, or the wait for the copies is over (they're see-through until then).
+    var liftShown by remember { mutableStateOf(false) }
+    var liftWaited by remember { mutableStateOf(false) }
+    // Whether the grid showed as copies when the card was let go: it stays so while the card settles (the wait running
+    // out mid-way would otherwise bring the backdrop in for its last moments).
+    var dropReady by remember { mutableStateOf(false) }
+    LaunchedEffect(lifted) { liftWaited = false; if (lifted != null) { delay(LIFT_WAIT_MS); liftWaited = true } }
     // After a reset: the layouts it replaced (working, saved), for Undo.
     var undo by remember { mutableStateOf<GridUndo?>(null) }
     LaunchedEffect(undo) { if (undo != null) { delay(6_000); undo = null } }
@@ -250,8 +280,6 @@ fun GridScreen(model: AppModel, onOpen: (sn: String) -> Unit, onClose: () -> Uni
             if (!t.running) t.start()
         }
     }
-    // Lenses shown apart need both in the frame (together again: the camera's own choice).
-    LaunchedEffect(apart) { for ((sn, t) in tiles) t.relens(lensOf(sn)) }
     DisposableEffect(Unit) {
         model.playerOpen = true // (the home screen's background refresh waits meanwhile, as for the player)
         onDispose {
@@ -279,9 +307,9 @@ fun GridScreen(model: AppModel, onOpen: (sn: String) -> Unit, onClose: () -> Uni
             }
             Text("Live", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f).padding(start = 4.dp))
             // The layout: back to the default, keep this one.
-            val bigNow = big.orEmpty().filter { it in keys }.sorted()
+            val bigNow = bigKeys.orEmpty().filter { it in keys }.sorted()
             val canReset = keys != GridOrder.default(camKeys) || saved.isNotEmpty() || big != null || savedBig.isNotEmpty()
-            val canSave = keys != GridOrder.fit(camKeys, saved) || bigNow != savedBig.filter { it in keys }.sorted()
+            val canSave = keys != GridOrder.fit(camKeys, saved) || bigNow != GridOrder.bigFit(camKeys, savedBig).filter { it in keys }.sorted()
             HeaderIcon(Ic.replay, "Reset to the default layout", canReset) {
                 undo = GridUndo(keys, big, saved, savedBig)
                 choice.layout = emptyList()
@@ -316,37 +344,86 @@ fun GridScreen(model: AppModel, onOpen: (sn: String) -> Unit, onClose: () -> Uni
             // Each tile's shape: its live picture's (remembered for next time), else its last picture's, else a guess.
             val shapes = keys.map { k ->
                 val sn = GridOrder.snOf(k)
-                val d = cams.first { it.sn == sn }
                 val part = GridOrder.partOf(k)
                 aspects[k] ?: state.pictures[sn]?.image?.let { if (part != null && LensView.stacked(it.width, it.height)) it.width * 2f / it.height else it.width.toFloat() / it.height }
-                    ?: if (isDual(d) && part == null) 1280f / 1440f else 16f / 9f
+                    ?: (16f / 9f)
             }
-            // In the big block: the PTZ tiles, unless the user moved others there.
-            val ptz = big?.let { b -> keys.map { it in b } } ?: keys.map { k -> GridOrder.partOf(k)?.let { it == "ptz" } ?: cams.first { it.sn == GridOrder.snOf(k) }.hasPtz }
+            // In the big block: the PTZ tiles, unless the user moved others there. (A camera saved there whole, before
+            // its lenses were always apart: its PTZ lens.)
+            val ptz = bigKeys?.let { b -> keys.map { it in b } }
+                ?: keys.map { k -> GridOrder.partOf(k)?.let { it == "ptz" } ?: cams.first { it.sn == GridOrder.snOf(k) }.hasPtz }
             val cells = remember(keys, shapes, ptz, wPx, hPx) { GridLayout.arrange(shapes, ptz, wPx, hPx, gapPx) }
-            // Where a lifted tile would land: the tile under its middle.
+            fun rectOf(c: Cell) = androidx.compose.ui.geometry.Rect(c.x, c.y, c.x + c.w, c.y + c.h)
             val from = keys.indexOf(lifted)
-            val target = if (from < 0) -1 else cells.getOrNull(from)?.let { c ->
-                val x = c.x + c.w / 2 + liftBy.x
-                val y = c.y + c.h / 2 + liftBy.y
-                cells.indices.firstOrNull { j -> j != from && cells[j].let { x >= it.x && x <= it.x + it.w && y >= it.y && y <= it.y + it.h } }
-            } ?: -1
+            val dropping = dropFrom != null
+            // The finger, holding a tile.
+            val finger = cells.getOrNull(from)?.let { androidx.compose.ui.geometry.Offset(it.x + liftAt.x + liftBy.x, it.y + liftAt.y + liftBy.y) }
+            // Where a lifted tile would land: the tile under the finger (none once it's let go).
+            val target = if (finger == null || dropping) -1
+                else cells.indices.firstOrNull { j -> j != from && cells[j].let { finger.x >= it.x && finger.x <= it.x + it.w && finger.y >= it.y && finger.y <= it.y + it.h } } ?: -1
+            // The layout as it will be once the card is let go there: the two tiles swapped, the big block's places
+            // staying where they are (a tile dropped on a big place becomes big), and laid out again. Shown while the
+            // card is held there, so letting go changes nothing more.
+            val previewKeys = if (target < 0) keys else keys.toMutableList().also { it[from] = keys[target]; it[target] = keys[from] }
+            val previewCells = remember(cells, target) {
+                if (target < 0) cells
+                else GridLayout.arrange(shapes.toMutableList().also { it[from] = shapes[target]; it[target] = shapes[from] }, ptz, wPx, hPx, gapPx)
+            }
+            fun previewRect(k: String) = previewCells.getOrNull(previewKeys.indexOf(k))?.let(::rectOf)
+            // Held, a big tile's card shrinks to about a small tile's size, so it doesn't hide where it could go.
+            val shrink = cells.getOrNull(from)?.let { c ->
+                val smallest = cells.filterIndexed { j, _ -> j != from }.minOfOrNull { it.w * it.h } ?: (c.w * c.h)
+                kotlin.math.sqrt(smallest / (c.w * c.h)).coerceAtMost(1f)
+            } ?: 1f
+            // The card: under the finger, a little larger than its cell (or shrunk); let go, on its way to its (new)
+            // cell.
+            val card = cells.getOrNull(from)?.let { c ->
+                dropFrom?.let { androidx.compose.ui.geometry.lerp(it, rectOf(c), dropAt.value) }
+                    ?: (liftScale.value * 1.03f).let { s ->
+                        val f = finger ?: return@let null
+                        androidx.compose.ui.geometry.Rect(androidx.compose.ui.geometry.Offset(f.x - liftAt.x * s, f.y - liftAt.y * s), androidx.compose.ui.geometry.Size(c.w * s, c.h * s))
+                    }
+            }
+            fun live(sn: String) = tiles[sn]?.player?.state?.value?.let { it.phase == StreamPlayer.Phase.PLAYING && it.width > 0 } == true
+            // Picked up, the grid is shown as copies (the card, and the others moving to their places in the preview)
+            // over a backdrop: the video surfaces themselves can't move freely (one moved can go under the others,
+            // and moving the one held would disturb the finger's gesture). That starts once every live copy has drawn
+            // (they're see-through until then, the tiles showing under them), so nothing flashes.
+            val liftLive = from >= 0 && live(GridOrder.snOf(keys[from]))
+            val others = if (from < 0) emptyList() else keys.filterIndexed { i, _ -> i != from }
+            val liftReady = from >= 0 && (if (dropping) dropReady else liftWaited || ((liftShown || !liftLive) && others.all { copyShown[it] == true || !live(GridOrder.snOf(it)) }))
+            // (It shrinks once it shows as a card.)
+            LaunchedEffect(lifted, liftReady) {
+                if (lifted == null) liftScale.snapTo(1f)
+                else if (liftReady) liftScale.animateTo(shrink, androidx.compose.animation.core.tween(SLIDE_MS, easing = androidx.compose.animation.core.FastOutSlowInEasing))
+            }
             // (Read when the tile is let go: the gesture holds the callbacks it started with.)
             val dropOn = androidx.compose.runtime.rememberUpdatedState(target)
             val keysNow = androidx.compose.runtime.rememberUpdatedState(keys)
             val bigNow = androidx.compose.runtime.rememberUpdatedState(ptz)
-            for ((i, k) in keys.withIndex()) {
+            val cardNow = androidx.compose.runtime.rememberUpdatedState(card)
+            val readyNow = androidx.compose.runtime.rememberUpdatedState(liftReady)
+            // The tiles (and their copies below) are composed in a fixed order, whatever their places: a reorder of
+            // keyed views moves them in the view tree, which made a moved tile's picture go blank for a frame.
+            val fixed = keys.sorted()
+            for (k in fixed) {
+                val i = keys.indexOf(k)
                 val c = cells.getOrNull(i) ?: continue
                 val sn = GridOrder.snOf(k)
                 val d = cams.firstOrNull { it.sn == sn } ?: continue
                 val t = tiles[sn] ?: continue
                 val part = GridOrder.partOf(k)
-                // Lenses apart: the fixed lens's tile owns the decoder's output, the PTZ one draws the same frames.
-                val mirror = if (part == null) null else LensMirror(hubs.getOrPut(sn) { LensHub() }, if (part == "wide") null else "ptz")
+                // A dual-lens camera: the fixed lens's tile owns the decoder's output, the PTZ one draws the same frames.
+                // (Every tile shares its picture: picked up, the grid shows copies of them.)
+                val mirror = LensMirror(hubs.getOrPut(sn) { LensHub() }, if (part == "ptz") "ptz" else null)
                 val lift = Lift(
-                    start = {
+                    start = start@{ at ->
+                        if (lifted != null) return@start false
+                        liftAt = at
                         haptics.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
                         lifted = k
+                        liftShown = false
+                        copyShown.clear()
                         liftBy = androidx.compose.ui.geometry.Offset.Zero
                         true
                     },
@@ -365,8 +442,10 @@ fun GridScreen(model: AppModel, onOpen: (sn: String) -> Unit, onClose: () -> Uni
                             m[a] = now[target].also { m[target] = now[a] }
                             order = m
                         }
-                        lifted = null
-                        liftBy = androidx.compose.ui.geometry.Offset.Zero
+                        // The card settles into its place from here, then it's put down.
+                        val r = cardNow.value
+                        if (lifted == k && r != null) { dropReady = readyNow.value; dropFrom = r }
+                        else if (lifted == k) { lifted = null; liftBy = androidx.compose.ui.geometry.Offset.Zero }
                     },
                 )
                 // Keyed by tile: a tile's view (and its surface) never ends up showing another tile's player.
@@ -375,50 +454,67 @@ fun GridScreen(model: AppModel, onOpen: (sn: String) -> Unit, onClose: () -> Uni
                         Modifier.offset { androidx.compose.ui.unit.IntOffset(c.x.roundToInt(), c.y.roundToInt()) }
                             .size(with(density) { c.w.toDp() }, with(density) { c.h.toDp() }),
                     ) {
-                        TileView(model, d, t, part, mirror, lift, state.pictures[sn], owner = part != "ptz", onShape = { a -> learnShape(k, a) }, onApart = if (isDual(d)) ({
-                            // The big block follows: whole there → its PTZ lens there apart; a lens there → whole there.
-                            big = big?.let { b -> if (b.any { GridOrder.snOf(it) == sn }) b.filter { GridOrder.snOf(it) != sn } + (if (part != null) sn else "$sn:ptz") else b }
-                            order = GridOrder.toggleApart(keys, sn)
-                        }) else null) {
+                        TileView(model, d, t, part, mirror, lift, state.pictures[sn], owner = part != "ptz", onShape = { a -> learnShape(k, a) }) {
                             // One live session per camera: the grid's go before the player opens its own.
                             leaving = true
                             tiles.values.forEach { it.release() }
                             tiles.clear()
                             onOpen(sn)
                         }
-                        // Picked up: its place shows as an empty slot (the card follows the finger, below).
-                        if (lifted == k) Box(Modifier.fillMaxSize().clip(RoundedCornerShape(8.dp)).background(C.panel).border(1.dp, C.line, RoundedCornerShape(8.dp)))
-                        if (i == target) Box(Modifier.fillMaxSize().border(2.dp, Color.White.copy(alpha = 0.7f), RoundedCornerShape(8.dp)))
                     }
                 }
             }
-            // The card being moved: drawn over the video (a moving video surface would go under the others), with the
-            // camera's picture and name, a little larger.
-            if (from >= 0) cells.getOrNull(from)?.let { c ->
+            if (from >= 0) {
+                val k = keys[from]
+                // The backdrop over the tiles, and the empty slot where the card goes.
+                if (liftReady) {
+                    Box(Modifier.fillMaxSize().zIndex(1f).background(Color.Black))
+                    previewRect(k)?.let { s ->
+                        Box(
+                            Modifier.offset { androidx.compose.ui.unit.IntOffset(s.left.roundToInt(), s.top.roundToInt()) }
+                                .size(with(density) { s.width.toDp() }, with(density) { s.height.toDp() }).zIndex(1f),
+                        ) { EmptySlot() }
+                    }
+                }
+                // The other tiles, sliding to their places in the preview.
+                for (g in fixed) {
+                    val i = keys.indexOf(g)
+                    if (i == from) continue
+                    val goal = previewRect(g) ?: continue
+                    val sn = GridOrder.snOf(g)
+                    androidx.compose.runtime.key(g) {
+                        val at = remember { androidx.compose.animation.core.Animatable(rectOf(cells[i]), androidx.compose.ui.geometry.Rect.VectorConverter) }
+                        LaunchedEffect(goal, liftReady) {
+                            if (liftReady) at.animateTo(goal, androidx.compose.animation.core.tween(SLIDE_MS, easing = androidx.compose.animation.core.FastOutSlowInEasing))
+                            else at.snapTo(goal)
+                        }
+                        val r = at.value
+                        Box(
+                            Modifier.offset { androidx.compose.ui.unit.IntOffset(r.left.roundToInt(), r.top.roundToInt()) }
+                                .size(with(density) { r.width.toDp() }, with(density) { r.height.toDp() }).zIndex(2f)
+                                .clip(RoundedCornerShape(8.dp)).then(if (liftReady) Modifier.background(Color(0xFF07080A)) else Modifier),
+                        ) {
+                            TileCopy(hubs[sn], g, tileName(cams.first { it.sn == sn }, GridOrder.partOf(g)), live(sn), state.pictures[sn], shown = copyShown[g] == true, ready = liftReady) { copyShown[g] = true }
+                        }
+                    }
+                }
+            }
+            // The card being moved: a little larger, with a shadow, the camera's name and its live picture.
+            if (card != null) {
                 val k = keys[from]
                 val sn = GridOrder.snOf(k)
-                val name = tileName(cams.first { it.sn == sn }, GridOrder.partOf(k))
-                Box(
-                    Modifier.offset { androidx.compose.ui.unit.IntOffset((c.x + liftBy.x - c.w * 0.02f).roundToInt(), (c.y + liftBy.y - c.h * 0.02f).roundToInt()) }
-                        .size(with(density) { (c.w * 1.04f).toDp() }, with(density) { (c.h * 1.04f).toDp() })
-                        .shadow(16.dp, RoundedCornerShape(10.dp))
-                        .clip(RoundedCornerShape(10.dp)).background(C.panel2).border(1.5.dp, Color.White.copy(alpha = 0.5f), RoundedCornerShape(10.dp)),
-                ) {
-                    state.pictures[sn]?.image?.let { img ->
-                        val part = GridOrder.partOf(k)
-                        val stacked = LensView.stacked(img.width, img.height)
-                        if (part != null && stacked) {
-                            // One lens of a stacked picture: its half.
-                            androidx.compose.foundation.Canvas(Modifier.fillMaxSize()) {
-                                val half = img.height / 2
-                                drawImage(img, srcOffset = androidx.compose.ui.unit.IntOffset(0, if (part == "ptz") half else 0), srcSize = androidx.compose.ui.unit.IntSize(img.width, half), dstSize = androidx.compose.ui.unit.IntSize(size.width.roundToInt(), size.height.roundToInt()))
-                            }
-                        } else androidx.compose.foundation.Image(img, null, contentScale = androidx.compose.ui.layout.ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                // (Keyed by tile: another tile's card gets a copy of its own, never this one's view showing this tile.)
+                androidx.compose.runtime.key(k) {
+                    Box(
+                        Modifier.offset { androidx.compose.ui.unit.IntOffset(card.left.roundToInt(), card.top.roundToInt()) }
+                            .size(with(density) { card.width.toDp() }, with(density) { card.height.toDp() })
+                            .zIndex(3f)
+                            .then(if (liftReady) Modifier.shadow(16.dp, RoundedCornerShape(10.dp)) else Modifier)
+                            .clip(RoundedCornerShape(10.dp))
+                            .then(if (liftReady) Modifier.background(C.panel2).border(1.5.dp, Color.White.copy(alpha = 0.5f), RoundedCornerShape(10.dp)) else Modifier),
+                    ) {
+                        TileCopy(hubs[sn], k, tileName(cams.first { it.sn == sn }, GridOrder.partOf(k)), liftLive, state.pictures[sn], shown = liftShown, ready = liftReady) { liftShown = true }
                     }
-                    Text(
-                        name, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.align(Alignment.TopStart).padding(6.dp).clip(RoundedCornerShape(12.dp)).background(Color(0x80000000)).padding(horizontal = 8.dp, vertical = 3.dp),
-                    )
                 }
             }
             // After a reset: undo it.
@@ -444,6 +540,42 @@ fun GridScreen(model: AppModel, onOpen: (sn: String) -> Unit, onClose: () -> Uni
     })
 }
 
+/** Where a picked-up tile will go (the empty slot the card settles into). */
+@Composable
+private fun EmptySlot() = Box(Modifier.fillMaxSize().clip(RoundedCornerShape(8.dp)).background(C.panel).border(1.dp, C.line, RoundedCornerShape(8.dp)))
+
+/**
+ * A tile drawn over the video while one is picked up (that one, or another moving to its place): a live copy of its picture (see [VideoCopy]),
+ * its last picture until the copy is `shown` (once `ready`: before that it's see-through, the tile itself showing
+ * under it), and its name with the live dot as on the tile.
+ */
+@Composable
+private fun TileCopy(hub: LensHub?, key: String, name: String, live: Boolean, picture: dev.eufyfix.app.CardPicture?, shown: Boolean, ready: Boolean, onShown: () -> Unit) {
+    val part = GridOrder.partOf(key)
+    Box(Modifier.fillMaxSize()) {
+        if (ready && !shown) picture?.image?.let { img ->
+            if (part != null && LensView.stacked(img.width, img.height)) {
+                // One lens of a stacked picture: its half.
+                androidx.compose.foundation.Canvas(Modifier.fillMaxSize()) {
+                    val half = img.height / 2
+                    drawImage(img, srcOffset = androidx.compose.ui.unit.IntOffset(0, if (part == "ptz") half else 0), srcSize = androidx.compose.ui.unit.IntSize(img.width, half), dstSize = androidx.compose.ui.unit.IntSize(size.width.roundToInt(), size.height.roundToInt()))
+                }
+            } else androidx.compose.foundation.Image(img, null, contentScale = androidx.compose.ui.layout.ContentScale.Crop, modifier = Modifier.fillMaxSize())
+        }
+        if (hub != null) VideoCopy(hub, "copy:$key", if (part == "ptz") "ptz" else null, Modifier.fillMaxSize(), onShown)
+        if (ready) Row(
+            Modifier.align(Alignment.TopStart).padding(6.dp).clip(RoundedCornerShape(12.dp)).background(Color(0x80000000)).padding(horizontal = 8.dp, vertical = 3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (live) {
+                Box(Modifier.size(7.dp).clip(CircleShape).background(Color(0xFFFF453A)))
+                Spacer(Modifier.width(5.dp))
+            }
+            Text(name, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
 /** What a reset replaced (working order and big block, and the saved ones), for Undo. */
 private class GridUndo(val order: List<String>, val big: List<String>?, val saved: List<String>, val savedBig: List<String>)
 
@@ -467,8 +599,6 @@ private fun TileView(
     /** This tile looks after the stream (restarts); a camera's second lens tile only shows it. */
     owner: Boolean,
     onShape: (Float) -> Unit,
-    /** A dual-lens camera: show its lenses apart / together. */
-    onApart: (() -> Unit)?,
     onTap: () -> Unit,
 ) {
     val st by t.player.state.collectAsStateWithLifecycle()
@@ -515,11 +645,6 @@ private fun TileView(
             }
             Text(tileName(d, part), color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        // A dual-lens camera: its lenses as two tiles, or one again.
-        if (onApart != null) Box(
-            Modifier.align(Alignment.TopEnd).padding(4.dp).size(34.dp).clip(CircleShape).background(Color(0x80000000)).clickable(onClickLabel = if (part != null) "Show the lenses together" else "Show the lenses apart", onClick = onApart),
-            contentAlignment = Alignment.Center,
-        ) { Icon(if (part != null) IcLock.open else Ic.lock, if (part != null) "Show the lenses together" else "Show the lenses apart", tint = Color.White, modifier = Modifier.size(17.dp)) }
         when {
             gaveUp -> Text(
                 "Not connecting · tap to retry", color = C.muted, fontSize = 12.sp,

@@ -169,7 +169,7 @@ fun VideoSurface(
             if (!split) r.setCrop(crop[0], crop[1], crop[2], crop[3])
             r.setTarget(rect[0], rect[1], rect[2], rect[3], viewSize[0], viewSize[1])
         }
-        mirror?.key?.let { k -> mirror.hub.view(k, floatArrayOf(crop[0], crop[1], crop[2], crop[3], rect[0], rect[1], rect[2], rect[3], viewSize[0], viewSize[1])) }
+        mirror?.let { m -> m.hub.view(m.key ?: LensHub.OWN, floatArrayOf(crop[0], crop[1], crop[2], crop[3], rect[0], rect[1], rect[2], rect[3], viewSize[0], viewSize[1], if (split) 1f else 0f)) }
         // Resistance: the pull grows ever slower towards `limit` (like iOS overscroll).
         fun rubber(d: Float, limit: Float) = sign(d) * limit * (1f - 1f / (abs(d) / limit * 0.55f + 1f))
 
@@ -212,7 +212,7 @@ fun VideoSurface(
                                 r
                             }
                             if (held == 0) return@awaitEachGesture
-                            if (held == null && l.start()) {
+                            if (held == null && l.start(first.position)) {
                                 try {
                                     do {
                                         val ev = awaitPointerEvent()
@@ -296,7 +296,7 @@ fun VideoSurface(
                                 override fun surfaceDestroyed(h: SurfaceHolder) {
                                     mirror?.key?.let { k -> mirror.hub.detach(k); return }
                                     val r = renderer ?: run { player.releaseSurface(h.surface); return }
-                                    mirror?.hub?.setRenderer(null)
+                                    mirror?.hub?.dropRenderer(r)
                                     renderer = null
                                     if (rendererRef[0] === r) rendererRef[0] = null
                                     if (player.renderer === r) player.renderer = null
@@ -327,23 +327,42 @@ private val forceSplit: Boolean by lazy {
     } catch (_: Exception) { false }
 }
 
-/** Picking a view up with a long press: [start] when held (false: not now), [move] by each finger step, [end] when let go. */
-class Lift(val start: () -> Boolean, val move: (androidx.compose.ui.geometry.Offset) -> Unit, val end: () -> Unit)
+/**
+ * Picking a view up with a long press: [start] when held, with where in the view (false: not now), [move] by each
+ * finger step, [end] when let go.
+ */
+class Lift(val start: (androidx.compose.ui.geometry.Offset) -> Boolean, val move: (androidx.compose.ui.geometry.Offset) -> Unit, val end: () -> Unit)
 
 /**
  * One player's picture in several views (the live grid shows a dual-lens camera's two lenses as two tiles from its one
- * stream): the view that owns the decoder's output (key null) lends its renderer, which also draws into the others'
- * surfaces, each showing its own part of the frame. Views come and go in any order; whatever is attached when a
- * renderer appears is drawn by it.
+ * stream, and a tile picked up or sliding to another place as a copy drawn over the video): the view that owns the decoder's output (key null)
+ * lends its renderer, which also draws into the others' surfaces, each showing its own part of the frame. Views come
+ * and go in any order; whatever is attached when a renderer appears is drawn by it.
  */
 class LensHub {
     private var renderer: SplitRenderer? = null
     private val surfaces = HashMap<String, android.view.Surface>()
     private val views = HashMap<String, FloatArray>()
+    /** A copy drawn (see [copy]): whose picture it shows (a view's key, [OWN] for the owner's), and its size (px). */
+    private class Copy(val of: String, var w: Float, var h: Float)
+    private val copies = HashMap<String, Copy>()
 
     @Synchronized fun setRenderer(r: SplitRenderer?) {
         renderer = r
-        if (r != null) for ((k, s) in surfaces) { r.addOutput(k, s); views[k]?.let { push(r, k, it) } }
+        if (r != null) for ((k, s) in surfaces) {
+            r.addOutput(k, s)
+            val c = copies[k]
+            if (c != null) pushCopy(r, k, c) else views[k]?.let { push(r, k, it) }
+        }
+    }
+
+    /**
+     * `r` is going: it stops drawing into the other views and copies now (their surfaces can go before it's released),
+     * and is let go unless another view's renderer has already taken its place.
+     */
+    @Synchronized fun dropRenderer(r: SplitRenderer) {
+        for (k in surfaces.keys) r.removeOutput(k)
+        if (renderer === r) renderer = null
     }
 
     @Synchronized fun attach(key: String, s: android.view.Surface) {
@@ -356,14 +375,98 @@ class LensHub {
         renderer?.removeOutput(key)
     }
 
-    /** crop s0, s1, t0, t1; target x, y, w, h; view w, h (see [SplitRenderer.setOutputView]). */
+    /**
+     * What view `key` ([OWN] for the owner) shows: crop s0, s1, t0, t1; target x, y, w, h; view w, h; 1 when both
+     * lenses are side by side (see [SplitRenderer.setOutputView]).
+     */
     @Synchronized fun view(key: String, v: FloatArray) {
         if (views[key]?.contentEquals(v) == true) return
         views[key] = v
-        renderer?.let { push(it, key, v) }
+        val r = renderer ?: return
+        if (key != OWN) push(r, key, v)
+        for ((name, c) in copies) if (c.of == key) pushCopy(r, name, c)
     }
 
-    private fun push(r: SplitRenderer, k: String, v: FloatArray) = r.setOutputView(k, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9])
+    /**
+     * Also draw view `of`'s picture (its key; null, the owner's) into `s`, as copy `name`: a tile picked up or sliding
+     * to another place, drawn over the others (its own video surface can't be: a moved surface view can go under
+     * them, and moving the one held would disturb the finger's gesture). `w` x `h`: the copy's size (px); it shows the
+     * same part of the frame as the view, fitted to its own shape.
+     */
+    @Synchronized fun copy(name: String, of: String?, s: android.view.Surface, w: Int, h: Int) {
+        val c = Copy(of ?: OWN, w.toFloat(), h.toFloat())
+        copies[name] = c
+        attach(name, s)
+        renderer?.let { pushCopy(it, name, c) }
+    }
+
+    /** Copy `name` has a new size. */
+    @Synchronized fun resizeCopy(name: String, w: Int, h: Int) {
+        val c = copies[name] ?: return
+        c.w = w.toFloat(); c.h = h.toFloat()
+        renderer?.let { pushCopy(it, name, c) }
+    }
+
+    /** Copy `name` is done with (before its surface goes). */
+    @Synchronized fun uncopy(name: String) {
+        copies.remove(name)
+        detach(name)
+    }
+
+    /** A copy: its view's part of the frame, fitted (letterboxed) into its own size. */
+    private fun pushCopy(r: SplitRenderer, name: String, c: Copy) {
+        val v = views[c.of] ?: return
+        if (c.w <= 0f || c.h <= 0f || v[6] <= 0f || v[7] <= 0f) return
+        val a = v[6] / v[7]
+        val pw = minOf(c.w, c.h * a)
+        val ph = pw / a
+        push(r, name, floatArrayOf(v[0], v[1], v[2], v[3], (c.w - pw) / 2, (c.h - ph) / 2, pw, ph, c.w, c.h, v.getOrElse(10) { 0f }))
+    }
+
+    private fun push(r: SplitRenderer, k: String, v: FloatArray) =
+        r.setOutputView(k, if (v.getOrNull(10) == 1f) null else v.copyOfRange(0, 4), v[4], v[5], v[6], v[7], v[8], v[9])
+
+    companion object {
+        /** The owner's own view, in [view] (it isn't an extra output). */
+        const val OWN = ""
+    }
+}
+
+/**
+ * A live copy of view `of`'s picture (its [LensMirror] key) from `hub`, as copy `name` (see [LensHub.copy]): a
+ * TextureView, drawn in the window like the rest of the UI, so it can be moved over other video. It's see-through
+ * until a frame is drawn into it (what's under it shows meanwhile); [onShown] then says so, once.
+ */
+@Composable
+fun VideoCopy(hub: LensHub, name: String, of: String?, modifier: Modifier = Modifier, onShown: () -> Unit = {}) {
+    val shown by rememberUpdatedState(onShown)
+    AndroidView(
+        factory = { ctx ->
+            android.view.TextureView(ctx).apply {
+                isOpaque = false
+                surfaceTextureListener = object : android.view.TextureView.SurfaceTextureListener {
+                    var surface: android.view.Surface? = null
+                    var told = false
+                    override fun onSurfaceTextureAvailable(st: android.graphics.SurfaceTexture, w: Int, h: Int) {
+                        val s = android.view.Surface(st)
+                        surface = s
+                        hub.copy(name, of, s, w, h)
+                    }
+                    override fun onSurfaceTextureSizeChanged(st: android.graphics.SurfaceTexture, w: Int, h: Int) { hub.resizeCopy(name, w, h) }
+                    override fun onSurfaceTextureDestroyed(st: android.graphics.SurfaceTexture): Boolean {
+                        hub.uncopy(name)
+                        surface?.release()
+                        surface = null
+                        return true
+                    }
+                    override fun onSurfaceTextureUpdated(st: android.graphics.SurfaceTexture) {
+                        if (!told) { told = true; shown() }
+                    }
+                }
+            }
+        },
+        modifier = modifier,
+    )
 }
 
 /** A view's part in a [LensHub]: `key` null for the view whose surface the decoder renders to. */

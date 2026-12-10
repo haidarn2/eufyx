@@ -130,7 +130,7 @@ impl PtzMore {
             let (sn2, tx2) = (sn.clone(), tx.clone());
             rt::blocking(move || {
                 for i in 0..4 {
-                    if let Some(img) = cache.preset_picture(&sn2, i).and_then(|j| crate::jpeg::decode(&j, 320, false)) {
+                    if let Some(img) = cache.preset_picture(&sn2, i).and_then(|j| crate::jpeg::decode(&j, 320, crate::jpeg::Keep::Whole)) {
                         tx2.send(MMsg::Cached(i, img));
                     }
                 }
@@ -205,7 +205,7 @@ impl PtzMore {
                 Ok(Some(p)) => rt::blocking(move || {
                     // Kept on disk too, so the pad shows it at once next time.
                     cache.save_preset_picture(&sn, id, &p.jpeg);
-                    crate::jpeg::decode(&p.jpeg, 320, false)
+                    crate::jpeg::decode(&p.jpeg, 320, crate::jpeg::Keep::Whole)
                 })
                 .await
                 .flatten(),

@@ -170,6 +170,12 @@ button.route-badge:hover { filter: brightness(1.2); }
 .brand-mark svg.ic { width: 18px; height: 18px; stroke-width: 2.3; }
 .wordmark { font-weight: 650; font-size: 16.5px; letter-spacing: -0.01em; }
 .wordmark-x { color: var(--accent); }
+.app-version { color: var(--muted); font-size: 12.5px; margin-left: -2px; padding-top: 2px; }
+.update-btn {
+  margin-left: 4px; padding: 4px 11px; border-radius: 999px; font-size: 12.5px; font-weight: 600; white-space: nowrap;
+  color: var(--accent); background: rgb(79 140 255 / 0.18);
+}
+.update-btn:hover { background: rgb(79 140 255 / 0.3); }
 .push-dot { width: 8px; height: 8px; border-radius: 50%; background: #59606e; margin: 0 8px; transition: background 0.3s, box-shadow 0.3s; }
 .push-dot.up { background: var(--ok); box-shadow: 0 0 0 3px rgb(47 191 113 / 0.18); }
 .push-dot.down { background: var(--bad); box-shadow: 0 0 0 3px rgb(229 83 75 / 0.18); }

@@ -23,23 +23,25 @@ feed across days with a download button per clip; and a check for new releases.
 ## Downloads
 
 From [GitHub Releases](https://github.com/haidarn2/eufyx/releases), release
-[`v0.3.0`](https://github.com/haidarn2/eufyx/releases/tag/v0.3.0):
+[`v0.4.0`](https://github.com/haidarn2/eufyx/releases/tag/v0.4.0):
 
 | File | For |
 | --- | --- |
-| `eufyx-0.3.0-android.apk` | Android 10 or newer |
-| `eufyx-0.3.0-windows-x64.zip` | Windows 10 / 11, 64-bit |
-| `eufyx-0.3.0-windows-x64.exe` | The same Windows exe on its own (what the Windows app's updater downloads) |
-| `eufyx-0.3.0-web.zip` | The web app (needs Node; see below) |
+| `eufyx-0.4.0-android.apk` | Android 10 or newer |
+| `eufyx-0.4.0-windows-x64.zip` | Windows 10 / 11, 64-bit |
+| `eufyx-0.4.0-windows-x64.exe` | The same Windows exe on its own (what the Windows app's updater downloads) |
+| `eufyx-0.4.0-web.zip` | The web app (needs Node; see below) |
 | `SHA256SUMS.txt` | Each file's SHA-256 (the apps' updaters check against it) |
 
-0.3.0 starts streams and seeks sooner, goes live from a recording without flicker, and fixes a round of playback
-bugs (the release notes list them). Event favourites stay hidden: the HomeBase doesn't take eufy's favourite command
+0.4.0 reworks moving tiles in the live grid (the card stays live, the grid shows where everything will go, an S4
+is always two tiles), shows the S4's PTZ lens in event pictures, puts the version and an Update button at the top,
+and fixes a crash on Android when a face is tapped in the events list. Event favourites stay hidden: the HomeBase doesn't take eufy's favourite command
 yet (it answers, changes nothing and stalls its event list).
 
-**Updates.** The Android and Windows apps look for a new release on GitHub when they start and twice a day, and
-install it from Settings → About → Update after checking its SHA-256 (Android asks before installing). The web app
-says when a newer release is out; replace its files with the new web zip. The Android and Windows apps can turn
+**Updates.** Each app shows its version at the top, beside the name. The Android and Windows apps look for a new
+release on GitHub when they start and twice a day; when there is one, an **Update to …** button appears there (and in
+Settings → About) and installs it after checking its SHA-256 (Android asks before installing). The web app's button
+leads to Settings, which says how: replace its files with the new web zip. The Android and Windows apps can turn
 the check off.
 
 ## Install and run

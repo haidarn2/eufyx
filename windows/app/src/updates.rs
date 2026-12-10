@@ -54,17 +54,14 @@ pub struct Updater {
     rx: Option<std::sync::mpsc::Receiver<Msg>>,
     started: Instant,
     last_check: Option<Instant>,
-    /// The version the "available" note was shown for (once per version a run).
-    noted: Option<String>,
-    note_at: Option<Instant>,
 }
 
 impl Default for Updater {
-    fn default() -> Self { Updater { state: State::Idle, tx: None, rx: None, started: Instant::now(), last_check: None, noted: None, note_at: None } }
+    fn default() -> Self { Updater { state: State::Idle, tx: None, rx: None, started: Instant::now(), last_check: None } }
 }
 
 impl Updater {
-    /// Every frame: the scheduled checks, results from the background, and the "update available" note.
+    /// Every frame: the scheduled checks and results from the background.
     pub fn show(&mut self, ui: &Ui, m: &mut Model) {
         if self.tx.is_none() {
             let (tx, rx) = rt::channel(ui.ctx());
@@ -113,7 +110,6 @@ impl Updater {
             self.check(false);
         }
         ui.ctx().request_repaint_after(Duration::from_secs(30));
-        self.note(ui);
     }
 
     pub fn check(&mut self, asked: bool) {
@@ -138,34 +134,34 @@ impl Updater {
         });
     }
 
-    /// Once per new version a run: a note at the bottom of the window with the way to update.
-    fn note(&mut self, ui: &Ui) {
-        let State::Available(rel) = &self.state else { return };
-        if self.noted.as_deref() != Some(rel.version.as_str()) {
-            self.noted = Some(rel.version.clone());
-            self.note_at = Some(Instant::now());
+    /// The top bar's part, after the name: this copy's version, and while a newer one is out a button that installs
+    /// it (then how far that has got, or that it failed, to try again). `left_center`: where it starts.
+    pub fn top_bar(&mut self, ui: &Ui, left_center: Pos2) {
+        let v = text(ui, left_center, Align2::LEFT_CENTER, format!("v{}", env!("CARGO_PKG_VERSION")), font(12.5), MUTED);
+        let (label, can) = match &self.state {
+            State::Available(rel) => (format!("Update to {}", rel.version), true),
+            State::Downloading(_, p) => (format!("Updating… {:.0}%", p * 100.0), false),
+            State::Restarting => ("Restarting…".to_string(), false),
+            // (Why: in Settings.)
+            State::Failed(_) => ("Couldn't update · Retry".to_string(), true),
+            _ => return,
+        };
+        let failed = matches!(self.state, State::Failed(_));
+        let color = if failed { BAD } else { ACCENT };
+        let w = text_width(ui, &label, bold(12.5)) + 22.0;
+        let r = Rect::from_min_size(Pos2::new(v.right() + 10.0, left_center.y - 13.0), Vec2::new(w, 26.0));
+        let resp = click_enabled(ui, r, Id::unique("update-top"), can);
+        ui.painter().rect_filled(r, 13, color.gamma_multiply(if can && resp.hovered() { 0.32 } else { 0.2 }));
+        text(ui, r.center(), Align2::CENTER_CENTER, &label, bold(12.5), color);
+        if can {
+            let resp = resp.on_hover_text(if failed { "Look for the update again (Settings says what went wrong)" } else { "Download it and restart eufyX" });
+            if resp.clicked() {
+                if failed { self.check(true) } else { self.install() }
+            }
         }
-        let Some(at) = self.note_at else { return };
-        if at.elapsed() > Duration::from_secs(12) {
-            self.note_at = None;
-            return;
+        if !can {
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
         }
-        let r = ui.max_rect();
-        let center = Pos2::new(r.center().x, r.bottom() - 110.0);
-        let s = format!("eufyX {} is available", rel.version);
-        let action = "Update";
-        let tw = text_width(ui, &s, font(13.0));
-        let w = tw + 24.0 + text_width(ui, action, bold(13.0)) + 18.0;
-        let tr = Rect::from_center_size(center, Vec2::new(w, 32.0));
-        let resp = click(ui, tr, Id::unique("update-note"));
-        ui.painter().rect_filled(tr, 10, if resp.hovered() { LINE } else { PANEL2 });
-        text(ui, Pos2::new(tr.left() + 12.0, tr.center().y), Align2::LEFT_CENTER, &s, font(13.0), TEXT);
-        text(ui, Pos2::new(tr.right() - 12.0, tr.center().y), Align2::RIGHT_CENTER, action, bold(13.0), ACCENT);
-        if resp.clicked() {
-            self.note_at = None;
-            self.install();
-        }
-        ui.ctx().request_repaint_after(Duration::from_millis(500));
     }
 
     /// The Settings rows: what's installed, the state, and the button for it.

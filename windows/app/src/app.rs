@@ -436,7 +436,7 @@ impl App {
                 if f5 {
                     self.model.refresh(false);
                 }
-                if let Some(a) = crate::home::show(&mut child, &mut self.model) {
+                if let Some(a) = crate::home::show(&mut child, &mut self.model, &mut self.updates) {
                     nav = Some(match a {
                         HomeAction::Player(sn, tab) => Nav::Player { sn, tab, event: None },
                         HomeAction::Events(sn) => Nav::Events { sn, day: crate::util::today() },

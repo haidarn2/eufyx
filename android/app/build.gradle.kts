@@ -14,8 +14,8 @@ android {
         applicationId = "dev.eufyfix.app"
         minSdk = 29
         targetSdk = 37
-        versionCode = 3
-        versionName = "0.3.0"
+        versionCode = 4
+        versionName = "0.4.0"
     }
 
     // The release key's settings live in keystore.properties (not committed); without it, release builds use the debug key.
@@ -34,6 +34,9 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            // Debug and info logging left out (see the file). To keep it in a release built debuggable to read the log,
+            // set isDebuggable = true above this line.
+            if (!isDebuggable) proguardFiles("proguard-release-logs.pro")
             signingConfig = signingConfigs.getByName(if (keystore != null) "release" else "debug")
         }
     }

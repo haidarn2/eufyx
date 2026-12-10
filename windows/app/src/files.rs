@@ -148,7 +148,7 @@ mod tests {
         let d = std::fs::read(&p).unwrap();
         std::fs::remove_file(&p).unwrap();
         assert!(d.starts_with(&[0xFF, 0xD8]));
-        let img = crate::jpeg::decode(&d, 64, false).unwrap();
+        let img = crate::jpeg::decode(&d, 64, crate::jpeg::Keep::Whole).unwrap();
         assert_eq!([img.width(), img.height()], [16, 8]);
     }
 }

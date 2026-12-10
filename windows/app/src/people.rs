@@ -63,7 +63,7 @@ impl PeopleUi {
             let (b, tx, ctx, id) = (m.backend.clone(), self.tx.clone(), m.ctx.clone(), id.to_string());
             rt::spawn(async move {
                 let tex = match b.face_picture(&sn, &id).await {
-                    Ok(Some(p)) => rt::blocking(move || crate::jpeg::decode(&p.jpeg, 256, false)).await.flatten().map(|img| ctx.load_texture(format!("face-{id}"), img, egui::TextureOptions::LINEAR)),
+                    Ok(Some(p)) => rt::blocking(move || crate::jpeg::decode(&p.jpeg, 256, crate::jpeg::Keep::Whole)).await.flatten().map(|img| ctx.load_texture(format!("face-{id}"), img, egui::TextureOptions::LINEAR)),
                     _ => None,
                 };
                 tx.send(PMsg::Picture(id, tex));

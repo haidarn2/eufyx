@@ -23,7 +23,8 @@ npm start        # http://127.0.0.1:8080
   `EUFY_COUNTRY`). `.env` can also set `HOST`, `PORT` (default 8080) and `EUFY_LOG` (`debug` | `info` | `warn` |
   `error`).
 - `npm run check` syntax-checks the server and every page module.
-- Updates: when a newer release is out, the page says so (and Settings → About links to it). Replace the server's
+- Updates: the header shows the server's version; when a newer release is out, an "Update to …" button beside it
+  leads to Settings → About, which links to it. Replace the server's
   files with the release's web zip, run `npm install`, and restart.
 - Restarting on Windows: `npm start` leaves its `node` child running. Stop the node process whose command line
   contains `server.mjs` before starting again (otherwise port 8080 is in use).

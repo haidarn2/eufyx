@@ -43,7 +43,8 @@ class SplitRenderer(output: Surface) {
 
     /**
      * More outputs showing the same frames (another view: the live grid shows a dual-lens camera's two lenses as two
-     * tiles from one decoder), each with its own part of the frame and place, like [setCrop] and [setTarget].
+     * tiles from one decoder, and a tile picked up is a copy following the finger), each with its own part of the frame
+     * and place, like [setCrop] and [setTarget].
      */
     private class Extra(val surface: EGLSurface) {
         @Volatile var crop: FloatArray? = null
@@ -78,13 +79,16 @@ class SplitRenderer(output: Surface) {
         EGL14.eglDestroySurface(display, e.surface)
     }
 
-    /** What `key`'s output shows: the part of the frame (as [setCrop]) and where (as [setTarget]). */
-    fun setOutputView(key: String, s0: Float, s1: Float, t0: Float, t1: Float, x: Float, y: Float, w: Float, h: Float, viewW: Float, viewH: Float) {
+    /**
+     * What `key`'s output shows: the part of the frame (`crop` as [setCrop]: s0, s1, t0, t1; null, both lenses side by
+     * side) and where (as [setTarget]). An output isn't drawn until this says where.
+     */
+    fun setOutputView(key: String, crop: FloatArray?, x: Float, y: Float, w: Float, h: Float, viewW: Float, viewH: Float) {
         val e = extras[key] ?: return
         if (viewW <= 0f || viewH <= 0f) return
-        val c = floatArrayOf(s0, s1, t0, t1)
+        val c = crop?.copyOf()
         val t = floatArrayOf(x / viewW, y / viewH, w / viewW, h / viewH)
-        if (e.crop?.contentEquals(c) == true && e.target?.contentEquals(t) == true) return
+        if (java.util.Arrays.equals(e.crop, c) && e.target?.contentEquals(t) == true) return
         e.crop = c
         e.target = t
         requestRedraw()
@@ -217,7 +221,7 @@ class SplitRenderer(output: Surface) {
         EGL14.eglSwapBuffers(display, surface)
         if (extras.isEmpty()) return
         for (e in extras.values) {
-            if (!EGL14.eglMakeCurrent(display, e.surface, e.surface, context)) continue
+            if (e.target == null || !EGL14.eglMakeCurrent(display, e.surface, e.surface, context)) continue
             EGL14.eglSwapInterval(display, 0)
             render(e.surface, e.crop, e.target, primary = false)
             EGL14.eglSwapBuffers(display, e.surface)

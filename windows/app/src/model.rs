@@ -344,7 +344,7 @@ impl Model {
                 let sn = d.sn.clone();
                 let pic = rt::blocking(move || {
                     let (jpeg, at) = c.picture(&sn)?;
-                    let img = crate::jpeg::decode(&jpeg, 960, true)?;
+                    let img = crate::jpeg::decode(&jpeg, 960, crate::jpeg::Keep::Wide)?;
                     Some((img, at))
                 })
                 .await
@@ -470,7 +470,7 @@ impl Model {
                         let (c2, sn2, jpeg, at) = (c.clone(), sn.clone(), p.jpeg, p.taken_at.clone());
                         let img = rt::blocking(move || {
                             c2.save_picture(&sn2, &jpeg, at.as_deref());
-                            crate::jpeg::decode(&jpeg, 960, true)
+                            crate::jpeg::decode(&jpeg, 960, crate::jpeg::Keep::Wide)
                         })
                         .await
                         .flatten();
@@ -745,7 +745,7 @@ impl Model {
                 }
             }
             let img = match jpeg {
-                Some(j) => rt::blocking(move || crate::jpeg::decode(&j, 480, true)).await.flatten(),
+                Some(j) => rt::blocking(move || crate::jpeg::decode(&j, 480, crate::jpeg::Keep::Ptz)).await.flatten(),
                 None => None,
             };
             let bytes = img.as_ref().map(|i| i.width() * i.height() * 4).unwrap_or(0);

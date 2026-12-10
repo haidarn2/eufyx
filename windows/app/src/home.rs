@@ -74,12 +74,13 @@ struct Drag {
     key: Option<String>,
 }
 
-pub fn show(ui: &mut Ui, m: &mut Model) -> Option<HomeAction> {
+pub fn show(ui: &mut Ui, m: &mut Model, updates: &mut crate::updates::Updater) -> Option<HomeAction> {
     let mut action = None;
-    // Top bar: the mark, the name, refresh.
+    // Top bar: the mark, the name, the version (and an update when there is one), refresh.
     let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 56.0), Sense::hover());
     brand_mark(ui, Rect::from_center_size(Pos2::new(bar.left() + 31.0, bar.center().y), Vec2::splat(30.0)));
-    wordmark(ui, Pos2::new(bar.left() + 56.0, bar.center().y), 16.0);
+    let w = wordmark(ui, Pos2::new(bar.left() + 56.0, bar.center().y), 16.0);
+    updates.top_bar(ui, Pos2::new(bar.left() + 56.0 + w + 8.0, bar.center().y + 1.0));
     if icon_button(ui, Pos2::new(bar.right() - 28.0, bar.center().y), 40.0, Icon::Refresh, 20.0, TEXT, Id::unique("home-refresh"), true).on_hover_text("Refresh (F5)").clicked() {
         m.refresh(false);
     }

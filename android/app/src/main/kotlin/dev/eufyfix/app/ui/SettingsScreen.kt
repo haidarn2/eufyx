@@ -111,7 +111,7 @@ private fun UpdateRows() {
         dev.eufyfix.app.Updates.State.UpToDate -> "This is the latest version" to "Check again"
         is dev.eufyfix.app.Updates.State.Available -> "Version ${s.release.version} is available" to (if (debug) "Open" else "Update")
         is dev.eufyfix.app.Updates.State.Downloading -> "Downloading… ${(s.progress * 100).toInt()}%" to null
-        dev.eufyfix.app.Updates.State.Installing -> "Installing…" to null
+        is dev.eufyfix.app.Updates.State.Installing -> "Installing…" to null
         is dev.eufyfix.app.Updates.State.Failed -> "Couldn't update: ${s.message}" to "Try again"
     }
     Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {

@@ -28,6 +28,10 @@ notification registration and settings), so it is left as is for now.
 - **Live grid**: up to 8 cameras at once, placed by a best-fit layout (`ui/GridLayout.kt`): each tile keeps its
   picture shape, PTZ cameras get their own block, and the arrangement showing the most picture wins. The tiles start
   together; the core gives their handshakes to the HomeBase one at a time (see `core/PROTOCOL.md`, same-port collision).
+  The S4 is always two tiles, Fixed and PTZ, from its one stream. Press and hold a tile to pick it up (a live copy
+  follows the finger; a big one shrinks to about a small tile's size); held over another tile, the grid shows the
+  layout the swap would give, the tiles sliding there and an empty slot where the card would land; let go and the card
+  settles into it. Save keeps the layout, Reset goes back to the default.
 - **Events**: every camera's events as one feed across days, with camera, detection and person filters;
   delete events. Download one event's clip (the button on its row) or a selection (Download), into Movies/eufyX, one
   at a time and carrying on while you move around the app; a downloaded row's button turns into a green check until
@@ -56,12 +60,12 @@ notification registration and settings), so it is left as is for now.
 
 ## Install
 
-Download `eufyx-0.3.0-android.apk` from the
-[v0.3.0 release](https://github.com/haidarn2/eufyx/releases/tag/v0.3.0) and open it on the phone (allow installs
+Download `eufyx-0.4.0-android.apk` from the
+[v0.4.0 release](https://github.com/haidarn2/eufyx/releases/tag/v0.4.0) and open it on the phone (allow installs
 from that source when Android asks). Android 10 (API 29) or newer. Notifications need Google Play services.
 
-After that the app updates itself: when it starts (at most twice a day) it looks for a new release on GitHub and says
-so. Settings → About → **Update** downloads the release's APK, checks it against the release's `SHA256SUMS.txt` and
+After that the app updates itself: when it starts (at most twice a day) it looks for a new release on GitHub, and an
+**Update to …** button appears beside the version at the top of the home screen (and in Settings → About). It downloads the release's APK, checks it against the release's `SHA256SUMS.txt` and
 hands it to Android's installer, which asks before installing (the first time, Android also asks to allow installs
 from eufyX). A debug build can't take a release APK (another signing key): there the button opens the releases page.
 
@@ -146,11 +150,12 @@ written is found by its file and followed until it ends (`EventPlayback.openUnde
   them, nothing is re-rendered.
 - **Audio**: AAC through `MediaCodec`, G.711 decoded in Kotlin, out through a low-latency `AudioTrack`
   that keeps only the video's jitter delay queued.
-- **UI**: state reaches Compose at most ~4×/s (no per-frame recomposition); card pictures are decoded off
-  the main thread at card size, RGB_565, and a dual-lens picture's top half only (`BitmapRegionDecoder`).
+- **UI**: state reaches Compose at most ~4×/s (no per-frame recomposition); card and event pictures are decoded
+  off the main thread at the size shown, and of a dual-lens picture only one lens (`BitmapRegionDecoder`): the
+  wide lens (top half) for a card, the PTZ lens (bottom half) for an event.
 - Streams stop 3 s after the app goes to the background and resume when it comes back.
 
-## Status (2026-12-09, version 0.3.0)
+## Status (2026-12-09, version 0.4.0)
 
 - **Native core, checked from the PC against the real HomeBase** (`./gradlew :core:run --args=…`, see
   `core/PROTOCOL.md`, where **HW** marks what was verified on the hardware):
@@ -163,8 +168,13 @@ written is found by its file and followed until it ends (`EventPlayback.openUnde
   - 24/7 ranges and paced playback (seek, hold, pause/resume, 1–16×, 2688×3040 4K keyframes);
   - event recordings, and recordings still being written;
   - camera settings and the S4's signal test (reads).
-- **Unit tests:** 93 (core 84, app 9: the grid layout and the update check).
-- **Done since the last status (0.3.0):** sessions to the HomeBase take turns at the LAN lookup (several cameras
+- **Unit tests:** 93 (core 84, app 9: the grid layout and order, the update check).
+- **Done since the last status (0.4.0):** moving tiles in the grid reworked: the card held stays live (with its live
+  dot), a big tile's card shrinks, the grid shows where every tile will go before you let go, and the card settles
+  into its place without a flash; an S4 is always two tiles (the lock/unlock toggle is gone); event pictures show
+  the S4's PTZ lens; the version sits at the top of the home screen with an Update button while a newer release is
+  out (no toast), and "Couldn't update · Retry" there if it fails; tapping a face in the events list no longer
+  crashes; the release build leaves out debug logging. In 0.3.0: sessions to the HomeBase take turns at the LAN lookup (several cameras
   start sooner; the grid's 350 ms stagger is gone); an S4 first picture that already shows both lenses is shown at
   once; 24/7 opened held asks for one play; the jitter buffer shrinks back 3× faster after a stall; going live from a
   recording no longer flickers; the playhead no longer flicks to live while a seek from live lands; the 1.5 s play

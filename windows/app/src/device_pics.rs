@@ -26,7 +26,7 @@ fn texture(ui: &Ui, code: &'static str, bytes: &'static [u8], px: u32) -> Option
     if let Some(t) = ui.ctx().data(|d| d.get_temp::<Option<TextureHandle>>(id)) {
         return t;
     }
-    let tex = crate::jpeg::decode(bytes, px, false).map(|img| ui.ctx().load_texture(format!("device-{code}-{px}"), img, egui::TextureOptions::LINEAR));
+    let tex = crate::jpeg::decode(bytes, px, crate::jpeg::Keep::Whole).map(|img| ui.ctx().load_texture(format!("device-{code}-{px}"), img, egui::TextureOptions::LINEAR));
     ui.ctx().data_mut(|d| d.insert_temp(id, tex.clone()));
     tex
 }

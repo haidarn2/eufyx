@@ -279,7 +279,8 @@ fun EventsScreen(model: AppModel, onPlay: (RecordedEvent) -> Unit, onPeople: () 
                     }
                 }
             }
-            if (person != null) item(key = "person") {
+            // Its own key: "person" is the detection-type chip's below, and a LazyRow throws on a repeated key.
+            if (person != null) item(key = "who") {
                 var open by remember { mutableStateOf(false) }
                 Box {
                     FilterChip(if (person.stranger) "Stranger" else person.name ?: "Person", selected = true, vector = Ic.person, dropdown = true) { open = true }

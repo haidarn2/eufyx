@@ -336,9 +336,46 @@ private fun TopBar(onRefresh: () -> Unit) {
         ) { Icon(Ic.home, null, tint = Color.White, modifier = Modifier.size(18.dp)) }
         Spacer(Modifier.width(10.dp))
         Text(Wordmark, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = C.text)
+        VersionAndUpdate()
         Spacer(Modifier.weight(1f))
         IconButton(onClick = onRefresh) { Icon(Ic.refresh, "Refresh", tint = C.text, modifier = Modifier.size(20.dp)) }
     }
+}
+
+/**
+ * After the name: this app's version, and while a newer release is out a button that installs it (then how far that
+ * has got, or that it failed, to try again). A debug build can't install a release over itself (another key): its
+ * button opens the releases page.
+ */
+@Composable
+private fun VersionAndUpdate() {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val version = remember { runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull() }
+    val state by dev.eufyfix.app.Updates.state.collectAsStateWithLifecycle()
+    if (version != null) Text("v$version", color = C.muted, fontSize = 12.5.sp, modifier = Modifier.padding(start = 8.dp, top = 2.dp))
+    val s = state
+    val label = when (s) {
+        is dev.eufyfix.app.Updates.State.Available -> "Update to ${s.release.version}"
+        is dev.eufyfix.app.Updates.State.Downloading -> "Updating… ${(s.progress * 100).toInt()}%"
+        is dev.eufyfix.app.Updates.State.Installing -> "Installing…"
+        // (Why: in Settings → About.)
+        is dev.eufyfix.app.Updates.State.Failed -> "Couldn't update · Retry"
+        else -> return
+    }
+    val failed = s is dev.eufyfix.app.Updates.State.Failed
+    val color = if (failed) C.bad else C.accent
+    Text(
+        label, color = color, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1,
+        modifier = Modifier.padding(start = 10.dp).clip(RoundedCornerShape(50)).background(color.copy(alpha = 0.18f))
+            .clickable(enabled = failed || s is dev.eufyfix.app.Updates.State.Available, onClickLabel = if (failed) "Check for updates again" else "Update eufyX") {
+                when {
+                    failed -> dev.eufyfix.app.Updates.check(context, asked = true)
+                    dev.eufyfix.app.Updates.debuggable(context) -> context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(dev.eufyfix.app.Updates.RELEASES_PAGE)))
+                    else -> dev.eufyfix.app.Updates.install(context)
+                }
+            }
+            .padding(horizontal = 11.dp, vertical = 5.dp),
+    )
 }
 
 private val grayscale = ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(0f) })

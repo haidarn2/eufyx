@@ -3,11 +3,15 @@
 //! right-click menu opens that camera's player (the grid's streams stop first: one live stream per camera). Which
 //! cameras: the ones picked here (kept), else the first cameras that are on, in the home screen's order.
 //!
+//! A dual-lens camera (the S4) is always two tiles, Fixed and PTZ, from its one stream (the stacked frame, cropped).
+//!
 //! The mouse wheel zooms a tile's picture (around the cursor) and a drag pans it; at the widest zoom a drag picks the
-//! tile up and moves it (dropped on another tile, the two change places; a small tile dropped on a big one takes its
-//! place in the big block, and the big one goes where the small one was). A dual-lens camera (the S4) can be shown as
-//! two tiles, one per lens, from its one stream (the stacked frame, cropped). The order and the lens split are a
-//! working layout: "Save layout" keeps it for next time, "Reset" goes back to the default.
+//! tile up and moves it (a big tile's card shrinks to about a small tile's size, so it doesn't hide where it's going).
+//! Held over another tile, the tiles slide to where swapping the two would put them (a small tile dropped on a big one
+//! takes its place in the big block, and the big one goes where the small one was, so the whole layout may change)
+//! and an empty slot shows where the card would land; let go there, that layout is kept as shown and the card glides
+//! into its slot. Tiles slide whenever their place changes, except while the window is resized. The order is a working
+//! layout: "Save layout" keeps it for next time, "Reset" goes back to the default.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -20,6 +24,7 @@ use crate::app::{Media, Nav};
 use crate::icons::{self, Icon};
 use crate::model::Model;
 use crate::theme::*;
+use crate::timeline::LIVE_RED;
 use crate::video::VideoView;
 use crate::widgets::*;
 
@@ -29,12 +34,14 @@ pub const MAX_TILES: usize = 8;
 const MAX_RETRIES: u32 = 5;
 /// A start with no picture by then is restarted (it counts as a retry).
 const START_DEADLINE: Duration = Duration::from_secs(15);
+/// How long a tile takes to slide to a new place.
+const SLIDE: Duration = Duration::from_millis(200);
 
-/// One camera's live stream (shared by both tiles of a camera whose lenses are shown apart).
+/// One camera's live stream (shared by a dual-lens camera's two tiles).
 struct Stream {
     sn: String,
     player: StreamPlayer,
-    /// The lens asked for ("both" while its lenses are shown apart: the stacked frame has both).
+    /// The lens asked for ("both" for a dual-lens camera: its two tiles crop the stacked frame).
     lens: String,
     /// Restarts after a failure, and when the next one may go.
     retries: u32,
@@ -50,21 +57,104 @@ struct Tile {
     key: String,
     sn: String,
     name: String,
-    /// The lens shown on its own (None: the camera's picture as chosen in its player).
+    /// The lens of a dual-lens camera this tile shows (None: the camera's picture as chosen in its player).
     part: Option<&'static str>,
-    /// A PTZ picture (its shape is guessed taller before the first frame).
+    /// A PTZ picture (by default in the big block).
     ptz: bool,
     /// Placed in the big block by the layout (PTZ tiles, unless the user moved another tile there).
     big: bool,
-    /// A dual-lens camera (its lenses can be shown apart).
-    dual: bool,
     view: VideoView,
+    /// Where it is drawn, sliding to its place (None until first placed).
+    slide: Option<Slide>,
 }
 
-/// A tile being moved: which, and where it was picked up (relative to its cell's corner).
+/// A tile on its way from one place to another (eased out over [`SLIDE`]); `from == to` once it's still.
+#[derive(Clone, Copy)]
+struct Slide {
+    from: Rect,
+    to: Rect,
+    at: Instant,
+}
+
+impl Slide {
+    fn still(r: Rect, now: Instant) -> Slide { Slide { from: r, to: r, at: now } }
+
+    /// Where it is at `now`, and whether it's still moving.
+    fn pos(&self, now: Instant) -> (Rect, bool) {
+        let k = now.saturating_duration_since(self.at).as_secs_f32() / SLIDE.as_secs_f32();
+        if k >= 1.0 || self.from == self.to {
+            return (self.to, false);
+        }
+        (self.from.lerp_towards(&self.to, 1.0 - (1.0 - k).powi(3)), true)
+    }
+
+    /// Head for `to` from where it is now; `snap`: be there at once (the window is being resized).
+    fn toward(&mut self, to: Rect, now: Instant, snap: bool) {
+        if snap {
+            *self = Slide::still(to, now);
+        } else if to != self.to {
+            *self = Slide { from: self.pos(now).0, to, at: now };
+        }
+    }
+}
+
+/// A tile being moved: which, where it was picked up (a fraction of the tile's width and height) and when, and where
+/// the card was last drawn (it glides from there to its place when let go).
 struct Drag {
     key: String,
     grab: Vec2,
+    at: Instant,
+    card: Option<Rect>,
+}
+
+/// The tiles' cells, what they were worked out for (area, each tile's shape and big-block flag, in tile order), and
+/// which arrangement won (kept while the window is resized, unless another is clearly better).
+#[derive(Clone)]
+struct Layout {
+    area: Rect,
+    shapes: Vec<f32>,
+    big: Vec<bool>,
+    cells: Vec<Rect>,
+    won: usize,
+}
+
+impl Layout {
+    /// The layout for these tiles: None while `old` still fits them (same area, same big flags, shapes within 3%);
+    /// otherwise worked out anew, keeping `old`'s arrangement if only the area changed (and it's still about as good).
+    fn fit(old: Option<&Layout>, area: Rect, shapes: Vec<f32>, big: Vec<bool>) -> Option<Layout> {
+        let same = |l: &Layout| l.big == big && l.shapes.len() == shapes.len() && l.shapes.iter().zip(&shapes).all(|(x, y)| (x - y).abs() / x < 0.03);
+        if old.is_some_and(|l| l.area == area && same(l)) {
+            return None;
+        }
+        let prev = old.filter(|l| same(l)).map(|l| l.won);
+        let (cells, won) = crate::grid_layout::arrange_keeping(&shapes, &big, area, 6.0, prev);
+        Some(Layout { area, shapes, big, cells, won })
+    }
+
+    /// The layout once tiles `i` and `j` change places: their shapes trade places too, while the big-block flags stay
+    /// with the places (a small tile dropped on a big one becomes big, and the other way round). It is worked out the
+    /// way the next frame would after the drop, so the result is the same.
+    fn swapped(&self, i: usize, j: usize) -> Layout {
+        let mut shapes = self.shapes.clone();
+        shapes.swap(i, j);
+        Layout::fit(Some(self), self.area, shapes, self.big.clone()).unwrap_or_else(|| self.clone())
+    }
+}
+
+/// The card of a tile picked up `held` ago from `cell`: lifted 3%, and shrunk (eased out over [`SLIDE`]) to about the
+/// size of the smallest other cell (`smallest`, its area; never grown), its shape kept so a big card doesn't hide where
+/// it's going. The pointer `p` stays at the spot of the card it picked the tile up by (`grab`, a fraction of its size).
+fn card_rect(cell: Rect, smallest: f32, grab: Vec2, p: Pos2, held: Duration) -> Rect {
+    let to = (smallest / cell.area()).sqrt().min(1.0);
+    let k = (held.as_secs_f32() / SLIDE.as_secs_f32()).min(1.0);
+    let scale = 1.03 * (1.0 + (to - 1.0) * (1.0 - (1.0 - k).powi(3)));
+    let size = cell.size() * scale;
+    Rect::from_min_size(p - grab * size, size)
+}
+
+/// Where tile `k` ends up (an index into the layout after the swap) while tile `held` is over tile `over`.
+fn place_after_swap(k: usize, held: usize, over: usize) -> usize {
+    if k == held { over } else if k == over { held } else { k }
 }
 
 pub struct GridScreen {
@@ -79,9 +169,11 @@ pub struct GridScreen {
     repaint: Arc<dyn Fn() + Send + Sync>,
     picker: Option<u64>,
     paused: bool,
-    /// The last layout and what it was worked out for (area, shapes, PTZ flags), and which arrangement won (kept while
-    /// the window is resized, unless another is clearly better).
-    layout: Option<(Rect, Vec<f32>, Vec<bool>, Vec<Rect>, usize)>,
+    /// The tiles' layout as last worked out.
+    layout: Option<Layout>,
+    /// While a tile is held over another: the two tiles' keys and the layout their swap would give (worked out once
+    /// per tile held over; the drop then takes it as it is, so nothing moves after the preview).
+    preview: Option<(String, String, Layout)>,
     drag: Option<Drag>,
     /// A tile's right-click menu: its key, where, and the frame it opened on.
     menu: Option<(String, Pos2, u64)>,
@@ -131,23 +223,28 @@ fn part_of(key: &str) -> Option<&'static str> {
 /// The S4 (T8172): two lenses, both in one stacked frame.
 fn is_dual(d: &Device) -> bool { d.dual_lens() }
 
-/// The default layout: each camera whole, in the cameras' order.
-fn default_order(cams: &[Device]) -> Vec<String> { cams.iter().map(|d| d.sn.clone()).collect() }
+/// A camera's tiles: a dual-lens camera's two lenses (Fixed, then PTZ), any other camera whole.
+fn tiles_of(d: &Device) -> Vec<String> {
+    if is_dual(d) { vec![format!("{}:wide", d.sn), format!("{}:ptz", d.sn)] } else { vec![d.sn.clone()] }
+}
 
-/// `from` (a saved or working layout) fitted to these cameras: those gone are dropped, a camera listed both whole and
-/// apart is kept as first listed, a lens listed without its other one gets it next to it, and cameras not listed are
-/// added whole at the end.
+/// The default layout: the cameras' tiles in the cameras' order.
+fn default_order(cams: &[Device]) -> Vec<String> { cams.iter().flat_map(tiles_of).collect() }
+
+/// `from` (a saved or working layout) fitted to these cameras: those gone are dropped, a dual-lens camera listed whole
+/// (as older layouts have it) becomes its two lens tiles in place, a camera listed twice is kept where first listed, a
+/// lens listed without its other one gets it next to it, and cameras not listed are added at the end.
 fn layout_for(cams: &[Device], from: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for k in from {
         let sn = sn_of(k);
         let Some(d) = cams.iter().find(|d| d.sn == sn) else { continue };
-        let listed = |out: &Vec<String>| out.iter().any(|o| sn_of(o) == sn);
+        let listed = out.iter().any(|o| sn_of(o) == sn);
         match part_of(k).filter(|_| is_dual(d)) {
-            Some(_) if out.iter().any(|o| o == sn) || out.contains(k) => {}
+            Some(_) if out.contains(k) => {}
             Some(_) => out.push(k.clone()),
-            None if listed(&out) => {}
-            None => out.push(sn.to_string()),
+            None if listed => {}
+            None => out.extend(tiles_of(d)),
         }
     }
     let mut i = 0;
@@ -162,7 +259,23 @@ fn layout_for(cams: &[Device], from: &[String]) -> Vec<String> {
     }
     for d in cams {
         if !out.iter().any(|o| sn_of(o) == d.sn) {
-            out.push(d.sn.clone());
+            out.extend(tiles_of(d));
+        }
+    }
+    out
+}
+
+/// A big-block list fitted to these cameras: a dual-lens camera named whole (as older layouts have it) means its PTZ
+/// tile.
+fn big_for(cams: &[Device], from: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for k in from {
+        let k = match cams.iter().find(|d| &d.sn == k) {
+            Some(d) if is_dual(d) => format!("{k}:ptz"),
+            _ => k.clone(),
+        };
+        if !out.contains(&k) {
+            out.push(k);
         }
     }
     out
@@ -194,6 +307,7 @@ impl GridScreen {
             picker: None,
             paused: false,
             layout: None,
+            preview: None,
             drag: None,
             menu: None,
             note: None,
@@ -204,7 +318,7 @@ impl GridScreen {
     }
 
     fn start(m: &Model, s: &mut Stream) {
-        // The S4 sends the lens chosen for it (the tile shows it as the player would), or both while apart here.
+        // The S4 sends both lenses (a tile each); another camera, the lens chosen for it in its player.
         let (b, sn, lens) = (m.backend.clone(), s.sn.clone(), eufy_core::Lens::from_id(&s.lens));
         s.started = Some(Instant::now());
         s.player.play(1, None, move |sink| b.live(&sn, sink, false, lens));
@@ -214,25 +328,14 @@ impl GridScreen {
     fn rebuild(&mut self, m: &Model) {
         let cams = chosen(m);
         self.order = layout_for(&cams, &self.order);
+        self.big = self.big.take().map(|b| big_for(&cams, &b));
         let mut old = std::mem::take(&mut self.streams);
         for d in &cams {
-            let apart = self.order.iter().any(|k| sn_of(k) == d.sn && part_of(k).is_some());
-            let lens = if apart { "both".to_string() } else { m.settings.lens(&d.sn) };
             if let Some(i) = old.iter().position(|s| s.sn == d.sn) {
-                let mut s = old.remove(i);
-                if s.lens != lens {
-                    // Apart needs both lenses in the frame (and together, the camera's own choice again).
-                    s.lens = lens;
-                    s.retries = 0;
-                    s.retry_at = None;
-                    s.given_up = false;
-                    if !self.paused {
-                        Self::start(m, &mut s);
-                    }
-                }
-                self.streams.push(s);
+                self.streams.push(old.remove(i));
                 continue;
             }
+            let lens = if is_dual(d) { "both".to_string() } else { m.settings.lens(&d.sn) };
             let player = StreamPlayer::new(self.gpu.clone());
             player.set_muted(true);
             player.set_volume(0.0);
@@ -267,33 +370,8 @@ impl GridScreen {
             let ptz = match part { Some(p) => p == "ptz", None => d.has_ptz() };
             let view = VideoView::new(s.player.clone(), self.renderer.clone());
             let big = self.big.as_ref().map(|b| b.contains(k)).unwrap_or(ptz);
-            self.tiles.push(Tile { key: k.clone(), sn: sn.to_string(), name, part, ptz, big, dual: is_dual(d), view });
+            self.tiles.push(Tile { key: k.clone(), sn: sn.to_string(), name, part, ptz, big, view, slide: None });
         }
-    }
-
-    /// Show a dual-lens camera's lenses as two tiles, or as one again.
-    fn toggle_apart(&mut self, m: &Model, sn: &str) {
-        let Some(i) = self.order.iter().position(|k| sn_of(k) == sn) else { return };
-        // The big block follows: a camera there whole has its PTZ lens there apart, and either lens there brings it
-        // back whole.
-        if let Some(big) = self.big.as_mut() {
-            let was = big.iter().any(|k| sn_of(k) == sn);
-            big.retain(|k| sn_of(k) != sn);
-            if was {
-                big.push(if part_of(&self.order[i]).is_some() { sn.to_string() } else { format!("{sn}:ptz") });
-            }
-        }
-        if part_of(&self.order[i]).is_some() {
-            self.order[i] = sn.to_string();
-            let mut j = i + 1;
-            while j < self.order.len() {
-                if sn_of(&self.order[j]) == sn { self.order.remove(j); } else { j += 1; }
-            }
-        } else {
-            let _ = self.order.splice(i..=i, [format!("{sn}:wide"), format!("{sn}:ptz")]);
-        }
-        self.drag = None;
-        self.rebuild(m);
     }
 
     /// Stop every stream (leaving the grid).
@@ -383,7 +461,7 @@ impl GridScreen {
         let cams = chosen(m);
         let default = default_order(&cams);
         let stored = m.settings.grid_layout();
-        let stored_big = m.settings.grid_big();
+        let stored_big = big_for(&cams, &m.settings.grid_big());
         let saved = layout_for(&cams, &stored);
         let big_now = self.big.clone().unwrap_or_default();
         let same_big = |a: &[String], b: &[String]| {
@@ -436,52 +514,93 @@ impl GridScreen {
                     m.settings.set_grid_shape(&t.key, a);
                 }
             }
-            // Until a picture comes: the S4's two lenses stacked, anything else 16:9.
-            let guess = if t.part.is_some() || !t.dual { 16.0 / 9.0 } else { 1280.0 / 1440.0 };
-            shapes.push(live.or_else(|| m.settings.grid_shape(&t.key)).unwrap_or(guess));
+            // Until a picture comes: 16:9 (one lens of the S4 too).
+            shapes.push(live.or_else(|| m.settings.grid_shape(&t.key)).unwrap_or(16.0 / 9.0));
         }
         let ptz: Vec<bool> = self.tiles.iter().map(|t| t.big).collect();
-        let same_tiles = |s: &[f32], p: &[bool]| *p == ptz && s.len() == shapes.len() && s.iter().zip(&shapes).all(|(x, y)| (x - y).abs() / x < 0.03);
-        let fresh = self.layout.as_ref().is_some_and(|(a, s, p, _, _)| *a == area && same_tiles(s, p));
-        if !fresh {
-            let prev = self.layout.as_ref().filter(|(_, s, p, _, _)| same_tiles(s, p)).map(|l| l.4);
-            let (cells, won) = crate::grid_layout::arrange_keeping(&shapes, &ptz, area, 6.0, prev);
-            self.layout = Some((area, shapes, ptz, cells, won));
+        let resized = self.layout.as_ref().is_some_and(|l| l.area != area);
+        if let Some(l) = Layout::fit(self.layout.as_ref(), area, shapes, ptz) {
+            self.layout = Some(l);
+            self.preview = None;
         }
-        let cells = self.layout.as_ref().map(|l| l.3.clone()).unwrap_or_default();
+        let cells = self.layout.as_ref().map(|l| l.cells.clone()).unwrap_or_default();
         self.keep_streams_up(ui, m);
 
-        // The tile being moved is drawn last (on top), lifted, under the pointer.
+        // A tile being moved is a card under the pointer (see `card_rect`). Held over another tile (the tile under the
+        // pointer, where it is now), the tiles move to where the swap would put them, and an empty slot shows where the card would land;
+        // over no other tile, they go back, and the slot is its own cell.
+        let now = Instant::now();
         let pointer = ui.input(|i| i.pointer.latest_pos());
         let dragging = self.drag.as_ref().and_then(|d| self.tiles.iter().position(|t| t.key == d.key));
         let target = dragging.and_then(|i| {
             let p = pointer?;
             (0..self.tiles.len()).find(|&j| j != i && cells.get(j).is_some_and(|c| c.contains(p)))
         });
-        let mut draw_order: Vec<usize> = (0..self.tiles.len()).filter(|&i| Some(i) != dragging).collect();
+        if let (Some(i), Some(j), Some(l)) = (dragging, target, self.layout.as_ref()) {
+            let (a, b) = (&self.tiles[i].key, &self.tiles[j].key);
+            if !self.preview.as_ref().is_some_and(|(pa, pb, _)| pa == a && pb == b) {
+                self.preview = Some((a.clone(), b.clone(), l.swapped(i, j)));
+            }
+        }
+        let after: Option<&[Rect]> = target.and(self.preview.as_ref()).map(|p| p.2.cells.as_slice());
+        let goal = |k: usize| match (dragging, target, after) {
+            (Some(i), Some(j), Some(after)) => after.get(place_after_swap(k, i, j)).copied(),
+            _ => cells.get(k).copied(),
+        };
+        let card = dragging.and_then(|i| {
+            let (d, cell) = (self.drag.as_ref()?, cells.get(i)?);
+            let smallest = cells.iter().enumerate().filter(|(k, _)| *k != i).map(|(_, c)| c.area()).fold(f32::INFINITY, f32::min);
+            let held = now.saturating_duration_since(d.at);
+            if held < SLIDE {
+                ui.ctx().request_repaint();
+            }
+            Some(card_rect(*cell, smallest, d.grab, pointer.unwrap_or(cell.min + d.grab * cell.size()), held))
+        });
+        if let Some(d) = self.drag.as_mut() {
+            d.card = card;
+        }
+        if let Some(slot) = dragging.and_then(goal) {
+            ui.painter().rect_filled(slot, 6, PANEL);
+            ui.painter().rect_stroke(slot, 6, Stroke::new(1.0, LINE), StrokeKind::Inside);
+        }
+        // Where each tile is drawn: sliding to its place, or there at once while the window is resized.
+        let mut rects: Vec<Option<Rect>> = Vec::with_capacity(self.tiles.len());
+        let mut sliding = vec![false; self.tiles.len()];
+        for (k, t) in self.tiles.iter_mut().enumerate() {
+            let Some(to) = goal(k) else {
+                rects.push(None);
+                continue;
+            };
+            if Some(k) == dragging {
+                rects.push(card);
+                continue;
+            }
+            let slide = t.slide.get_or_insert(Slide::still(to, now));
+            slide.toward(to, now, resized);
+            let (r, going) = slide.pos(now);
+            sliding[k] = going;
+            rects.push(Some(r));
+        }
+        if sliding.contains(&true) {
+            ui.ctx().request_repaint();
+        }
+        // Still tiles first, then those sliding (over them), the card last.
+        let n = self.tiles.len();
+        let mut draw_order: Vec<usize> = (0..n).filter(|&i| Some(i) != dragging && !sliding[i]).collect();
+        draw_order.extend((0..n).filter(|&i| sliding[i]));
         draw_order.extend(dragging);
         let mut retry = None;
         let mut drop_on: Option<(usize, Option<usize>)> = None;
-        let mut toggle = None;
         let pass = ui.ctx().cumulative_pass_nr();
         for i in draw_order {
-            let Some(&cell) = cells.get(i) else { continue };
+            let Some(rect) = rects[i] else { continue };
             let t = &mut self.tiles[i];
             let Some(s) = self.streams.iter().find(|s| s.sn == t.sn) else { continue };
             let st = s.player.state();
             let lifted = Some(i) == dragging;
-            let rect = match (lifted, &self.drag, pointer) {
-                (true, Some(d), Some(p)) => {
-                    // Where it's held, a little larger, with a shadow; its place shows as an empty slot.
-                    ui.painter().rect_filled(cell, 6, PANEL);
-                    ui.painter().rect_stroke(cell, 6, Stroke::new(1.0, LINE), StrokeKind::Inside);
-                    let r = Rect::from_min_size(p - d.grab, cell.size());
-                    let r = Rect::from_center_size(r.center(), r.size() * 1.03);
-                    ui.painter().add(egui::epaint::Shadow { offset: [0, 10], blur: 28, spread: 0, color: black(0xA0) }.as_shape(r, 6));
-                    r
-                }
-                _ => cell,
-            };
+            if lifted {
+                ui.painter().add(egui::epaint::Shadow { offset: [0, 10], blur: 28, spread: 0, color: black(0xA0) }.as_shape(rect, 6));
+            }
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt(("grid-tile", t.key.as_str())));
             child.set_clip_rect(if lifted { rect } else { rect.intersect(ui.clip_rect()) });
             let lens = t.part.map(str::to_string).unwrap_or_else(|| m.settings.lens(&t.sn));
@@ -491,7 +610,7 @@ impl GridScreen {
             if resp.drag_started() && !t.view.zoomed() && self.drag.is_none() {
                 if let Some(p) = resp.interact_pointer_pos() {
                     let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(p);
-                    self.drag = Some(Drag { key: t.key.clone(), grab: origin - cell.min });
+                    self.drag = Some(Drag { key: t.key.clone(), grab: (origin - rect.min) / rect.size(), at: Instant::now(), card: None });
                 }
             }
             if lifted && resp.drag_stopped() {
@@ -502,10 +621,7 @@ impl GridScreen {
             } else if resp.hovered() && !t.view.zoomed() && self.drag.is_none() {
                 ui.ctx().set_cursor_icon(if s.given_up { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Grab });
             }
-            if Some(i) == target {
-                ui.painter().rect_stroke(cell, 6, Stroke::new(2.0, white(0xB0)), StrokeKind::Inside);
-            }
-            // The name sits on the picture (or the tile, before there is one).
+            // The name sits on the picture (or the tile, before there is one); the card's has a red dot while live.
             let corner = if st.width > 0 { vo.picture.min.max(rect.min) } else { rect.min };
             let label = match st.phase {
                 _ if s.given_up => Some("Not connecting · click to retry".to_string()),
@@ -513,29 +629,21 @@ impl GridScreen {
                 Phase::Error | Phase::Ended => Some(st.error.clone().map(|e| format!("Reconnecting… ({e})")).unwrap_or_else(|| "Reconnecting…".into())),
                 _ => Some("Connecting…".to_string()),
             };
-            let nw = text_width(ui, &t.name, bold(13.0)).min(rect.width() - 30.0) + 20.0;
+            let dot = if lifted && st.phase == Phase::Playing && st.width > 0 { 12.0 } else { 0.0 };
+            let nw = text_width(ui, &t.name, bold(13.0)).min(rect.width() - 30.0 - dot) + 20.0 + dot;
             let pill_r = Rect::from_min_size(corner + Vec2::new(8.0, 8.0), Vec2::new(nw, 26.0));
             ui.painter().rect_filled(pill_r, 13, black(0x8C));
-            text_clipped(ui, Pos2::new(pill_r.left() + 10.0, pill_r.center().y), Align2::LEFT_CENTER, &t.name, bold(13.0), Color32::WHITE, nw - 20.0);
+            if dot > 0.0 {
+                ui.painter().circle_filled(Pos2::new(pill_r.left() + 13.0, pill_r.center().y), 4.0, LIVE_RED);
+            }
+            text_clipped(ui, Pos2::new(pill_r.left() + 10.0 + dot, pill_r.center().y), Align2::LEFT_CENTER, &t.name, bold(13.0), Color32::WHITE, nw - 20.0 - dot);
             if let Some(l) = label {
                 if !s.given_up && (st.phase != Phase::Playing || st.width == 0) {
                     spinner(ui, rect.center() - Vec2::new(0.0, 12.0), 9.0, white(0xCC), 2.5);
                 }
                 text_clipped(ui, rect.center() + Vec2::new(0.0, 16.0), Align2::CENTER_CENTER, &l, font(12.5), white(0xCC), rect.width() - 20.0);
             }
-            // A dual-lens camera: a button (on hover) to show its lenses apart, or together again.
-            let mut on_button = false;
-            if t.dual && self.drag.is_none() && ui.rect_contains_pointer(rect) {
-                let apart = t.part.is_some();
-                // Together: a closed lock; apart: an open one.
-                let b = glass_button(ui, Pos2::new(rect.right() - 24.0, rect.top() + 24.0), 32.0, if apart { Icon::Unlock } else { Icon::Lock }, 17.0, Id::unique(("grid-lens", t.key.as_str())))
-                    .on_hover_text(if apart { "Show the lenses together" } else { "Show the lenses apart (Fixed and PTZ tiles)" });
-                on_button = b.hovered();
-                if b.clicked() {
-                    toggle = Some(t.sn.clone());
-                }
-            }
-            if !lifted && !on_button && self.drag.is_none() && s.given_up {
+            if !lifted && self.drag.is_none() && s.given_up {
                 let _ = resp.clone().on_hover_text("Try again");
             }
             if resp.secondary_clicked() {
@@ -546,10 +654,18 @@ impl GridScreen {
                 retry = Some(t.sn.clone());
             }
         }
-        // A drag that ended (dropped on a tile: the two change places; between the big block and the rest, the
-        // big place stays where it was and the tile dropped there becomes big).
-        if let Some((i, j)) = drop_on {
-            if let Some(j) = j {
+        // A drag that ended. Dropped on a tile, the two change places (between the big block and the rest, the big
+        // place stays where it was and the tile dropped there becomes big), in the layout the preview showed. The card
+        // glides from where it was let go into its place.
+        if let Some(d) = self.drag.take_if(|_| drop_on.is_some() || !ui.input(|i| i.pointer.any_down())) {
+            if let (Some(i), Some(card)) = (dragging, d.card) {
+                self.tiles[i].slide = Some(Slide::still(card, now));
+            }
+            let preview = self.preview.take();
+            if let Some((i, Some(j))) = drop_on {
+                if let Some((_, _, l)) = preview.filter(|(a, b, _)| *a == self.tiles[i].key && *b == self.tiles[j].key) {
+                    self.layout = Some(l);
+                }
                 if self.tiles[i].big != self.tiles[j].big {
                     let (a, b) = (self.tiles[i].big, self.tiles[j].big);
                     self.tiles[i].big = b;
@@ -559,10 +675,7 @@ impl GridScreen {
                 self.tiles.swap(i, j);
                 self.order.swap(i, j);
             }
-            self.drag = None;
-        }
-        if self.drag.is_some() && !ui.input(|i| i.pointer.any_down()) {
-            self.drag = None;
+            ui.ctx().request_repaint();
         }
         if let Some(sn) = retry {
             // Out of tries: the click starts it over (with its tries back).
@@ -575,24 +688,18 @@ impl GridScreen {
                 }
             }
         }
-        if let Some(sn) = toggle {
-            self.toggle_apart(m, &sn);
-        }
 
         // A tile's right-click menu.
         if let Some((key, pos, opened)) = self.menu.clone() {
             let mut act: Option<&str> = None;
             let tile = self.tiles.iter().find(|t| t.key == key);
-            let (dual, apart, zoomed, name) = tile.map(|t| (t.dual, t.part.is_some(), t.view.zoomed(), t.name.clone())).unwrap_or_default();
+            let (zoomed, name) = tile.map(|t| (t.view.zoomed(), t.name.clone())).unwrap_or_default();
             let (_, close) = popup(ui, Id::unique("grid-tile-menu"), pos, Align2::LEFT_TOP, 230.0, opened, |ui| {
                 if menu_item(ui, &format!("Open {name}"), false, Id::unique("gm-open")) {
                     act = Some("open");
                 }
                 if zoomed && menu_item(ui, "Reset zoom", false, Id::unique("gm-zoom")) {
                     act = Some("zoom");
-                }
-                if dual && menu_item(ui, if apart { "Show the lenses together" } else { "Show the lenses apart" }, false, Id::unique("gm-lens")) {
-                    act = Some("lens");
                 }
             });
             if close || act.is_some() || tile.is_none() {
@@ -606,7 +713,6 @@ impl GridScreen {
                         t.view.reset_zoom();
                     }
                 }
-                Some("lens") => self.toggle_apart(m, &sn),
                 _ => {}
             }
         }
@@ -690,14 +796,83 @@ mod tests {
     fn layouts_follow_the_cameras() {
         let cams = vec![cam("A", "T8160"), cam("S4", "T8172"), cam("B", "T8160")];
         let k = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(layout_for(&cams, &[]), k(&["A", "S4", "B"]));
+        // The dual-lens camera is always its two lens tiles, Fixed then PTZ.
+        assert_eq!(layout_for(&cams, &[]), k(&["A", "S4:wide", "S4:ptz", "B"]));
+        assert_eq!(default_order(&cams), k(&["A", "S4:wide", "S4:ptz", "B"]));
         // Saved order kept; a camera no longer shown dropped; a new one added at the end.
-        assert_eq!(layout_for(&cams, &k(&["B", "GONE", "A"])), k(&["B", "A", "S4"]));
-        // Lenses apart: both kept where they were; one listed alone gets the other next to it.
+        assert_eq!(layout_for(&cams, &k(&["B", "GONE", "A"])), k(&["B", "A", "S4:wide", "S4:ptz"]));
+        // Lenses kept where they were; one listed alone gets the other next to it.
         assert_eq!(layout_for(&cams, &k(&["S4:ptz", "A", "S4:wide", "B"])), k(&["S4:ptz", "A", "S4:wide", "B"]));
         assert_eq!(layout_for(&cams, &k(&["S4:ptz", "A"])), k(&["S4:ptz", "S4:wide", "A", "B"]));
-        // Whole and apart both listed: the first wins. A lens of a single-lens camera means the camera.
-        assert_eq!(layout_for(&cams, &k(&["S4", "S4:wide", "A:ptz"])), k(&["S4", "A", "B"]));
-        assert_eq!(default_order(&cams), k(&["A", "S4", "B"]));
+        // Listed whole (an older layout): its two lenses in its place.
+        assert_eq!(layout_for(&cams, &k(&["B", "S4", "A"])), k(&["B", "S4:wide", "S4:ptz", "A"]));
+        // Whole and a lens both listed: the first wins. A lens of a single-lens camera means the camera.
+        assert_eq!(layout_for(&cams, &k(&["S4", "S4:ptz", "A:ptz"])), k(&["S4:wide", "S4:ptz", "A", "B"]));
+        assert_eq!(layout_for(&cams, &k(&["S4:ptz", "S4"])), k(&["S4:ptz", "S4:wide", "A", "B"]));
+        // A big block naming the dual-lens camera whole means its PTZ tile.
+        assert_eq!(big_for(&cams, &k(&["S4", "A"])), k(&["S4:ptz", "A"]));
+        assert_eq!(big_for(&cams, &k(&["S4:ptz", "S4"])), k(&["S4:ptz"]));
+    }
+
+    #[test]
+    fn a_swap_lands_where_its_preview_showed() {
+        let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 900.0));
+        // A big PTZ tile (16:9) and three small ones, one of them 4:3.
+        let shapes = vec![16.0 / 9.0, 16.0 / 9.0, 4.0 / 3.0, 16.0 / 9.0];
+        let big = vec![true, false, false, false];
+        let now = Layout::fit(None, area, shapes.clone(), big.clone()).unwrap();
+        // The big tile held over the 4:3 one: the shapes trade places, the big flags stay with the places.
+        let after = now.swapped(0, 2);
+        assert_eq!(after.big, big);
+        assert_eq!(after.shapes, vec![4.0 / 3.0, 16.0 / 9.0, 16.0 / 9.0, 16.0 / 9.0]);
+        assert_eq!(after.cells, crate::grid_layout::arrange(&after.shapes, &big, area, 6.0));
+        // After the drop the next frame works out the swapped tiles again: the preview's layout still fits (nothing
+        // moves), also with live shapes a little off the remembered ones.
+        let mut live = shapes.clone();
+        live.swap(0, 2);
+        live[1] *= 1.01;
+        assert!(Layout::fit(Some(&after), area, live, big.clone()).is_none());
+        // Two tiles of the same shape and kind: the layout stays, the two just trade cells.
+        assert_eq!(now.swapped(1, 3).cells, now.cells);
+        // Where each tile goes while 0 is held over 2.
+        assert_eq!((0..4).map(|k| place_after_swap(k, 0, 2)).collect::<Vec<_>>(), vec![2, 1, 0, 3]);
+    }
+
+    #[test]
+    fn a_big_card_shrinks_around_the_pointer() {
+        let big = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 450.0));
+        let small = 400.0 * 225.0;
+        let grab = Vec2::new(0.25, 0.5);
+        let p = Pos2::new(200.0, 225.0);
+        // Picked up: lifted 3%, the pointer where it took hold.
+        let c = card_rect(big, small, grab, p, Duration::ZERO);
+        assert!((c.width() - 824.0).abs() < 0.01 && (c.left() + 0.25 * c.width() - 200.0).abs() < 0.01, "{c:?}");
+        // Then a small tile's size (lifted), same shape, the pointer still at the same spot of it.
+        let c = card_rect(big, small, grab, p, SLIDE);
+        assert!((c.width() - 412.0).abs() < 0.01 && (c.height() - 231.75).abs() < 0.01, "{c:?}");
+        assert!((c.left() + 0.25 * c.width() - 200.0).abs() < 0.01 && (c.top() + 0.5 * c.height() - 225.0).abs() < 0.01, "{c:?}");
+        // A small card (or the only one) stays its size.
+        assert!((card_rect(big, 4.0 * big.area(), grab, p, SLIDE).width() - 824.0).abs() < 0.01);
+        assert!((card_rect(big, f32::INFINITY, grab, p, SLIDE).width() - 824.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn tiles_slide_eased_and_snap_on_resize() {
+        let t0 = Instant::now();
+        let a = Rect::from_min_size(Pos2::ZERO, Vec2::splat(100.0));
+        let b = Rect::from_min_size(Pos2::new(200.0, 0.0), Vec2::splat(100.0));
+        let mut s = Slide::still(a, t0);
+        assert_eq!(s.pos(t0), (a, false));
+        s.toward(b, t0, false);
+        // Eased out: past halfway at half the time; there (and still) at the end.
+        let (mid, going) = s.pos(t0 + SLIDE / 2);
+        assert!(going && mid.left() > 100.0 && mid.left() < 200.0, "{mid:?}");
+        assert_eq!(s.pos(t0 + SLIDE), (b, false));
+        // Sent back halfway: from where it is, not from the far end.
+        s.toward(a, t0 + SLIDE / 2, false);
+        assert_eq!(s.pos(t0 + SLIDE / 2).0, mid);
+        // Resizing: there at once.
+        s.toward(b, t0 + SLIDE / 2, true);
+        assert_eq!(s.pos(t0 + SLIDE / 2), (b, false));
     }
 }

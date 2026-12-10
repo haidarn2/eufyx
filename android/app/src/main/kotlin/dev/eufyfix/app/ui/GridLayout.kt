@@ -131,28 +131,30 @@ object GridLayout {
 
 /**
  * The live grid's layout as tile keys in order: "SN" a camera, "SN:wide" / "SN:ptz" one lens of a dual-lens camera
- * shown on its own (both tiles from its one stream).
+ * (always shown as its two lenses, both tiles from its one stream).
  */
 object GridOrder {
     fun snOf(key: String) = key.substringBefore(':')
     fun partOf(key: String): String? = key.substringAfter(':', "").takeIf { it == "wide" || it == "ptz" }
 
-    /** The default: each camera whole, in the cameras' order. */
-    fun default(cams: List<Pair<String, Boolean>>) = cams.map { it.first }
+    /** A camera's tiles: a dual-lens camera's two lenses, else the camera. */
+    private fun tilesOf(sn: String, dual: Boolean) = if (dual) listOf("$sn:wide", "$sn:ptz") else listOf(sn)
+
+    /** The default: the cameras' order. */
+    fun default(cams: List<Pair<String, Boolean>>) = cams.flatMap { (sn, dual) -> tilesOf(sn, dual) }
 
     /**
-     * `from` (a saved or working layout) fitted to these cameras (serial, dual-lens): those gone are dropped, a camera
-     * listed both whole and apart is kept as first listed, a lens listed without its other one gets it next to it,
-     * and cameras not listed are added whole at the end.
+     * `from` (a saved or working layout) fitted to these cameras (serial, dual-lens): those gone are dropped, a
+     * dual-lens camera listed whole (as layouts saved before lenses were always apart have it) becomes its two lenses
+     * there, a lens listed without its other one gets it next to it, and cameras not listed are added at the end.
      */
     fun fit(cams: List<Pair<String, Boolean>>, from: List<String>): List<String> {
         val out = mutableListOf<String>()
         for (k in from) {
             val sn = snOf(k)
             val cam = cams.firstOrNull { it.first == sn } ?: continue
-            val part = partOf(k)?.takeIf { cam.second }
-            if (part != null) { if (sn !in out && k !in out) out += k }
-            else if (out.none { snOf(it) == sn }) out += sn
+            val keys = if (cam.second && partOf(k) != null) listOf(k) else tilesOf(sn, cam.second)
+            for (t in keys) if (t !in out) out += t
         }
         var i = 0
         while (i < out.size) {
@@ -162,22 +164,14 @@ object GridOrder {
             }
             i++
         }
-        for ((sn, _) in cams) if (out.none { snOf(it) == sn }) out += sn
+        for ((sn, dual) in cams) if (out.none { snOf(it) == sn }) out += tilesOf(sn, dual)
         return out
     }
 
-    /** A dual-lens camera's lenses shown apart (two tiles), or together again. */
-    fun toggleApart(order: List<String>, sn: String): List<String> {
-        val i = order.indexOfFirst { snOf(it) == sn }
-        if (i < 0) return order
-        val out = order.toMutableList()
-        if (partOf(out[i]) != null) {
-            out[i] = sn
-            for (j in out.indices.reversed()) if (j > i && snOf(out[j]) == sn) out.removeAt(j)
-        } else {
-            out[i] = "$sn:wide"
-            out.add(i + 1, "$sn:ptz")
-        }
-        return out
-    }
+    /**
+     * The big block's tiles `big` (saved or working) for these cameras: a dual-lens camera listed whole (saved before
+     * lenses were always apart) is its PTZ lens there.
+     */
+    fun bigFit(cams: List<Pair<String, Boolean>>, big: List<String>): List<String> =
+        big.map { k -> if (partOf(k) == null && cams.any { it.first == k && it.second }) "$k:ptz" else k }.distinct()
 }
