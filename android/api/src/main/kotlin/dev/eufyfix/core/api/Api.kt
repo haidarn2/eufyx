@@ -413,6 +413,12 @@ interface EufyBackend : AutoCloseable {
 
     /** Wi-Fi signal test (read-only): the camera's measured signal in dBm, after ~11 s; `first` gets the quick answer. */
     suspend fun wifiSignalTest(sn: String, first: (Int) -> Unit = {}): Int = throw UnsupportedOperationException("the signal test isn't available")
+
+    /** The camera's activity zones (ActivityZones.kt); `fresh` asks the HomeBase for its param table again. Null: not offered. */
+    suspend fun activityZones(sn: String, fresh: Boolean = false): ActivityZones? = null
+
+    /** Replace one list of activity zones (an empty list watches the whole picture) and wait until the station confirms it. */
+    suspend fun setActivityZones(sn: String, list: ZoneList): Unit = throw UnsupportedOperationException("activity zones can't be changed here")
 }
 
 // ---- Sign-in (the native backend; the server backend signs in on the PC) ----------------------------

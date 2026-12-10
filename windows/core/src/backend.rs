@@ -508,6 +508,24 @@ impl Backend {
         self.run(async move { device_settings::signal_test(&c, &sn, first).await }).await
     }
 
+    /// The camera's activity zones (where motion counts; none = the whole picture); `fresh` asks the HomeBase for its
+    /// param table again. None: not offered for this device.
+    pub async fn activity_zones(&self, sn: &str, fresh: bool) -> Result<Option<ActivityZones>> {
+        let (c, sn) = (self.core.clone(), sn.to_string());
+        self.run(async move { device_settings::zones(&c, &sn, fresh).await }).await
+    }
+
+    /// Replace one list of activity zones (an empty list watches the whole picture) and wait until the station
+    /// confirms it; then store it in the cloud copy. Only on the user's Save in the zone editor.
+    pub async fn set_activity_zones(&self, sn: &str, list: ZoneList) -> Result<()> {
+        let (c, sn) = (self.core.clone(), sn.to_string());
+        self.run(async move {
+            let cloud = device_settings::set_zones(&c, &sn, &list).await?;
+            c.store_params_in_cloud(&sn, "activity zones", cloud);
+            Ok(())
+        }).await
+    }
+
     /// Whether a confirmed setting write is also stored in eufy's cloud copy (default on). (Addition to the contract.)
     pub fn set_store_settings_in_cloud(&self, on: bool) { self.core.store_settings_in_cloud.store(on, Ordering::Relaxed); }
 

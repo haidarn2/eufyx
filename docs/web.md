@@ -48,7 +48,7 @@ names it answers to.
   The player's menu also offers "Download this event's clip".
 - **Player**: live and the recordings in one view (below).
 - **Camera page** and **HomeBase page**: everything the cloud and the HomeBase report, read-only except a camera's
-  name and its few settings (live view resolution, timed snapshots, motion detection).
+  name, its few settings (live view resolution, timed snapshots, motion detection) and its activity zones (below).
 - **Settings**: notifications, player, account, about. While a page is open, each eufy push that comes in over
   `/ws/events` becomes a browser notification, per these settings. Clicking one opens the event, even while the
   HomeBase is still recording it (`/ws/underway`).
@@ -142,6 +142,47 @@ Tracking switches and calibration (from eufy's T8172 plugin):
 - **Calibrate pan/tilt** (`ptz_calibrate`, plugin parser v2): 1350/6251 `{res:0}` via `p2pQuery`. It
   waits up to 70 s for the camera's 1351 notify; `error_info === -503` is the plugin's "done". Moves are
   blocked while it runs.
+
+### Activity zones
+
+The parts of a camera's picture where motion starts a recording; with none, the whole picture is watched. The camera
+page's Detection group has an "Activity zones" row (on the S4, T8160 and T8600 on a HomeBase) that opens the editor
+at `#/camera/<sn>/zones` (`public/zones.js`):
+
+- The zones are drawn over the latest event picture; the S4's is both lenses stacked, so the editor shows its top
+  (wide) half. On the S4 a switch picks the wide or the PTZ lens, and on the PTZ lens a strip picks the preset
+  position: each position has its own zones, drawn over that preset's picture (stacked too: its bottom half). Zones
+  are fractions 0–1 of the lens's picture, never pixels.
+- Click a zone to select it, drag a corner to move it, drag inside it to move the whole zone (kept inside the
+  picture). Add zone makes a hexagon in the middle (at most 4 per list on the S4, 2 on the others; all the zones in
+  a list have the same number of corners), Delete zone, Undo changes (back to what the camera holds), Save (only
+  when something changed). Unsaved edits are kept per lens and position while switching (marked with a dot); Save
+  saves the list on screen.
+
+How it works (`lib/zones.mjs`, a port of the Android core's `ZoneSpecs.kt`; research/activity-zones.md):
+- Points are 0–1000 of the lens's picture on the wire. eufy rounds `round(f × 1000 + 0.5)`, which moves every point
+  by one on each save; the server rounds plainly, kept to 0–1000 (the T8600's list has corners at x = 0), so an
+  untouched zone goes back unchanged.
+- **S4 (T8172)**: the wide lens in **6476**, the PTZ lens in **6487** with a list per preset position. A write is a
+  1350 envelope `{account_id, cmd, mChannel, mValue3: 0, payload}` on the camera's channel: 6476
+  `{list:[{sensor_id:0, activezone:{polygens:[{points:[{x,y}…]}]}}]}`, 6487
+  `{list:[{sensor_id:1, posZoneList:[{index:<position>, activezone:{polygens}}]}]}` (only the edited position). The
+  cloud copy then gets both values whole (base64 JSON), the PTZ one with that position replaced or added.
+- **T8160, T8600**: **1204**, the bare JSON under outer command 1204 on the camera's channel, with its own
+  `account` field (no `account_id`): `{account, DetSensitivity:0, MoveDetStatus, Normalized:0, zonecount,
+  polygens, points:[rectangles of the four-cornered zones]}`; the cloud copy gets base64 of the same. The HomeBase
+  keeps only `{Normalized, polygens}`; both forms are read.
+- **Reading**: the S4's two values are only in the HomeBase's own param table (the `1103` frame on channel 255),
+  in its `db_bypass_str` part (base64, twice), which the SDK drops: it keeps only `params`. So the server keeps
+  every 1103 table its station sessions carry (`lib/station-table.mjs`, from the SDK's `p2p` event; the SDK asks
+  for one at every session start), and `?fresh=1` asks again with the SDK's own read-only query
+  (`ff00000087030000` under outer command 1103 on channel 0), answered in ~70 ms on the LAN. 1204 is also a plain
+  param (in the table and the cloud copy). The table's values win over the cloud copy.
+- **Writing** waits for the HomeBase's answer (code 0). With no answer, the write counts only when a fresh table
+  shows the new zones (a battery camera may be asleep). The held table then gets the new value, and the answer is
+  the zones as held now.
+- On the hardware so far only through the Android core (2026-12-10): 6476 and 1204 sent back unchanged, both answered
+  and confirmed (research/activity-zones.md §9). A real edit, and 6487 per position, are untried.
 
 ### Playback (24/7 and event recordings on the HomeBase)
 
@@ -262,6 +303,8 @@ thumbnail.
 | `POST /api/devices/:sn/control` `{property,value}` | set a property; only `nightVision` is allowed |
 | `POST /api/devices/:sn/power` `{on}` | switch a camera on or off |
 | `GET /api/devices/:sn/settings` · `POST` `{key,value}` | the camera's settings (live view resolution, timed snapshots, motion detection); a POST answers once the HomeBase accepted it |
+| `GET /api/devices/:sn/zones[?fresh=1]` | the camera's activity zones: `{lists:[{lens, position, zones:[{points:[{x,y}]}]}], maxZones, sides, perPosition, fromStation}`, x/y 0–1 of the lens's picture; lens 0 = wide (or only), 1 = the S4's PTZ with its preset position (0-based). `fresh` asks the HomeBase for its param table again. 404 for a camera without zones here |
+| `PUT /api/devices/:sn/zones` `{lens, position, zones}` | replace one list (`[]` = the whole picture); answers the zones as held once the HomeBase confirmed it |
 | `POST /api/devices/:sn/name` `{name}` | rename a camera (1–127 bytes) |
 | `GET /api/devices/:sn/snapshot[?live=1]` | last push JPEG, or a fresh capture |
 | `GET /api/devices/:sn/thumb` | the camera's latest event picture from the HomeBase (what the eufy app's device list shows); `x-event-time` header = when |

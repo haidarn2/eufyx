@@ -97,8 +97,10 @@ result code under 1350 (eufyX's `Wire.Payload`). Cloud upload = `v3/app/upload_d
   - 6248 = 0.
   - None of these are in the cloud copy (`get_devs_params`, 115 entries for the S4). The table also caches the last
     payload sent through the HomeBase, and these match the plugin's frame shapes exactly.
-  - (The probe prints nesting only 6 levels deep, so the exact points of 6476/6487 weren't printed. Adding a depth
-    option to `Probes2.leafSafe` would show them.)
+  - Read in full on 2026-12-10 (`EUFY_DEPTH=12 … research p2 stparams`): 6476 = one hexagon (1,495) (960,500)
+    (1000,637) (995,1000) (2,1000) (2,711); 6487 position 0 = (1,378) (435,152) (999,483) (1000,999) (2,1000)
+    (2,681), the same as 6201 position 0. That `index` is the preset slot is still to confirm (the preset pictures,
+    1700/6097, are two lenses stacked 640×720 like the event pictures, PTZ lens in the bottom half).
 - Older S4 zone params are also in the table (measured): 6201 (`COMMAND_APP_SET_PRESET_ZONE`) `[{position:0,
   active:[hexagon (1,386) (360,172) (978,495) (976,1000) (1,1000) (1,794)]}, {position:1..9, active:[]}]`, 6266
   (out-of-view zones, positions 0–2, empty), 6042 and 6234 `{polygens:[]}`. eufy's S4 page doesn't write these now;
@@ -118,6 +120,9 @@ result code under 1350 (eufyX's `Wire.Payload`). Cloud upload = `v3/app/upload_d
 - **Frame form (inferred, to check)**: the plugin's output is `{cmd: 1204, params: {…}}` with no sub-command, the same
   shape as the snooze (1271), whose frame is the bare JSON under outer command 1271 (SDK capture). So 1204 is
   probably the bare JSON body (with its own `account` field, no added `account_id`) under outer command 1204.
+  (2026-12-10: the snooze parser's params already hold `account_id: this.userId`, and the captured frame is exactly
+  those params, so the host sends a plugin's params as they are; for 1204 that is the body with `account`.
+  Confirmed on the hardware 2026-12-10, §9.)
 - **Read** (measured): 1204 and 1295 are plain params in both the cloud copy and the station table (`dev_type` =
   channel):
   - T8160 channel 3: 1204 = `{"Normalized":1,"polygens":[{"points":[(44,22) (703,22) (1000,22) (1000,985) (39,985)
@@ -278,3 +283,23 @@ T8160 and T8600 rows.
 
 A model table keyed by the parser (as DeviceSpecs is keyed by family) and the thing description's limits would cover
 these without new drawing code.
+
+## 9. Status (2026-12-10)
+
+Built in all three apps from §6.1 and §6.3 (activity zones only; privacy zones, test mode and the §6.2 detection
+settings not yet): `ZoneSpecs.kt` / `zone_specs.rs` / `lib/zones.mjs` with the fixtures above as tests, an
+"Activity zones" row in each camera page's Detection section, and an editor over the latest event picture (the S4's
+wide lens, top half) or a preset picture (S4 PTZ positions). Reads checked on the hardware for all seven cameras.
+Differences from eufy's app: plain rounding (eufy's `+0.5` moves every point by one per save) and the picture is a
+still, not live video.
+
+Writes checked on 2026-12-10 with the user's OK, each list sent back unchanged (`:core:run --args="zoneresend <sn>
+[lens] [position]"`, which refuses unless the write matches the held table point for point):
+
+- §7.1 S4 wide lens 6476: the HomeBase answered 0 in 107 ms; a fresh table held the same zone.
+- §7.3 T8160 (channel 3) 1204, bare JSON with `account`: answered 0 in 1.7 s (the camera woke); the same zone after.
+- §7.5 cloud upload: `get_devs_params` then held 6476 and 6487 for the S4 (not there before) and 1204 for the T8160
+  in the plugin's form (`{account, DetSensitivity, …}`), the points unchanged.
+
+Still to check: a real edit (and that eufy's app shows it), §7.2 (6487 per position, and that `index` is the
+preset slot), and a camera restart keeping the zones.

@@ -1,9 +1,10 @@
 // eufyX web — a camera's page and a HomeBase's page: everything the cloud and the HomeBase report about it,
-// read-only but for a camera's name and its few settings (live view resolution, timed snapshots).
+// read-only but for a camera's name, its few settings (live view resolution, timed snapshots) and the way to its zones.
 
 import { h, ic, icon, api, enc, modal, signalBars, batteryBadge, plural, dateText, spinner, toast, devicePic } from "./util.js";
 import { store, subscribe, camState, isCamera, isWired, isLock, stationOf, routeOf, loadThumb, loadDevices } from "./state.js";
 import { go, back } from "./router.js";
+import { zonesSummary } from "./zones.js";
 
 // eufy's own product names by model code (from its app's device plugins).
 const MODEL_NAMES = {
@@ -174,12 +175,14 @@ export function cameraPage(sn) {
   let loading = true;
   let settings = null; // [{key, group, label, help, options: [{value, label, short}], value}]
   const settingBusy = new Set();
+  let zones = null; // the camera's activity zones (zones.js); null when it has none here
 
   async function load(fresh = false) {
     loading = true;
     render();
     if (fresh) loadDevices({ pictures: false, fresh: true });
     loadSettings();
+    loadZones();
     try {
       details = await api(`/api/devices/${enc(sn)}/details${fresh ? "?fresh=1" : ""}`);
       detailsError = null;
@@ -195,6 +198,15 @@ export function cameraPage(sn) {
       const list = (await api(`/api/devices/${enc(sn)}/settings`)).settings.filter((s) => SHOWN_SETTINGS.has(s.key));
       if (settingBusy.size) return;
       settings = list;
+    } catch {
+      return;
+    }
+    render();
+  }
+
+  async function loadZones() {
+    try {
+      zones = await api(`/api/devices/${enc(sn)}/zones`);
     } catch {
       return;
     }
@@ -342,9 +354,15 @@ export function cameraPage(sn) {
     main.append(section(["link", "Connection"], ...connCard));
     if (hardware.length) main.append(section(["chip", "Hardware and firmware"], rows(hardware, false, ctx)));
     if (settings?.length) main.append(section(["settings", "Settings"], ...settings.map(settingBlock)));
+    if (zones) {
+      main.append(section(["walk", "Detection"], h("button.link-row", { type: "button", onclick: () => go(`/camera/${enc(sn)}/zones`) },
+        h("span.link-ic", { html: icon("zones") }),
+        h("span.link-text", h("span", "Activity zones"), h("span.muted", zonesSummary(zones))),
+        h("span.chev", { html: icon("right") }))));
+    }
     if (readings.length) main.append(section(["stats", "Readings and settings"], rows(readings, false, ctx)));
     if (details) main.append(section(["list", "All info"], allInfo(f.rest(), !!el.querySelector("details.allinfo")?.open)));
-    main.append(h("p.fine", settings?.length
+    main.append(h("p.fine", settings?.length || zones
       ? "The name and the settings above can be changed here; everything else shows what the camera, the HomeBase and the eufy cloud report."
       : "Only the name can be changed here; everything else shows what the camera, the HomeBase and the eufy cloud report."));
 

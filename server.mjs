@@ -26,6 +26,8 @@ import { streamUnderWay } from "./lib/underway.mjs";
 import { countryFromIp } from "./lib/geo.mjs";
 import { updateInfo } from "./lib/updates.mjs";
 import { installLensHook, applyLens, lensOf, isLensCamera, LENSES } from "./lib/lens.mjs";
+import { readZones, zoneLimits, zonePlan } from "./lib/zones.mjs";
+import { StationTables, STATION_TABLE_QUERY, CAMERA_INFO } from "./lib/station-table.mjs";
 
 const ROOT = import.meta.dirname;
 const PUBLIC = path.join(ROOT, "public");
@@ -120,6 +122,7 @@ function forgetAccount() {
   listLoad = null;
   playback.clear();
   settingsSetHere.clear();
+  stationTables.clear();
 }
 
 async function startLogin({ email, password, country }, { resume = false } = {}) {
@@ -162,6 +165,8 @@ function wireEvents(client) {
   client.on("event", (e) => broadcast({ type: "event", ts: Date.now(), event: e }));
   client.on("p2pConnect", (sn) => broadcast({ type: "link", stationSn: sn, up: true }));
   client.on("p2pClose", (sn) => broadcast({ type: "link", stationSn: sn, up: false }));
+  // Every station frame: the param tables in it are kept whole (the S4's zones are in the part the SDK drops).
+  client.on("p2p", (f) => client === eufy && stationTables.noteFrame(f));
   client.on("pushConnect", () => {
     pushUp = true;
     broadcast({ type: "push", up: true });
@@ -632,6 +637,100 @@ function storeParamsInCloud(client, sn, stationSn, what, params) {
       }
     }
   })();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Activity zones (lib/zones.mjs), read from the HomeBase's own param table (lib/station-table.mjs)
+// ---------------------------------------------------------------------------------------------
+
+/** Each station's last param table: the SDK asks for one at every session start, and a fresh read asks again. */
+const stationTables = new StationTables();
+
+/**
+ * The param table of `sn`'s station: the held one, unless `fresh` or none came yet. Then the SDK's own table query
+ * (read-only, the one it sends at every session start) goes on the station's session, and the 1103 answer is waited
+ * for up to 6 s.
+ */
+async function stationTable(sn, { fresh = false } = {}) {
+  const client = requireClient();
+  const st = (await deviceRecord(sn)).stationSn;
+  if (!fresh && stationTables.get(st)) return stationTables.get(st);
+  const next = stationTables.next(st, 6000);
+  const { session } = await client.p2p.resolveSession(sn, { waitLevel2: true });
+  if (!fresh && stationTables.get(st)) return stationTables.get(st); // it came with the session's start
+  session.sendRawLevel2Bytes(STATION_TABLE_QUERY, 0, CAMERA_INFO, 8);
+  return (await next) ?? stationTables.get(st);
+}
+
+/**
+ * A camera's zone params and its zones (`readZones`): the station table's entries for its channel over the cloud copy
+ * and live reports. 404 for a camera without zones here (another model, or one not on a HomeBase).
+ */
+async function zoneState(sn, { fresh = false } = {}) {
+  const rec = await deviceRecord(sn);
+  if (!zoneLimits(rec.model) || !rec.stationSn || rec.stationSn === sn) throw httpError(404, "this camera has no activity zones here");
+  const channel = await deviceChannel(sn);
+  let own = {};
+  try {
+    own = (await stationTable(sn, { fresh }))?.get(channel) ?? {};
+  } catch (e) {
+    logger.warn(`[zones ${maskSn(sn)}] no station table: ${maskPath(errMsg(e))}`);
+  }
+  const params = { ...Object.fromEntries(cameraParams(rec)), ...own };
+  return { rec, channel, params, zones: readZones(rec.model, params, Object.keys(own).length > 0) };
+}
+
+/** The page's `{lens, position, zones: [{points: [{x, y}]}]}` as a list for `zonePlan` (which checks the rest). */
+function zoneListOf(body) {
+  const lens = body?.lens;
+  if (lens !== 0 && lens !== 1) throw httpError(400, "lens must be 0 or 1");
+  const position = body.position ?? null;
+  if (position !== null && !Number.isInteger(position)) throw httpError(400, "position must be a whole number or null");
+  if (!Array.isArray(body.zones) || body.zones.length > 16) throw httpError(400, "zones must be a list");
+  const zones = body.zones.map((z) => ({ points: (Array.isArray(z?.points) ? z.points.slice(0, 16) : []).map((p) => ({ x: Number(p?.x), y: Number(p?.y) })) }));
+  return { lens, position, zones };
+}
+
+/**
+ * Replace one list of activity zones (the user's own Save): the plan's frame, the HomeBase's answer, the held table
+ * and then the cloud copy, as for the camera settings. A frame the HomeBase doesn't answer counts as done only when a
+ * fresh table shows the new zones (a battery camera may be asleep). Answers the zones as they are now held.
+ */
+async function setCameraZones(sn, body) {
+  const client = requireClient();
+  const list = zoneListOf(body);
+  // Read the table fresh: another app may have changed the zones, and the S4's cloud upload carries its other lens and
+  // positions as held. Those are only in the station's table (not the cloud copy), so an S4 write waits for it.
+  const { rec, channel, params, zones } = await zoneState(sn, { fresh: true });
+  if (zones.perPosition && !zones.fromStation) throw httpError(503, "the HomeBase's own table hasn't arrived yet, so the S4's other lens can't be kept; try again in a moment");
+  let plan;
+  try {
+    plan = zonePlan({ model: rec.model, channel, params, account: rec.raw?.member?.admin_user_id ?? client.mega?.auth?.userId }, list);
+  } catch (e) {
+    throw httpError(400, errMsg(e));
+  }
+  const w = plan.wire;
+  try {
+    if (w.kind === "json-raw") {
+      // 1204's bare JSON carries the account as `account`, which the SDK's set-json-raw (`account_id`) can't send.
+      await client.p2p.replayLevel2Send(
+        sn, `activity zones ${w.cmd}`,
+        ({ session, accountId }) => session.sendRawLevel2(JSON.stringify({ [w.accountKey]: accountId, ...w.fields }), w.channel, w.cmd),
+        undefined, { commandId: w.cmd, channel: w.channel },
+      );
+    } else {
+      await client.commandSinkFor(sn).dispatch(w);
+    }
+  } catch (e) {
+    if (e?.name !== "CommandResultError") throw e;
+    if (e.code !== undefined) throw httpError(502, `the HomeBase refused it (code ${e.code})`);
+    const t = await stationTable(sn, { fresh: true }).catch(() => null);
+    if (!t?.get(channel) || !plan.check(t.get(channel))) throw httpError(504, "the HomeBase didn't confirm it (the camera may be asleep or out of reach)");
+  }
+  for (const [id, v] of Object.entries(plan.table)) stationTables.update(rec.stationSn, channel, id, v);
+  logger.info(`[control ${maskSn(sn)}] activity zones set (lens ${list.lens}${list.position != null ? `, position ${list.position}` : ""}, ${list.zones.length} zones)`);
+  storeParamsInCloud(client, sn, rec.stationSn, "activity zones", plan.cloud);
+  return (await zoneState(sn)).zones;
 }
 
 // Device records change rarely (name, channel, station); keep them a minute so a playback start or
@@ -1191,6 +1290,12 @@ const server = http.createServer(async (req, res) => {
       const { key, value } = await readJson(req);
       return json(res, 200, { ok: true, key: String(key ?? ""), value: await setCameraSetting(setM[1], String(key ?? ""), value) });
     }
+
+    // Activity zones (lib/zones.mjs). GET → the camera's zone lists (?fresh=1 asks the HomeBase for its param table
+    // again); PUT {lens, position, zones} → replace one list, answered with the lists once the HomeBase confirmed it.
+    const zonesM = p.match(/^\/api\/devices\/([A-Za-z0-9_-]+)\/zones$/);
+    if (zonesM && req.method === "GET") return json(res, 200, (await zoneState(zonesM[1], { fresh: url.searchParams.get("fresh") === "1" })).zones);
+    if (zonesM && req.method === "PUT") return json(res, 200, await setCameraZones(zonesM[1], await readJson(req)));
 
     // Rename a camera: SET_DEVICE_NAME (1217), the SDK's 261-byte body at signCode 8 on the station channel (255);
     // the HomeBase passes the name on to the cloud. Only from the user's rename on the camera page.

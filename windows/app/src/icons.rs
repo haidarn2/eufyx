@@ -14,7 +14,7 @@ pub enum Icon {
     Base, Plug, Person, Vehicle, Pet, Motion, Wifi, Cell, Globe, Bell, Cams, Eye, EyeOff, Mail, Search, Key, Power,
     Target, Grid, Record, Download, Trash, More, Folder, Star, StarFill, Unlock, Panel, Walk, WalkOff,
     // Settings rows and section titles (the shared catalogue: same paths in all three apps).
-    BellOff, Pip, Stop, Sliders, Route, Rotate, Info, Logout, Stats, Bookmark, Save, Resolution, Lens, Repeat, Gauge, Track, Linkage, Wrench, Doorbell, Package, Mic, Face, Timer, Hourglass, Clock, Bulb, Filter, Pulse, Link, Network, Chip, List, Drive, Keyboard, Battery, Bluetooth, Tag, Shield, Cloud, Alert,
+    BellOff, Pip, Stop, Sliders, Route, Rotate, Info, Logout, Stats, Bookmark, Save, Resolution, Lens, Repeat, Gauge, Track, Linkage, Wrench, Doorbell, Package, Mic, Face, Timer, Hourglass, Clock, Bulb, Filter, Pulse, Link, Network, Chip, List, Drive, Keyboard, Battery, Bluetooth, Tag, Shield, Cloud, Alert, Zone,
 }
 
 struct Sub {
@@ -134,6 +134,8 @@ fn def(i: Icon) -> (&'static [&'static str], &'static [usize], f32) {
         Shield => (&["M12 3l7.5 3v5.5c0 4.5-3.2 8.2-7.5 9.5-4.3-1.3-7.5-5-7.5-9.5V6z"], &[], 2.0),
         Cloud => (&["M7 18.5h10.5A4 4 0 0 0 18.1 10.55A6 6 0 0 0 6.6 9.1A4.75 4.75 0 0 0 7 18.5z"], &[], 2.0),
         Alert => (&["M10.3 4.2L2.8 17.5A2 2 0 0 0 4.5 20.5h15a2 2 0 0 0 1.7-3L13.7 4.2a2 2 0 0 0-3.4 0z", "M12 9.5V14M12 17.2h.01"], &[], 2.0),
+        // A hexagon with a dot: activity zones.
+        Zone => (&["M12 3.5l7.4 4.25v8.5L12 20.5l-7.4-4.25v-8.5z", "M12 10.6a1.4 1.4 0 1 0 0 2.8a1.4 1.4 0 1 0 0 -2.8z"], &[1], 2.0),
     }
 }
 

@@ -1,4 +1,4 @@
-// eufyX web — hash routes (#/cameras, #/events?sn=…, #/camera/SN, #/homebase/SN, #/player/SN?…), with history
+// eufyX web — hash routes (#/cameras, #/events?sn=…, #/camera/SN[/zones], #/homebase/SN, #/player/SN?…), with history
 // entries so the browser's Back works, and "back" inside the app goes where you came from.
 
 const listeners = new Set();

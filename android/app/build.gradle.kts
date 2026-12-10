@@ -14,8 +14,8 @@ android {
         applicationId = "dev.eufyfix.app"
         minSdk = 29
         targetSdk = 37
-        versionCode = 4
-        versionName = "0.4.0"
+        versionCode = 5
+        versionName = "0.5.0"
     }
 
     // The release key's settings live in keystore.properties (not committed); without it, release builds use the debug key.

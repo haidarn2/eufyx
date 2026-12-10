@@ -5,7 +5,7 @@
 //! storage info, the face roster, PTZ preset lists / preset pictures / PTZ settings as reported. It never sends PTZ
 //! moves or writes, power, rename or settings commands.
 //!
-//! Usage: eufy-probe <command> â€¦   (EUFY_SESSION overrides the session file; EUFYX_LOG=0 silences the core log)
+//! Usage: eufy-probe <command> …   (EUFY_SESSION overrides the session file; EUFYX_LOG=0 silences the core log)
 //!   devices
 //!   connect <sn> [times]                 control-session connect time (fresh backend each time)
 //!   live <sn> [seconds] [repeat] [lens] [out]   lens: both|wide|ptz|pip|pipptz (S4); out: a file base for the Annex-B video (+ .aac)
@@ -24,8 +24,9 @@
 //!   presets <sn>                         the PTZ preset list (read-only query 6034)
 //!   presetpic <sn> <id> [out.jpg]        a preset's picture (read-only query 6097)
 //!   ptzsettings <sn>                     PTZ settings from the camera's params (and which PTZ params it reports)
-//!   settings <snâ€¦> [fresh]               the camera page's settings as read (station table, else cloud copy)
+//!   settings <sn…> [fresh]               the camera page's settings as read (station table, else cloud copy)
 //!   signal <sn>                          the S4's Wi-Fi signal test (read-only 1405)
+//!   zones <sn…>                          each camera's activity zones as read (station table, else cloud copy)
 //!   auth
 //!   push [seconds]                       Google check-in + registration (in memory) + token to eufy + MCS for a while.
 //!                                        Point EUFY_SESSION at the Windows app's own sign-in (never another app's).
@@ -186,7 +187,7 @@ impl MediaSink for CaptureSink {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // (Serials masked in the echo.)
-    let shown: Vec<String> = args.iter().map(|a| if a.len() == 16 && a.starts_with('T') && a.chars().all(|c| c.is_ascii_alphanumeric()) { format!("{}â€¦{}", &a[..5], &a[12..]) } else { a.clone() }).collect();
+    let shown: Vec<String> = args.iter().map(|a| if a.len() == 16 && a.starts_with('T') && a.chars().all(|c| c.is_ascii_alphanumeric()) { format!("{}…{}", &a[..5], &a[12..]) } else { a.clone() }).collect();
     println!("eufyx core probe: {}", shown.join(" "));
     let t0 = Instant::now();
     let log = logger(t0);
@@ -208,7 +209,7 @@ fn main() {
                 Ok(list) => {
                     println!("{} devices in {} ms; house clock: today {} (zone {:?})", list.len(), t.elapsed().as_millis(), home_time::today_string(), home_time::zone());
                     for d in list {
-                        println!("{} {:?} {} {:?} station=â€¦{} ch={:?} state={:?} battery={:?} rssi={:?} nightVision={:?} enabled={:?} ptz={} power={} props={}",
+                        println!("{} {:?} {} {:?} station=…{} ch={:?} state={:?} battery={:?} rssi={:?} nightVision={:?} enabled={:?} ptz={} power={} props={}",
                             d.sn, d.name, d.model, d.kind, d.station_sn.as_deref().map(|s| &s[s.len().saturating_sub(4)..]).unwrap_or(""), d.channel, d.state(), d.battery(), d.wifi_rssi(),
                             d.props.get("nightVision"), d.props.get("enabled"), d.has_ptz(), d.can_switch_power(), d.props.len());
                     }
@@ -425,7 +426,7 @@ fn main() {
         "lockstate" => {
             let b = backend();
             for d in block(b.devices(true)).unwrap_or_default().into_iter().filter(|d| d.kind == DeviceKind::Lock) {
-                println!("lock â€¦{}: state {:?} (raw {:?}) battery {:?}", &d.sn[d.sn.len().saturating_sub(4)..], d.lock_state(), d.props.get("lockState"), d.battery());
+                println!("lock …{}: state {:?} (raw {:?}) battery {:?}", &d.sn[d.sn.len().saturating_sub(4)..], d.lock_state(), d.props.get("lockState"), d.battery());
             }
             b.close();
         }
@@ -490,13 +491,33 @@ fn main() {
             let b = backend();
             let _ = block(b.devices(false));
             for sn in args.iter().skip(1).filter(|a| *a != "fresh") {
-                let masked = format!("{}â€¦{}", &sn[..5.min(sn.len())], &sn[sn.len().saturating_sub(2)..]);
+                let masked = format!("{}…{}", &sn[..5.min(sn.len())], &sn[sn.len().saturating_sub(2)..]);
                 match block(b.camera_settings(sn, args.iter().any(|a| a == "fresh"))) {
                     Ok(Some(s)) => {
                         println!("{masked}: from {}, snooze {:?}, can snooze {}, signal test {}", if s.from_station { "the station table" } else { "the cloud copy" }, s.snooze, s.can_snooze, s.signal_test);
                         for x in &s.settings { println!("   [{}] {} = {:?}", x.group, x.key, x.value); }
                     }
                     Ok(None) => println!("{masked}: no settings page"),
+                    Err(e) => println!("{masked}: {e}"),
+                }
+            }
+            b.close();
+        }
+        "zones" => {
+            // Read-only: each camera's activity zones as the backend reads them.
+            let b = backend();
+            let _ = block(b.devices(false));
+            for sn in args.iter().skip(1) {
+                let masked = format!("{}…{}", &sn[..5.min(sn.len())], &sn[sn.len().saturating_sub(2)..]);
+                match block(b.activity_zones(sn, false)) {
+                    Ok(Some(z)) => {
+                        println!("{masked}: max {}, per position {}, from {}", z.max_zones, z.per_position, if z.from_station { "the station table" } else { "the cloud copy" });
+                        for l in &z.lists {
+                            let zones = l.zones.iter().map(|zone| zone.points.iter().map(|p| format!("({:.3},{:.3})", p.x, p.y)).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join("  ");
+                            println!("  {}: {}", l.key(), if zones.is_empty() { "none (the whole picture)".to_string() } else { zones });
+                        }
+                    }
+                    Ok(None) => println!("{masked}: no zones offered"),
                     Err(e) => println!("{masked}: {e}"),
                 }
             }
@@ -542,6 +563,6 @@ fn main() {
             p.stop();
             println!("registration kept in memory only: {}", creds.load().map(|t| t.len()).unwrap_or(0) > 0);
         }
-        _ => println!("commands: devices | connect <sn> [times] | live <sn> [secs] [repeat] [lens] [out] | ranges <sn> <from> <to> | playback <sn> <unixSec> [script] [out] | events <sn> <yyyy-MM-dd> | thumb <sn> [out.jpg] | evpic <sn> <id> [out.jpg] | event <sn> <id> [out] | storage <sn> | people <sn> | presets <sn> | presetpic <sn> <id> [out.jpg] | ptzsettings <sn> | settings <snâ€¦> [fresh] | signal <sn> | auth"),
+        _ => println!("commands: devices | connect <sn> [times] | live <sn> [secs] [repeat] [lens] [out] | ranges <sn> <from> <to> | playback <sn> <unixSec> [script] [out] | events <sn> <yyyy-MM-dd> | thumb <sn> [out.jpg] | evpic <sn> <id> [out.jpg] | event <sn> <id> [out] | storage <sn> | people <sn> | presets <sn> | presetpic <sn> <id> [out.jpg] | ptzsettings <sn> | settings <sn…> [fresh] | signal <sn> | zones <sn…> | auth"),
     }
 }

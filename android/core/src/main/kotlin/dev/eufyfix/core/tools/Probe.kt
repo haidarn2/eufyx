@@ -93,6 +93,42 @@ fun main(args: Array<String>) {
         "presets" -> DirectBackend(store, log = { System.err.println(it) }).use { b ->
             runBlocking { println(dev.eufyfix.core.direct.Control.presets(b, args[1]).joinToString(System.lineSeparator()) { it.toString().take(200) }) }
         }
+        // zoneresend <camera sn> [lens] [position]: a WRITE (the user's OK first): one list of activity zones sent back
+        // exactly as the HomeBase holds it (refused unless the planned write matches the table point for point), to
+        // check the frame and the answer; then the table is read again and the cloud upload given time to finish.
+        "zoneresend" -> DirectBackend(store, log = { System.err.println(it) }).use { b ->
+            runBlocking {
+                b.devices()
+                val sn = args[1]
+                val lens = args.getOrNull(2)?.toInt() ?: 0
+                val pos = args.getOrNull(3)?.toInt()
+                val z = b.activityZones(sn, fresh = true) ?: error("no zones offered")
+                check(z.fromStation) { "the station's table didn't arrive" }
+                val list = z.list(lens, pos)
+                val i = b.info(sn)
+                val held = b.stations.tables[i.stationSn]?.of(i.channel!!).orEmpty()
+                val plan = dev.eufyfix.core.direct.ZoneSpecs.plan(dev.eufyfix.core.direct.DeviceSpecs.Ctx(i.model, i.channel!!, 0, held, i.adminUserId), list)
+                check(list.zones.isNotEmpty() && plan.check!!(held)) { "the write wouldn't be the held value unchanged: not sent" }
+                println("sending ${list.key} unchanged: ${list.zones.size} zone(s)")
+                val t = System.currentTimeMillis()
+                val r = runCatching { b.setActivityZones(sn, list) }
+                println("write: ${r.exceptionOrNull()?.message ?: "confirmed"} in ${System.currentTimeMillis() - t} ms")
+                kotlinx.coroutines.delay(8_000) // the cloud upload runs in the background
+                val after = b.activityZones(sn, fresh = true)
+                println("table again: ${if (after?.list(lens, pos) == list) "the same zones" else "DIFFERENT: ${after?.list(lens, pos)}"}")
+            }
+        }
+        // zones <camera sn…>: each camera's activity zones as the backend reads them (read-only).
+        "zones" -> DirectBackend(store, log = { System.err.println(it) }).use { b ->
+            runBlocking {
+                b.devices()
+                for (sn in args.drop(1)) {
+                    val z = b.activityZones(sn)
+                    println("${sn.take(7)}…: ${if (z == null) "no zones offered" else "max ${z.maxZones}, perPosition ${z.perPosition}, fromStation ${z.fromStation}"}")
+                    z?.lists?.forEach { l -> println("  ${l.key}: ${l.zones.joinToString("  ") { zone -> zone.points.joinToString(" ") { "(%.3f,%.3f)".format(it.x, it.y) } }.ifEmpty { "none (the whole picture)" }}") }
+                }
+            }
+        }
         // fav <camera sn> <record id> <1|0> <variant>: a favourite WRITE sent one way (research; the user's OK first),
         // printing every answer for 8 s, then the row's has_lock as the HomeBase lists it. Variants: db (CMD_DATABASE
         // path, level 1, mChannel 255), l2 (1350 sealed, mChannel 255), l2ch (1350 sealed, the camera's channel),

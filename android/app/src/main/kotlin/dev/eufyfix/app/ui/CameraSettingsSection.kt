@@ -44,6 +44,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewModelScope
 import dev.eufyfix.app.AppModel
+import dev.eufyfix.core.api.ActivityZones
 import dev.eufyfix.core.api.CameraSetting
 import dev.eufyfix.core.api.CameraSettings
 import dev.eufyfix.core.api.EufyBackend
@@ -150,11 +151,17 @@ private class SettingsState(val model: AppModel, val sn: String) {
 
 private val GROUPS = listOf("Detection", "Recording", "Video", "Indicators", "Notifications")
 
-/** The settings sections for the camera page (nothing when the backend offers none for this camera). */
+/**
+ * The settings sections for the camera page (nothing when the backend offers none for this camera). The Detection
+ * section also leads to the camera's activity zones ([onZones], ZonesScreen.kt) when it has them.
+ */
 @Composable
-internal fun CameraSettingsSections(model: AppModel, sn: String, reload: Int) {
+internal fun CameraSettingsSections(model: AppModel, sn: String, reload: Int, onZones: () -> Unit) {
     val st = remember(sn) { SettingsState(model, sn) }
     LaunchedEffect(sn, reload) { st.load(fresh = reload > 0) }
+    var zones by remember(sn) { mutableStateOf<ActivityZones?>(null) }
+    // After the settings: their read brings the HomeBase's table the zones come from.
+    LaunchedEffect(sn, reload, st.data != null) { if (st.data != null) zones = runCatching { model.backend.activityZones(sn) }.getOrNull() }
     val d = st.data
     if (d == null) {
         if (st.loading) Section("Settings", Ic.settings) {
@@ -169,12 +176,22 @@ internal fun CameraSettingsSections(model: AppModel, sn: String, reload: Int) {
     for (g in GROUPS) {
         val items = d.settings.filter { it.group == g }
         val snooze = g == "Notifications" && d.canSnooze
-        if (items.isEmpty() && !snooze) continue
+        val z = zones.takeIf { g == "Detection" }
+        if (items.isEmpty() && !snooze && z == null) continue
         Section(g, Ic.settingGroupIcon(g)) {
             if (snooze) SnoozeRow(model, sn)
             items.forEachIndexed { i, s ->
                 if (i > 0 || snooze) RowDivider()
                 SettingRow(st, s)
+            }
+            if (z != null) {
+                if (items.isNotEmpty()) RowDivider()
+                LabelledRow("Activity zones", "Where motion counts", onClick = onZones, icon = IcX.zone) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(zonesSummary(z), color = C.accent, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                        Icon(Ic.right, null, tint = C.muted, modifier = Modifier.size(16.dp))
+                    }
+                }
             }
         }
     }

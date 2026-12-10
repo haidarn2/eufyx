@@ -29,15 +29,27 @@ internal object DeviceSpecs {
         data class Control(val commandType: Int, val data: Map<String, Any?>, val channel: Int) : Wire
         /** `[channel][value][account_id]` under outer command [cmd] on [channel] (signCode 8), answered under [cmd]. */
         data class Direct(val cmd: Int, val value: Int, val channel: Int) : Wire
-        /** Bare JSON `{account_id, …fields}` under outer command [cmd] on [channel]. */
-        data class Json(val cmd: Int, val fields: Map<String, Any?>, val channel: Int) : Wire
+        /**
+         * Bare JSON `{account_id, …fields}` under outer command [cmd] on [channel]; [accountKey] names the account
+         * field (1204's is `account`).
+         */
+        data class Json(val cmd: Int, val fields: Map<String, Any?>, val channel: Int, val accountKey: String = "account_id") : Wire
     }
 
-    /** What a write sends, uploads to the cloud afterwards, and changes in the held station table. */
-    class Plan(val wires: List<Wire>, val cloud: List<EufyCloud.CloudParam>, val table: Map<Int, String>)
+    /**
+     * What a write sends, uploads to the cloud afterwards, and changes in the held station table. [check] tells from a
+     * fresh table whether the write took, where the station keeps the value in another form than the one sent (zones);
+     * else the [table] values are compared as text.
+     */
+    class Plan(
+        val wires: List<Wire>,
+        val cloud: List<EufyCloud.CloudParam>,
+        val table: Map<Int, String>,
+        val check: ((Map<Int, String>) -> Boolean)? = null,
+    )
 
-    /** What a write needs to know besides the value. */
-    class Ctx(val model: String, val channel: Int, val nowSec: Long, val params: Map<Int, String> = emptyMap())
+    /** What a write needs to know besides the value ([account]: the admin user id, for a body that carries it). */
+    class Ctx(val model: String, val channel: Int, val nowSec: Long, val params: Map<Int, String> = emptyMap(), val account: String? = null)
 
     class Spec(
         val key: String,

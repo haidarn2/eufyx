@@ -365,3 +365,50 @@ pub struct DeleteOutcome {
     pub removed: Vec<String>,
     pub remaining: Vec<String>,
 }
+
+/// One corner of an activity zone: fractions 0–1 of one lens's picture (x right, y down), whatever the picture's size
+/// in pixels (Kotlin `ActivityZones.kt`; research/activity-zones.md).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ZonePoint { pub x: f64, pub y: f64 }
+
+/// One activity zone: a polygon, six corners as eufy's app makes them (four on some older cameras). Motion counts
+/// only inside a camera's zones; with none, the whole picture is watched.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Zone { pub points: Vec<ZonePoint> }
+
+/// Which lens a list of zones belongs to: the wide lens (or the only one), or the S4's PTZ lens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ZoneLens { Wide = 0, Ptz = 1 }
+
+/// One editable list: a lens, and for the PTZ lens the preset position (0-based, as [`PtzPreset::id`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ZoneList { pub lens: ZoneLens, pub position: Option<i32>, pub zones: Vec<Zone> }
+
+impl ZoneList {
+    /// "0" for the wide lens, "1:<position>" for a PTZ position: what an editor keys its drafts by.
+    pub fn key(&self) -> String {
+        match self.position { None => format!("{}", self.lens as i32), Some(p) => format!("{}:{p}", self.lens as i32) }
+    }
+}
+
+/// What a camera's activity zones are now and what the editor may make.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActivityZones {
+    /// The wide (or only) lens's list first, then the PTZ lens's positions that hold zones.
+    pub lists: Vec<ZoneList>,
+    /// Most zones in one list.
+    pub max_zones: usize,
+    /// Corners of a new zone.
+    pub sides: usize,
+    /// The S4: zones on the PTZ lens, one list per preset position.
+    pub per_position: bool,
+    /// Where the values came from: true = the HomeBase's param table, false = eufy's cloud copy.
+    pub from_station: bool,
+}
+
+impl ActivityZones {
+    /// The list for (lens, position), or an empty one.
+    pub fn list(&self, lens: ZoneLens, position: Option<i32>) -> ZoneList {
+        self.lists.iter().find(|l| l.lens == lens && l.position == position).cloned().unwrap_or(ZoneList { lens, position, zones: vec![] })
+    }
+}

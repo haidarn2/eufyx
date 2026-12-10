@@ -139,7 +139,7 @@ internal object Probes2 {
 
     /** JSON with numbers/bools kept and strings masked unless short numeric/enum-like. */
     private fun leafSafe(e: JsonElement, depth: Int = 0): String = when {
-        depth > 6 -> "…"
+        depth > (System.getenv("EUFY_DEPTH")?.toIntOrNull() ?: 6) -> "…"
         e is JsonObject -> e.entries.joinToString(",", "{", "}") { (k, v) -> "$k:${leafSafe(v, depth + 1)}" }
         e is JsonArray -> if (e.size > 12) "[${e.size}× ${leafSafe(e[0], depth + 1)}]" else e.joinToString(",", "[", "]") { leafSafe(it, depth + 1) }
         e is JsonPrimitive && e.isString -> e.content.let { c -> if (Regex("^-?[0-9.:]{0,14}$").matches(c) || Regex("^[A-Za-z_]{1,12}$").matches(c)) "\"$c\"" else "str(${c.length})" }

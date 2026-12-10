@@ -9,6 +9,7 @@ import { homePage } from "./home.js";
 import { eventsPage } from "./events.js";
 import { settingsPage, handlePushEvent } from "./settings.js";
 import { cameraPage, homeBasePage } from "./device.js";
+import { zonesPage } from "./zones.js";
 import { openPlayer, closePlayer, playerOpen } from "./player.js";
 
 const TABS = [
@@ -126,17 +127,20 @@ function showBase(r, first) {
   const [, sn] = r.parts;
   if (first === "camera" || first === "homebase") {
     if (!sn) return go("/cameras", { replace: true });
-    const key = `${first}/${sn}`;
+    // #/camera/SN/zones: the camera's activity zones.
+    const zones = first === "camera" && r.parts[2] === "zones";
+    const key = `${first}/${sn}${zones ? "/zones" : ""}`;
     if (detail?.key !== key) {
       detail?.page.destroy?.();
-      const p = first === "camera" ? cameraPage(sn) : homeBasePage(sn);
+      const p = zones ? zonesPage(sn) : first === "camera" ? cameraPage(sn) : homeBasePage(sn);
       sections.detail?.remove();
       sections.detail = h("section.page", { dataset: { page: "detail" } }, p.el);
       pagesEl.append(sections.detail);
       detail = { key, page: p };
     }
     showSection("detail", "cameras");
-    document.title = `${first === "camera" ? store.bySn.get(sn)?.name ?? "Camera" : store.bySn.get(sn)?.name ?? "HomeBase"} · eufyX`;
+    const name = store.bySn.get(sn)?.name ?? (first === "camera" ? "Camera" : "HomeBase");
+    document.title = `${zones ? "Activity zones · " : ""}${name} · eufyX`;
     return;
   }
   const key = TABS.some(([k]) => k === first) ? first : "cameras";

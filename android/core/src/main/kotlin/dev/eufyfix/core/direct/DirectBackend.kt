@@ -495,6 +495,13 @@ class DirectBackend(
 
     override suspend fun wifiSignalTest(sn: String, first: (Int) -> Unit): Int = io { DeviceSettings.signalTest(this, sn, first) }
 
+    override suspend fun activityZones(sn: String, fresh: Boolean): dev.eufyfix.core.api.ActivityZones? = io { DeviceSettings.zones(this, sn, fresh) }
+
+    override suspend fun setActivityZones(sn: String, list: dev.eufyfix.core.api.ZoneList) = io {
+        val plan = DeviceSettings.setZones(this, sn, list)
+        storeParamsInCloud(sn, "activity zones", plan.cloud)
+    }
+
     override suspend fun setProperty(sn: String, name: String, value: Any) = io {
         Control.setProperty(this, sn, name, value)
         storeInCloud(sn, name, value)

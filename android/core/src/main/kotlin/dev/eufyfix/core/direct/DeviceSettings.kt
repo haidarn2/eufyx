@@ -1,6 +1,8 @@
 package dev.eufyfix.core.direct
 
+import dev.eufyfix.core.api.ActivityZones
 import dev.eufyfix.core.api.CameraSettings
+import dev.eufyfix.core.api.ZoneList
 import dev.eufyfix.core.api.Snooze
 import dev.eufyfix.core.direct.DeviceSpecs.Ctx
 import dev.eufyfix.core.direct.DeviceSpecs.Plan
@@ -72,7 +74,7 @@ internal object DeviceSettings {
     private suspend fun ctx(b: DirectBackend, sn: String): Ctx {
         // The current params too: a write that rewrites a stored JSON (the S4's 2730) keeps the rest of it.
         val params = runCatching { params(b, sn, fresh = false).first }.getOrDefault(emptyMap())
-        return Ctx(b.info(sn).model, b.cameraChannel(sn), System.currentTimeMillis() / 1000, params)
+        return Ctx(b.info(sn).model, b.cameraChannel(sn), System.currentTimeMillis() / 1000, params, b.info(sn).adminUserId)
     }
 
     /** The result code in a station's answer frame: 4 bytes, or padded to 132 (as for 1035 / 1350 / 1700). */
@@ -114,7 +116,7 @@ internal object DeviceSettings {
                 }
                 is Wire.Direct -> answered(s, w.cmd, w.channel, 10_000) { s.sendRawLevel2(P2PWire.directBinaryBody(w.value, s.adminUserId, w.channel), w.channel, w.cmd) }
                 is Wire.Json -> {
-                    val json = jsonString(LinkedHashMap<String, Any?>().apply { put("account_id", s.adminUserId); putAll(w.fields) })
+                    val json = jsonString(LinkedHashMap<String, Any?>().apply { put(w.accountKey, s.adminUserId); putAll(w.fields) })
                     answered(s, w.cmd, w.channel, 8_000) { s.sendRawLevel2(json.toByteArray(), w.channel, w.cmd) }
                 }
             }
@@ -134,6 +136,7 @@ internal object DeviceSettings {
         if (plan.table.isEmpty()) return false
         val ch = b.info(sn).channel ?: return false
         val t = runCatching { table(b, sn, fresh = true) }.getOrNull()?.of(ch) ?: return false
+        plan.check?.let { return it(t) }
         val now = System.currentTimeMillis() / 1000
         return plan.table.all { (id, want) ->
             val got = t[id]
@@ -154,6 +157,26 @@ internal object DeviceSettings {
         val plan = DeviceSpecs.snoozePlan(c, minutes)
         run(b, sn, plan, if (minutes > 0) "snooze $minutes min" else "snooze cancelled")
         return plan to (if (minutes > 0) Snooze(c.nowSec, minutes) else null)
+    }
+
+    // ---- activity zones ([ZoneSpecs]) --------------------------------------------------------------------------
+
+    suspend fun zones(b: DirectBackend, sn: String, fresh: Boolean): ActivityZones? {
+        val i = b.info(sn)
+        if (ZoneSpecs.limits(i.model) == null || !i.attached) return null
+        val (params, fromStation) = params(b, sn, fresh)
+        return ZoneSpecs.read(i.model, params, fromStation)
+    }
+
+    suspend fun setZones(b: DirectBackend, sn: String, list: ZoneList): Plan {
+        // Read the table fresh: another app may have changed the zones, and the S4's cloud upload carries its other
+        // lens and positions as held. Those are only in the station's table (not the cloud copy), so an S4 write waits
+        // for it.
+        val fromStation = params(b, sn, fresh = true).second
+        if (ZoneSpecs.limits(b.info(sn).model)?.perPosition == true && !fromStation) throw IllegalStateException("the HomeBase's own table hasn't arrived yet, so the S4's other lens can't be kept; try again in a moment")
+        val plan = ZoneSpecs.plan(ctx(b, sn), list)
+        run(b, sn, plan, "activity zones (lens ${list.lens}${list.position?.let { ", position $it" } ?: ""}, ${list.zones.size} zones)")
+        return plan
     }
 
     // ---- Wi-Fi signal test (S4, read-only) ---------------------------------------------------------------------

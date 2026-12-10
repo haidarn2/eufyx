@@ -21,8 +21,12 @@ import javax.crypto.spec.GCMParameterSpec
 class KeystoreSessionStore(context: Context, private val name: String = "session.bin") : SessionStore {
     private val file = File(context.filesDir, name)
     private val import = File(context.filesDir, "session.import.json")
-    /** The import hook is for testing: a release build ignores the file. */
-    private val importAllowed = context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
+    /**
+     * The import hook is for testing: a release build ignores the file, and only the session's own store takes or
+     * clears it (the remote-keys and push stores are made first; the push store is cleared at start while
+     * notifications are off, which took the file with it).
+     */
+    private val importAllowed = name == "session.bin" && context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
 
     private fun key(): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
@@ -73,7 +77,7 @@ class KeystoreSessionStore(context: Context, private val name: String = "session
     @Synchronized
     override fun clear() {
         file.delete()
-        import.delete()
+        if (name == "session.bin") import.delete()
     }
 
     private companion object {

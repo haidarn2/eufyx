@@ -97,6 +97,7 @@ const I = {
   target: { p: ["M12 5a7 7 0 1 0 0 14a7 7 0 1 0 0 -14z", "M12 9.8a2.2 2.2 0 1 0 0 4.4a2.2 2.2 0 1 0 0 -4.4z", "M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3"] },
   bookmark: { p: ["M6.5 4h11v16l-5.5-4-5.5 4z"] },
   trash: { p: ["M5 7h14M10 7V5h4v2M7 7l1 13h8l1-13"] },
+  zones: { p: ["M12 3.5l7.4 4.25v8.5L12 20.5l-7.4-4.25v-8.5z", "M12 12h.01"] },
   logout: { p: ["M10 4H6.5A2.5 2.5 0 0 0 4 6.5v11A2.5 2.5 0 0 0 6.5 20H10", "M15 16l4-4-4-4M19 12H9"] },
   more: { p: ["M12 5.2h.01M12 12h.01M12 18.8h.01"], sw: 3.2 },
   stats: { p: ["M4 19.5h16", "M7 16v-4M11 16V8M15 16v-6M19 16V5"] },
@@ -167,9 +168,11 @@ export function devicePic(model) {
   return m ? `/img/devices/${m}.png` : null;
 }
 
-/** The house mark beside the wordmark. */
+/** The app's mark beside the wordmark: two crossed strokes, the front one white and the back one pale blue. */
+const MARK_SVG =
+  '<svg viewBox="0 0 48 48" fill="none" stroke-width="7" stroke-linecap="round"><path d="M36 12L12 36" stroke="#c7dbff"/><path d="M12 12l24 24" stroke="#fff"/></svg>';
 export function brandMark() {
-  return h("span.brand-mark", { "aria-hidden": "true", html: icon("home") });
+  return h("span.brand-mark", { "aria-hidden": "true", html: MARK_SVG });
 }
 /** "eufyX": the capital X in the accent colour. */
 export function wordmark() {
@@ -184,10 +187,11 @@ export const typesOf = (e) => (e.types?.length ? e.types : ["motion"]);
 
 // ---- API -----------------------------------------------------------------------------------------------
 
-export async function api(path, body) {
+/** GET `path`, or send `body` as JSON (POST, or `method`); the answer's JSON, or an Error with the server's message. */
+export async function api(path, body, method = "POST") {
   const res = await fetch(
     path,
-    body === undefined ? {} : { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) },
+    body === undefined ? {} : { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body) },
   );
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw Object.assign(new Error(data.error || `${res.status} ${res.statusText}`), { name: data.name || "Error", status: res.status });

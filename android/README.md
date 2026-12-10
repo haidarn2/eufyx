@@ -41,6 +41,9 @@ notification registration and settings), so it is left as is for now.
   re-encoding).
 - **Camera page**: state, connection, hardware, firmware (with a "Firmware update" row when one is pending), rename,
   and settings (Detection, Recording, Video, Indicators, Notifications, snooze; the S4's Wi-Fi signal test).
+- **Activity zones** (`ui/ZonesScreen.kt`, from the Detection section): the zones drawn over the latest event
+  picture (the S4's wide lens) or a preset's picture (each S4 preset position has its own zones); add, move, reshape
+  and delete them, kept as a draft per lens or position until Save.
 - **HomeBase page** (read-only): cloud record and params, storage, the live link, its devices, firmware update.
 - **Locks** (T8506): card and page with Lock, Unlock (press and hold, then confirm) and auto-lock.
 - **People**: the HomeBase's face roster (read-only); tap a person to see their events.
@@ -60,8 +63,8 @@ notification registration and settings), so it is left as is for now.
 
 ## Install
 
-Download `eufyx-0.4.0-android.apk` from the
-[v0.4.0 release](https://github.com/haidarn2/eufyx/releases/tag/v0.4.0) and open it on the phone (allow installs
+Download `eufyx-0.5.0-android.apk` from the
+[v0.5.0 release](https://github.com/haidarn2/eufyx/releases/tag/v0.5.0) and open it on the phone (allow installs
 from that source when Android asks). Android 10 (API 29) or newer. Notifications need Google Play services.
 
 After that the app updates itself: when it starts (at most twice a day) it looks for a new release on GitHub, and an
@@ -190,12 +193,12 @@ written is found by its file and followed until it ends (`EventPlayback.openUnde
   all-zero answer from the HomeBase and changes nothing; each try stalled its event list for about a minute, and
   during the tries the S4's 24/7 recording stopped for 20 minutes. So the star, the Favourites filter and the menu
   row are hidden (`EventActions.FAVOURITES = false`); the code stays for when it's solved.
-- **Still marked untested in `core/PROTOCOL.md`:** night vision and settings writes (including snooze and the cloud
-  upload), event delete, the cruise and default-angle commands (from eufy's plugins), and the password sign-in.
-- **App in Direct mode on the emulator:** the cloud part works. P2P is blocked because the HomeBase answers
-  from a different port than the one we sent to, and Windows Firewall has no inbound rule for the emulator
-  (qemu). A phone on the same Wi-Fi isn't affected. Otherwise allow the emulator's
-  `qemu-system-x86_64.exe` through the firewall to test Direct mode in the emulator.
+- **Still marked untested in `core/PROTOCOL.md`:** night vision and settings writes (including snooze, activity
+  zones and the cloud upload), event delete, the cruise and default-angle commands (from eufy's plugins), and the password sign-in.
+- **App in Direct mode on the emulator:** the cloud part works. P2P was blocked at one time because the HomeBase
+  answers from a different port than the one we sent to, and Windows Firewall had no inbound rule for the emulator
+  (qemu); on 2026-12-10 it connected (pictures, the HomeBase's table). If it doesn't, allow the emulator's
+  `qemu-system-x86_64.exe` through the firewall. A phone on the same Wi-Fi isn't affected.
 - **Other models (supported, untested):** the property tables cover ~60 more eufy models, generated from the SDK
   (see `core/PROTOCOL.md`, Properties): HomeBase / HomeBase E / HomeBase 2 / HomeBase Mini / HomeBase Professional S1;
   eufyCam, E, 2, 2C, 2 Pro, 2C Pro, E40, 3C, S3 Pro, C31, E52; SoloCam E20, E40, L20, L40, S40, C20, E30, E42,
@@ -213,6 +216,8 @@ written is found by its file and followed until it ends (`EventPlayback.openUnde
 ## Testing on the emulator
 
 - Helper scripts aren't committed; UI automation used `adb shell uiautomator dump` + `input tap`.
+- Signing in: copy the PC's session in (see "Signing in and connecting"; debug builds only). Since 2026-12-10 the
+  import file is taken only by the session's own store; before, the push store's clear at start deleted it.
 - Verified earlier (through the since-removed eufyx server backend): home (pictures, Offline vs Off, Wi-Fi,
   battery, wired), S4 live (both / wide / PTZ crop), playback autoplay from midnight, seeking from event chips,
   event clips (T8160, 3840×2160 HEVC), fullscreen landscape with overlay controls, release build.

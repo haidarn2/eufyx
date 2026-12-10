@@ -76,6 +76,14 @@ reading the cloud reports, rename, and the camera's settings grouped as Detectio
 Notifications. A change is sent to the HomeBase and waits for its confirmation. Also the notification snooze and,
 on the S4, a Wi-Fi signal test.
 
+**Activity zones.** From the camera page's Detection group (`app/src/zones.rs`): the parts of the picture where
+motion counts, drawn over the latest event picture (the S4's wide lens: the top half of its stacked picture) or, for
+the S4's PTZ lens, over each preset position's picture (its bottom half); each position has its own zones. Click a
+zone to select it, drag a corner or the whole zone, add (a hexagon in the middle) or delete; at most 4 zones a list
+on the S4, 2 on the other cameras. Unsaved edits are kept per lens and position (marked with a dot) until Save or
+Undo changes. Save sends only the list on screen, waits for the HomeBase, then redraws from what it holds. On the
+hardware only resending unchanged lists has been tried (through the Android core; research/activity-zones.md §9).
+
 **HomeBase page.** Read-only: the cloud record and params, storage (asked over P2P), the live link (polled each
 second) and the devices on it.
 
@@ -123,8 +131,8 @@ was uploaded after this one was written, so a build made here is never "updated"
 
 ## Install and run
 
-Download `eufyx-0.4.0-windows-x64.zip` from the
-[v0.4.0 release](https://github.com/haidarn2/eufyx/releases/tag/v0.4.0), unzip it anywhere and run `eufyx.exe`.
+Download `eufyx-0.5.0-windows-x64.zip` from the
+[v0.5.0 release](https://github.com/haidarn2/eufyx/releases/tag/v0.5.0), unzip it anywhere and run `eufyx.exe`.
 Sign in with your eufy account (email, password, country; then a captcha or an emailed code if eufy asks). If
 SmartScreen warns about an unrecognised app, choose More info → Run anyway.
 
@@ -183,7 +191,7 @@ Environment variables for testing without touching the desktop. None of them is 
 | Variable | Effect |
 | --- | --- |
 | `EUFYX_START` | Opens a screen once the cameras are known: `grid`, `live:<serial>`, `camera:<serial>`, `lock:<serial>`, `people` or `events`. |
-| `EUFYX_SELFTEST` | Player self-tests once live plays: `capture` (a snapshot, then a 6 s recording; local files only), `ptzmore` (opens the PTZ pad and its "more" panel; reads only), `lens` (the S4's lenses in turn, 8 s each), `presets` (opens the PTZ pad at once; the log times its pictures), `download` (downloads the newest event's clip once the events are listed), `seek` (16 jumps around today's 24/7, some 0.6 s after another; reads only), `update` (checks for a new release at once and installs it: this exe is replaced and restarted). |
+| `EUFYX_SELFTEST` | Player self-tests once live plays: `capture` (a snapshot, then a 6 s recording; local files only), `ptzmore` (opens the PTZ pad and its "more" panel; reads only), `lens` (the S4's lenses in turn, 8 s each), `presets` (opens the PTZ pad at once; the log times its pictures), `download` (downloads the newest event's clip once the events are listed), `seek` (16 jumps around today's 24/7, some 0.6 s after another; reads only), `update` (checks for a new release at once and installs it: this exe is replaced and restarted). `zones` opens the S4's (else the first camera's) activity zone editor once the cameras are known, selects a zone, adds a draft zone in memory 5 s later, then shows the PTZ lens's first position; it never saves. |
 | `EUFYX_LOG=1` | Writes the log to `%LOCALAPPDATA%\eufyX\log.txt`. |
 | `EUFYX_SAVE_DIR=<dir>` | Saves snapshots and videos into that one folder instead of Pictures / Videos. |
 | `EUFYX_IMPORT_SESSION=<path>` | When no session is stored, takes in a plain session file (the web server's `.eufy-session.json`) once. The file is only read. |

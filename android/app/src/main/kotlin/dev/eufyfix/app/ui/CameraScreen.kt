@@ -153,7 +153,7 @@ fun CameraScreen(model: AppModel, sn: String, onClose: () -> Unit, onOpen: (Stri
                 }
 
                 // Detection · Recording · Indicators · Notifications (+ snooze) and the S4's signal test: changeable.
-                DisableSelection { CameraSettingsSections(model, sn, reload) }
+                DisableSelection { CameraSettingsSections(model, sn, reload, onZones = { onOpen("zones") }) }
 
                 if (facts.hardware.isNotEmpty()) Section("Hardware and firmware", Ic.chip) { Rows(facts.hardware) }
                 if (facts.readings.isNotEmpty()) Section("Readings and settings", Ic.stats) { Rows(facts.readings) }

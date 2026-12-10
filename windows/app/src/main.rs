@@ -51,6 +51,7 @@ mod video;
 mod window_style;
 mod wheel;
 mod widgets;
+mod zones;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

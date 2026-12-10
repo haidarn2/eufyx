@@ -27,6 +27,8 @@ private sealed interface Screen {
     data class HomeBase(val sn: String) : Screen
     /** A camera's page: everything known about it, and renaming it. */
     data class Camera(val sn: String) : Screen
+    /** A camera's activity zones (ui/ZonesScreen.kt), opened from its page. */
+    data class Zones(val sn: String) : Screen
     /** Live from several cameras at once (ui/GridScreen.kt). */
     data object Grid : Screen
     /** A smart lock: state, lock / unlock, auto-lock (ui/LockScreen.kt). */
@@ -188,6 +190,8 @@ class MainActivity : ComponentActivity() {
                             onOpenCamera = { cam, t -> screen = Screen.Player(cam, t, null, back = s) },
                         )
                     }
+                    // Back to the camera's page (its saved state, scroll included, is kept while the editor is open).
+                    is Screen.Zones -> dev.eufyfix.app.ui.ZonesScreen(model, s.sn, onClose = { screen = Screen.Camera(s.sn) })
                     is Screen.Lock -> dev.eufyfix.app.ui.LockScreen(model, s.sn, onClose = { screen = Screen.Home })
                     Screen.People -> dev.eufyfix.app.ui.PeopleScreen(
                         model, onClose = { screen = Screen.Home; tab = "events" },
@@ -211,6 +215,7 @@ class MainActivity : ComponentActivity() {
                             onOpen = { t ->
                                 when (t) {
                                     "homebase" -> s.sn.let { cam -> model.home.value.cameras.firstOrNull { it.sn == cam }?.stationSn }?.let { screen = Screen.HomeBase(it) }
+                                    "zones" -> screen = Screen.Zones(s.sn)
                                     "events" -> {
                                         model.eventsCamera = s.sn
                                         model.loadEvents(dev.eufyfix.core.api.HomeTime.today())

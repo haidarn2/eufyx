@@ -264,6 +264,18 @@ Kotlin file it ports. Where they differ (push), it's said below.
   `[channel][value][account_id]` body under that command id (as 1035). Each waits for the station's result code
   (4 bytes or padded 132); no answer counts only if a fresh table shows the value. Then the plugin's `update`
   param is uploaded (storeSettingsInCloud). Reads **HW**; writes **untested**.
+- Activity zones (ZoneSpecs.kt, research/activity-zones.md): points 0–1000 of one lens's picture, hexagons as
+  eufy's editor makes them, at most 4 per list on the S4 and 2 on the T8160 / T8600. S4: wide lens 1350/6476
+  `{list:[{sensor_id:0, activezone:{polygens:[{points:[{x,y}…]}]}}]}`, PTZ lens 1350/6487 `{list:[{sensor_id:1,
+  posZoneList:[{index: preset slot, activezone}]}]}` (only the edited position; the HomeBase keeps the others);
+  both read from the station table's `db_bypass_str` (not in the cloud copy); the cloud upload is both lenses'
+  whole values. T8160 / T8600: bare JSON under outer command 1204 with the plugin's own `account` field (no
+  `account_id`): `{account, DetSensitivity:0, MoveDetStatus, Normalized:0, zonecount, polygens, points:[the
+  four-cornered polygons as rectangles]}`; the station keeps `{Normalized:1, polygens}`, so a missing answer is
+  checked against the table by points (`Plan.check`), not as text. eufy rounds with `round(f×1000+0.5)`, which
+  moves points by one per save; ours rounds plainly (0–1000: the T8600's list holds 0). Reads **HW** (all seven
+  cameras); writes **HW** for 6476 and 1204 sent back unchanged (answered at once, table and cloud copy hold them);
+  6487 and real edits untested.
 - Wi-Fi signal test (S4): bare 1405 on the camera channel → `1351 {cmd:1405, payload:{value}}` at once and again
   ~11 s later (the measurement). **HW**.
 - `snapshot()` returns null: the SDK makes one by decoding a live keyframe with ffmpeg, which a pure JVM module

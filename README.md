@@ -18,24 +18,24 @@ sign-in, the device list, keys and push notifications, and to find the HomeBase 
 Common to all three: a home screen of camera cards with each camera's latest event picture; one player where
 today's right end of the timeline is live and everything left of it is the recordings; the S4's lenses (wide, PTZ,
 both, picture-in-picture) chosen at the stream; PTZ presets, zoom, tracking, linkage and calibration; an events
-feed across days with a download button per clip; and a check for new releases.
+feed across days with a download button per clip; activity zones drawn on the camera's picture; and a check for new
+releases.
 
 ## Downloads
 
 From [GitHub Releases](https://github.com/haidarn2/eufyx/releases), release
-[`v0.4.0`](https://github.com/haidarn2/eufyx/releases/tag/v0.4.0):
+[`v0.5.0`](https://github.com/haidarn2/eufyx/releases/tag/v0.5.0):
 
 | File | For |
 | --- | --- |
-| `eufyx-0.4.0-android.apk` | Android 10 or newer |
-| `eufyx-0.4.0-windows-x64.zip` | Windows 10 / 11, 64-bit |
-| `eufyx-0.4.0-windows-x64.exe` | The same Windows exe on its own (what the Windows app's updater downloads) |
-| `eufyx-0.4.0-web.zip` | The web app (needs Node; see below) |
+| `eufyx-0.5.0-android.apk` | Android 10 or newer |
+| `eufyx-0.5.0-windows-x64.zip` | Windows 10 / 11, 64-bit |
+| `eufyx-0.5.0-windows-x64.exe` | The same Windows exe on its own (what the Windows app's updater downloads) |
+| `eufyx-0.5.0-web.zip` | The web app (needs Node; see below) |
 | `SHA256SUMS.txt` | Each file's SHA-256 (the apps' updaters check against it) |
 
-0.4.0 reworks moving tiles in the live grid (the card stays live, the grid shows where everything will go, an S4
-is always two tiles), shows the S4's PTZ lens in event pictures, puts the version and an Update button at the top,
-and fixes a crash on Android when a face is tapped in the events list. Event favourites stay hidden: the HomeBase doesn't take eufy's favourite command
+0.5.0 adds activity zones in all three apps (draw where each camera looks for motion, per lens and, on the S4's
+PTZ lens, per preset) and a new logo. Event favourites stay hidden: the HomeBase doesn't take eufy's favourite command
 yet (it answers, changes nothing and stalls its event list).
 
 **Updates.** Each app shows its version at the top, beside the name. The Android and Windows apps look for a new

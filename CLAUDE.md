@@ -21,23 +21,28 @@ All three talk to the HomeBase directly over eufy's P2P protocol (UDP). eufy's c
 list, keys and push. Android and Windows also connect away from home (lookup servers, hole punching, relay).
 
 Branding: **eufyX** in the UI (capital X), `eufyx` for the repo and files. Android's applicationId and packages stay
-`dev.eufyfix.*` so the installed app keeps its sign-in.
+`dev.eufyfix.*` so the installed app keeps its sign-in. The mark (since 0.5.0) is two crossed round-capped strokes, the
+front one white and the back one `#c7dbff`, on a rounded square in the accent `#4f8cff`: strokes from 34% to 66% of the
+tile, 9.4% thick, corner radius 23%. It is drawn in each app (`brandMark` in `public/util.js`, `BrandMark` in
+`Wordmark.kt`, `brand_mark` in `widgets.rs`) and kept in `public/icon.svg`, Android's `ic_launcher_*` /
+`ic_stat_eufy` and `windows/app/assets/eufyx.ico`: change them together.
 
 ## Layout
 
 ```
 server.mjs              web server: HTTP API, WebSockets (live fMP4, 24/7 playback, events, under-way recordings)
 lib/                    web server modules: playback.mjs (event clips → MP4 via ffmpeg), continuous.mjs (24/7),
-                        underway.mjs (recordings still being written), geo.mjs (country from IP), mp4 helpers, lens.mjs
+                        underway.mjs (recordings still being written), geo.mjs (country from IP), mp4 helpers, lens.mjs,
+                        zones.mjs (activity zones), station-table.mjs (the HomeBase's param table)
 public/                 browser UI: app.js/router.js (hash routes), player.js (player, event rows, PTZ panel),
                         media.js (WebCodecs + MSE players), timeline.js (canvas), events.js, home.js, device.js,
-                        settings.js, signin.js, state.js, util.js (h(), icons, toast), style.css
+                        settings.js, signin.js, state.js, zones.js (zone editor), util.js (h(), icons, toast), style.css
 android/api             the backend contract (interfaces + models), shared by core and app
 android/core            the native protocol core (cloud + P2P), pure Kotlin/JVM, runnable from the PC; PROTOCOL.md
 android/app             Compose UI (ui/), media (decoder, pacer, recorder, MediaSaver, ClipDownloads), push/
 windows/core            eufy-core: the protocol core, a Rust port of android/core; bin eufy-probe for the PC
 windows/media           eufy-media: decoding (Media Foundation / D3D11), presentation, WASAPI sound, MP4 recorder
-windows/app             eufyx: the app (one file per screen/feature: player_ui, grid, events, downloads, ptz_more, updates, …)
+windows/app             eufyx: the app (one file per screen/feature: player_ui, grid, events, downloads, ptz_more, updates, zones, …)
 research/               measurements: eufy app features, HomeBase capabilities, probe results
 tools/                  diagnostic scripts for the web server (tools/README.md)
 reference/eufy-plugins/ eufy's device plugin scripts, local only and git-ignored (eufy's code: never commit)
@@ -93,7 +98,7 @@ cargo run --release -p eufy-core --bin eufy-probe -- devices   # core against th
 The user usually has `target/release/eufyx.exe` running, which locks it, and only one copy may run (a second
 launch just shows the first). Build into a scratch target dir (`CARGO_TARGET_DIR=…`), then stop the running app,
 copy the exe over, and start it again. Test hooks (env vars, see `windows/README.md`): `EUFYX_START` (open a
-screen), `EUFYX_SELFTEST` (`capture`, `ptzmore`, `lens`, `presets`, `download`, `seek`, `update`), `EUFYX_LOG=1`
+screen), `EUFYX_SELFTEST` (`capture`, `ptzmore`, `lens`, `presets`, `download`, `seek`, `update`, `zones`), `EUFYX_LOG=1`
 (`%LOCALAPPDATA%\eufyX\log.txt`), `EUFYX_SAVE_DIR`, `EUFYX_IMPORT_SESSION`, `EUFYX_FPS_LOG` / `EUFYX_FPS_TEST`.
 For a signed-out run, point `APPDATA` / `LOCALAPPDATA` at a throwaway folder for that process.
 
@@ -174,6 +179,7 @@ web (headless Chrome and Edge here can't decode H.265).
 | Calibrate | 1350 sub 6251 `{res:0}`, done when the notify's `error_info` is -503 |
 | Preset picture | 1700 / 6097 `{value}`, answered by a notify `{data: base64 JPEG, index}` (URL-safe alphabet: `_9j_4AAQ…`) |
 | HomeBase storage | envelope 1307 `{cmd: 11001, version: 0, mChannel: 255}` (read) |
+| Activity zones | S4: 1350 / 6476 (wide) and 6487 (PTZ, per preset slot), only in the station table's `db_bypass_str`; T8160 / T8600: bare JSON 1204 with its own `account` field. Points 0–1000 of the lens (research/activity-zones.md) |
 
 - 24/7 is saved in ~5-minute files on the 5-minute marks. The open file can't be played, so the last 0–5 minutes
   ("still being saved") aren't playable; 6001 there is accepted but sends nothing. Ranges have real holes.
@@ -211,8 +217,10 @@ web (headless Chrome and Edge here can't decode H.265).
   So 0.2.0 hides favourites (`EventActions.FAVOURITES`, `event_edit::FAVOURITES`; the web never had them). Next idea:
   capture what eufy's own app sends. Probe: `:core:run --args="fav <sn> <record id> <1|0> <variant>"`. Don't retry
   without the user's OK.
-- Untested on the hardware: settings writes, event delete, cruise and default-angle PTZ commands,
-  password sign-in in the native cores (see `android/core/PROTOCOL.md`). The 0.3.0 speed changes (LAN lookup turns,
+- Untested on the hardware: settings writes (activity zones: only resending unchanged 6476 / 1204 checked, see
+  research/activity-zones.md §9),
+  event delete, cruise and default-angle PTZ commands, password sign-in in the native cores (see
+  `android/core/PROTOCOL.md`). The 0.3.0 speed changes (LAN lookup turns,
   a stacked first S4 picture shown, one play for a held 24/7 open) are reasoned from logs and unit-tested only:
   check a grid open and a player open with `EUFYX_LOG=1` (no "looking again" or "no answer to P2P_RDY" lines).
 - Other models: the native cores' property tables (`ParamTables.kt` / `param_tables.rs`, generated by

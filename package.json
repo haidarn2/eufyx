@@ -1,12 +1,12 @@
 {
   "name": "eufy-fix",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
   "description": "A self-hosted web app for eufy cameras, built on @mega-yfue/eufy-sdk",
   "type": "module",
   "scripts": {
     "start": "node --env-file-if-exists=.env server.mjs",
-    "check": "node --check server.mjs && node --check lib/mp4-codecs.mjs && node --check lib/fmp4-video-only.mjs && node --check lib/playback.mjs && node --check lib/continuous.mjs && node --check lib/underway.mjs && node --check lib/geo.mjs && node --check lib/updates.mjs && node --check lib/lens.mjs && node --check public/app.js && node --check public/router.js && node --check public/util.js && node --check public/state.js && node --check public/media.js && node --check public/timeline.js && node --check public/player.js && node --check public/home.js && node --check public/events.js && node --check public/device.js && node --check public/settings.js && node --check public/signin.js"
+    "check": "node --check server.mjs && node --check lib/mp4-codecs.mjs && node --check lib/fmp4-video-only.mjs && node --check lib/playback.mjs && node --check lib/continuous.mjs && node --check lib/underway.mjs && node --check lib/geo.mjs && node --check lib/updates.mjs && node --check lib/lens.mjs && node --check lib/zones.mjs && node --check lib/station-table.mjs && node --check public/app.js && node --check public/router.js && node --check public/util.js && node --check public/state.js && node --check public/media.js && node --check public/timeline.js && node --check public/player.js && node --check public/home.js && node --check public/events.js && node --check public/device.js && node --check public/zones.js && node --check public/settings.js && node --check public/signin.js"
   },
   "dependencies": {
     "@mega-yfue/eufy-sdk": "0.6.0",

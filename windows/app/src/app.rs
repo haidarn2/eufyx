@@ -1,6 +1,6 @@
 //! Navigation (Android's MainActivity + MainTabs): sign-in until signed in; then the tabs (Cameras, Events,
 //! Settings: a rail down the side when the window is wide, a floating bar at the foot when narrow), the player,
-//! a HomeBase's page and a camera's page. Esc goes back.
+//! a HomeBase's page, a camera's page and its activity zone editor. Esc goes back.
 
 use std::sync::Arc;
 
@@ -44,6 +44,8 @@ pub enum Screen {
     People,
     /// Settings → Notifications.
     Notifications,
+    /// A camera's activity zone editor (from its page).
+    Zones(String),
 }
 
 /// What a page asks the navigation to do.
@@ -61,6 +63,8 @@ pub enum Nav {
     People,
     /// The Events tab showing one person's events: (person id, label, when their face pictures were taken).
     PersonEvents(String, String, Vec<String>),
+    /// A camera's activity zone editor.
+    Zones(String),
 }
 
 pub struct Media {
@@ -80,6 +84,7 @@ pub struct App {
     camera: Option<crate::camera::CameraUi>,
     lock: Option<crate::lock_page::LockUi>,
     people: Option<crate::people::PeopleUi>,
+    zones: Option<crate::zones::ZonesUi>,
     edits: crate::event_edit::EventEdits,
     downloads: crate::downloads::Downloads,
     updates: crate::updates::Updater,
@@ -88,7 +93,7 @@ pub struct App {
     /// A notification's click waiting for the sign-in and the device list.
     pending_link: Option<String>,
     /// Tests: `EUFYX_START` = "grid" | "live:<serial>" | "camera:<serial>" | "lock:<serial>" | "people" | "events" opens
-    /// that once the cameras are known.
+    /// that once the cameras are known; `EUFYX_SELFTEST=zones` opens the S4's (else the first camera's) zone editor.
     start: Option<String>,
 }
 
@@ -104,10 +109,11 @@ impl App {
     pub fn new(ctx: &egui::Context, media: Media) -> App {
         let model = Model::new(ctx);
         let signin = crate::signin::SignIn::new(&model);
-        let start = std::env::var("EUFYX_START").ok().filter(|s| !s.is_empty());
+        let start = std::env::var("EUFYX_START").ok().filter(|s| !s.is_empty())
+            .or_else(|| (std::env::var("EUFYX_SELFTEST").as_deref() == Ok("zones")).then(|| "zones".to_string()));
         let edits = crate::event_edit::EventEdits::new(ctx);
         let alerts = crate::notify::Alerts::new(ctx, model.log_fn());
-        App { model, screen: Screen::Home, tab: Tab::Cameras, media, signin, events: crate::events::EventsUi::default(), homebase: None, camera: None, lock: None, people: None, edits, downloads: Default::default(), updates: Default::default(), alerts, pending_link: None, start }
+        App { model, screen: Screen::Home, tab: Tab::Cameras, media, signin, events: crate::events::EventsUi::default(), homebase: None, camera: None, lock: None, people: None, zones: None, edits, downloads: Default::default(), updates: Default::default(), alerts, pending_link: None, start }
     }
 
     pub fn in_player(&self) -> bool { matches!(self.screen, Screen::Player(..)) }
@@ -201,6 +207,13 @@ impl App {
                         Back::Home
                     }
                     Screen::Notifications => Back::Home,
+                    Screen::Zones(sn) => {
+                        self.zones = None;
+                        if let Some(c) = &mut self.camera {
+                            c.zones_closed();
+                        }
+                        Back::Camera(sn)
+                    }
                     Screen::Home => {
                         if self.tab != Tab::Cameras {
                             self.tab = Tab::Cameras;
@@ -264,6 +277,10 @@ impl App {
                 self.lock = None;
                 self.screen = Screen::Lock(sn);
             }
+            Nav::Zones(sn) => {
+                self.zones = None;
+                self.screen = Screen::Zones(sn);
+            }
             Nav::People => {
                 self.people = None;
                 self.screen = Screen::People;
@@ -298,7 +315,7 @@ impl App {
                         Screen::Grid(mut g) => g.close(&mut self.model),
                         _ => {}
                     }
-                    (self.homebase, self.camera, self.lock, self.people) = (None, None, None, None);
+                    (self.homebase, self.camera, self.lock, self.people, self.zones) = (None, None, None, None, None);
                 }
                 self.signin.show(root, &mut self.model, &st);
                 return;
@@ -318,6 +335,11 @@ impl App {
                 self.go(Nav::People);
             } else if s == "events" {
                 self.select_tab(Tab::Events);
+            } else if s == "zones" {
+                let cams = &self.model.home.cameras;
+                if let Some(sn) = cams.iter().find(|d| d.dual_lens()).or(cams.first()).map(|d| d.sn.clone()) {
+                    self.go(Nav::Zones(sn));
+                }
             }
         }
         if signed_in && !self.model.home.cameras.is_empty() {
@@ -385,6 +407,14 @@ impl App {
             }
             Screen::Notifications => {
                 nav = crate::notify_page::show(root, &mut self.model, &self.alerts);
+                if esc && nav.is_none() {
+                    nav = Some(Nav::Back);
+                }
+            }
+            Screen::Zones(sn) => {
+                let sn = sn.clone();
+                let z = self.zones.get_or_insert_with(|| crate::zones::ZonesUi::new(&self.model, &sn));
+                nav = z.show(root, &mut self.model, f5);
                 if esc && nav.is_none() {
                     nav = Some(Nav::Back);
                 }

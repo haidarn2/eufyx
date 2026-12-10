@@ -1,6 +1,6 @@
 //! A camera's page (Android's CameraScreen.kt): the picture, its state, how it's connected, hardware and firmware,
-//! every reading the cloud reports, renaming it, and its settings, notification snooze and (S4) Wi-Fi signal test
-//! ([`crate::settings_device`]). Changes are only ever made on the user's click.
+//! every reading the cloud reports, renaming it, and its settings, activity zones row, notification snooze and (S4) Wi-Fi
+//! signal test ([`crate::settings_device`]). Changes are only ever made on the user's click.
 
 use std::time::{Duration, Instant};
 
@@ -125,6 +125,9 @@ impl CameraUi {
 
     pub fn consumed_escape(&self) -> bool { self.escape_used }
 
+    /// Back from the zone editor: its row reads the zones again (a save there changed the held table).
+    pub fn zones_closed(&mut self) { self.settings.reload_zones(); }
+
     fn load(&mut self, m: &Model, fresh: bool) {
         let (b, tx, sn) = (m.backend.clone(), self.tx.clone(), self.sn.clone());
         rt::spawn(async move {
@@ -198,8 +201,11 @@ impl CameraUi {
                     }
                 }
             });
-            // Detection · Recording · Indicators · Notifications (+ snooze) and the S4's signal test: changeable.
-            self.settings.show(ui, m);
+            // Detection (+ activity zones) · Recording · Indicators · Notifications (+ snooze) and the S4's signal test:
+            // changeable.
+            if self.settings.show(ui, m) {
+                nav = Some(Nav::Zones(self.sn.clone()));
+            }
             if !f.hardware.is_empty() {
                 section_icon(ui, Some(Icon::Chip), "Hardware and firmware", |ui| fact_rows(ui, &f.hardware, true, None));
             }

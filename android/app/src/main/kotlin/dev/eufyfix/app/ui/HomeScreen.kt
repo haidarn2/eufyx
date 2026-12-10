@@ -330,10 +330,7 @@ private fun shortScreen(): Boolean = androidx.compose.ui.platform.LocalConfigura
 @Composable
 private fun TopBar(onRefresh: () -> Unit) {
     Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-        Box(
-            Modifier.size(30.dp).clip(RoundedCornerShape(9.dp)).background(Brush.linearGradient(listOf(Color(0xFF5B9BFF), Color(0xFF3A6FE0)))),
-            contentAlignment = Alignment.Center,
-        ) { Icon(Ic.home, null, tint = Color.White, modifier = Modifier.size(18.dp)) }
+        BrandMark(30.dp)
         Spacer(Modifier.width(10.dp))
         Text(Wordmark, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = C.text)
         VersionAndUpdate()

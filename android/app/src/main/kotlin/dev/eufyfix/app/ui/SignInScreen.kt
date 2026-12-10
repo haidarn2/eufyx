@@ -65,7 +65,6 @@ import androidx.compose.ui.autofill.ContentType
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -454,14 +453,11 @@ private fun CodeStep(
 // ---------------------------------------------------------------------------------------------------------------
 // Pieces
 
-/** The app mark from the home screen's top bar (gradient rounded square, home icon), larger. */
+/** The app mark from the home screen's top bar, larger, with the name under it. */
 @Composable
 private fun Brand(center: Boolean, subtitle: String?) {
     Column(horizontalAlignment = if (center) Alignment.CenterHorizontally else Alignment.Start) {
-        Box(
-            Modifier.size(60.dp).clip(RoundedCornerShape(18.dp)).background(Brush.linearGradient(listOf(Color(0xFF5B9BFF), Color(0xFF3A6FE0)))),
-            contentAlignment = Alignment.Center,
-        ) { Icon(Ic.home, null, tint = Color.White, modifier = Modifier.size(34.dp)) }
+        BrandMark(60.dp)
         Spacer(Modifier.height(14.dp))
         Text(Wordmark, color = C.text, fontSize = 26.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.3).sp, modifier = Modifier.semantics { heading() })
         if (subtitle != null) {

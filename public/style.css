@@ -164,10 +164,10 @@ button.route-badge:hover { filter: brightness(1.2); }
 }
 .brand { display: inline-flex; align-items: center; gap: 10px; padding: 4px 6px 4px 2px; border-radius: 10px; }
 .brand-mark {
-  width: 30px; height: 30px; border-radius: 9px; display: grid; place-items: center; color: #fff; flex: none;
-  background: linear-gradient(140deg, #5b9bff, #3a6fe0); box-shadow: 0 2px 10px rgb(79 140 255 / 0.32), inset 0 1px 0 rgb(255 255 255 / 0.22);
+  width: 30px; height: 30px; border-radius: 7px; display: grid; place-items: center; flex: none;
+  background: var(--accent); box-shadow: 0 2px 10px rgb(79 140 255 / 0.32);
 }
-.brand-mark svg.ic { width: 18px; height: 18px; stroke-width: 2.3; }
+.brand-mark svg { width: 64%; height: 64%; }
 .wordmark { font-weight: 650; font-size: 16.5px; letter-spacing: -0.01em; }
 .wordmark-x { color: var(--accent); }
 .app-version { color: var(--muted); font-size: 12.5px; margin-left: -2px; padding-top: 2px; }
@@ -566,6 +566,45 @@ button.att-row:hover { background: #191c23; }
 .att-text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .att-name { display: flex; align-items: center; gap: 7px; font-weight: 500; font-size: 14.5px; }
 .att-text .muted { font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.card > .link-row:first-child { border-top: 0; }
+
+/* ---- activity zones (zones.js) -------------------------------------------------------------------------- */
+
+.zones-body { max-width: 860px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
+.zones-title { display: flex; flex-direction: column; min-width: 0; }
+.zones-title .muted { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.zones-lens { align-self: flex-start; }
+.zones-lens button { display: inline-flex; align-items: center; gap: 6px; padding: 6px 14px; font-size: 13px; }
+.zones-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--warn); flex: none; }
+.zones-strip { display: flex; gap: 10px; overflow-x: auto; padding-bottom: 2px; }
+.zones-pos { display: flex; flex-direction: column; gap: 6px; padding: 5px; border-radius: 12px; border: 1px solid var(--line); background: var(--panel); flex: none; transition: border-color 0.15s, background 0.15s; }
+.zones-pos:hover:not(:disabled) { background: var(--panel-2); }
+.zones-pos.on { border-color: var(--accent); background: var(--accent-soft); }
+.zones-pos-pic { position: relative; width: 120px; aspect-ratio: 16 / 9; border-radius: 8px; overflow: hidden; background: #0a0b0e; }
+.zones-pos-pic img { position: absolute; left: 0; top: 0; width: 100%; height: 100%; object-fit: cover; }
+.zones-pos-pic img.bottom { height: 200%; top: -100%; object-fit: fill; }
+.zones-pos-name { display: flex; align-items: center; justify-content: center; gap: 6px; font-size: 12.5px; font-weight: 600; padding-bottom: 2px; }
+.zones-fine { color: var(--muted); font-size: 12.5px; margin-top: -4px; }
+.zone-stage { position: relative; margin: 0 auto; touch-action: none; user-select: none; -webkit-user-select: none; }
+/* the picture, clipped to the stage (the handles on its edges aren't) */
+.zone-pic { position: absolute; inset: 0; border-radius: 14px; overflow: hidden; background: #0a0b0e; display: grid; place-items: center; }
+.zone-img { position: absolute; left: 0; top: 0; width: 100%; height: 100%; object-fit: fill; pointer-events: none; }
+/* the S4's stacked pictures: twice the stage's height, so only the lens's half shows (wide on top, PTZ below) */
+.zone-img.top { height: 200%; }
+.zone-img.bottom { height: 200%; top: -100%; }
+.zone-nopic { color: var(--muted); font-size: 13px; }
+.zone-svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+.zone-poly { fill: rgb(79 140 255 / 0.25); stroke: var(--accent); stroke-width: 2px; vector-effect: non-scaling-stroke; stroke-linejoin: round; cursor: pointer; }
+.zone-poly.on { fill: rgb(79 140 255 / 0.4); stroke: #9cc0ff; cursor: move; }
+.zone-handles { position: absolute; inset: 0; pointer-events: none; }
+.zone-handle {
+  position: absolute; width: 16px; height: 16px; margin: -8px 0 0 -8px; border-radius: 50%; background: #fff; border: 2px solid var(--accent);
+  box-shadow: 0 1px 4px rgb(0 0 0 / 0.5); pointer-events: auto; cursor: grab; touch-action: none;
+}
+.zone-handle::before { content: ""; position: absolute; inset: -10px; border-radius: 50%; } /* a bigger target for a finger */
+.zones-note { font-size: 13.5px; color: var(--text-2); }
+.zones-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.zones-actions .btn svg.ic { width: 16px; height: 16px; }
 
 /* ---- settings ------------------------------------------------------------------------------------------ */
 
@@ -617,8 +656,7 @@ input:disabled + .switch-ui { opacity: 0.5; }
 }
 @keyframes rise { from { opacity: 0; transform: translateY(10px); } }
 .auth-brand { display: flex; align-items: center; gap: 10px; margin-bottom: 22px; }
-.auth-brand .brand-mark { width: 36px; height: 36px; border-radius: 11px; }
-.auth-brand .brand-mark svg.ic { width: 21px; height: 21px; }
+.auth-brand .brand-mark { width: 36px; height: 36px; border-radius: 8px; }
 .auth-brand .wordmark { font-size: 20px; }
 .auth-title { font-size: 22px; font-weight: 650; letter-spacing: -0.015em; }
 .auth-sub { color: var(--muted); font-size: 13px; margin: 6px 0 20px; }

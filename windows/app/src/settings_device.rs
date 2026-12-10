@@ -1,6 +1,6 @@
 //! The camera page's settings (Android's CameraSettingsSection.kt): what the HomeBase's param table says the camera is
-//! set to, grouped Detection · Recording · Video · Indicators · Notifications, each one changeable; the notification snooze;
-//! and the S4's Wi-Fi signal test (read-only). A change is sent to the HomeBase and waits for its confirmation; the
+//! set to, grouped Detection · Recording · Video · Indicators · Notifications, each one changeable; a row that opens the
+//! activity zone editor ([`crate::zones`]); the notification snooze; and the S4's Wi-Fi signal test (read-only). A change is sent to the HomeBase and waits for its confirmation; the
 //! value shown goes back (with the error under the row) when it fails. The core stores a confirmed change in eufy's
 //! cloud copy too. Also the home card's snooze bell ([`snooze_bell`]) and motion-detection switch ([`motion_button`]).
 
@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, Id, Pos2, Rect, Sense, Ui, Vec2};
-use eufy_core::{Backend, CameraSetting, CameraSettings, SettingKind, Snooze};
+use eufy_core::{ActivityZones, Backend, CameraSetting, CameraSettings, SettingKind, Snooze, ZoneLens};
 
 use crate::icons::{self, Icon};
 use crate::model::Model;
@@ -296,8 +296,22 @@ pub fn snooze_bell(ui: &mut Ui, m: &Model, sn: &str, center: Pos2) -> bool {
 
 // ---- the camera page's sections ----------------------------------------------------------------------------
 
+/// The zone row's line: "Whole picture" with no zones, else how many; the S4 counts its wide lens and adds the PTZ
+/// positions that have zones.
+fn zones_summary(z: &ActivityZones) -> String {
+    let n = z.list(ZoneLens::Wide, None).zones.len();
+    let mut s = match n { 0 => "Whole picture".to_string(), 1 => "1 zone".to_string(), n => format!("{n} zones") };
+    let positions = z.lists.iter().filter(|l| l.lens == ZoneLens::Ptz && !l.zones.is_empty()).count();
+    if z.per_position && positions > 0 {
+        s += &format!(" · PTZ: {positions} position{}", if positions == 1 { "" } else { "s" });
+    }
+    s
+}
+
 enum Msg {
     Loaded(Result<Option<CameraSettings>, String>),
+    /// The camera's activity zones (None: not offered, or not read).
+    Zones(Option<ActivityZones>),
     Wrote { key: String, value: i64, err: Option<String> },
     SignalFirst(i64),
     Signal(Result<i64, String>),
@@ -312,6 +326,7 @@ pub struct DeviceSettingsUi {
     tx: Tx<Msg>,
     rx: std::sync::mpsc::Receiver<Msg>,
     data: Option<CameraSettings>,
+    zones: Option<ActivityZones>,
     loading: bool,
     error: Option<String>,
     /// key → the value shown while its write is in flight.
@@ -328,18 +343,28 @@ impl DeviceSettingsUi {
     pub fn new(m: &Model, sn: &str) -> DeviceSettingsUi {
         let (tx, rx) = rt::channel(&m.ctx);
         let mut s = DeviceSettingsUi {
-            sn: sn.into(), backend: m.backend.clone(), tx, rx, data: None, loading: false, error: None, pending: HashMap::new(),
+            sn: sn.into(), backend: m.backend.clone(), tx, rx, data: None, zones: None, loading: false, error: None, pending: HashMap::new(),
             failed: HashMap::new(), choice_open: None, snooze_open: None, signal: Signal::default(),
         };
         s.load(false);
         s
     }
 
-    /// Read the settings; `fresh` asks the HomeBase for its table again (the page's Refresh / F5).
+    /// Read the settings, then the activity zones from the same table; `fresh` asks the HomeBase for its table again
+    /// (the page's Refresh / F5).
     pub fn load(&mut self, fresh: bool) {
         self.loading = true;
         let (b, sn, tx) = (self.backend.clone(), self.sn.clone(), self.tx.clone());
-        rt::spawn(async move { tx.send(Msg::Loaded(b.camera_settings(&sn, fresh).await.map_err(|e| e.to_string()))); });
+        rt::spawn(async move {
+            tx.send(Msg::Loaded(b.camera_settings(&sn, fresh).await.map_err(|e| e.to_string())));
+            tx.send(Msg::Zones(b.activity_zones(&sn, false).await.ok().flatten()));
+        });
+    }
+
+    /// Read the activity zones again from the held table (back from the zone editor, which may have saved).
+    pub fn reload_zones(&mut self) {
+        let (b, sn, tx) = (self.backend.clone(), self.sn.clone(), self.tx.clone());
+        rt::spawn(async move { tx.send(Msg::Zones(b.activity_zones(&sn, false).await.ok().flatten())); });
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
@@ -378,6 +403,7 @@ impl DeviceSettingsUi {
                         Some(e) => { self.failed.insert(key, e); }
                     }
                 }
+                Msg::Zones(z) => self.zones = z,
                 Msg::SignalFirst(v) => self.signal.first = Some(v),
                 Msg::Signal(r) => {
                     self.signal.running = false;
@@ -402,7 +428,8 @@ impl DeviceSettingsUi {
         });
     }
 
-    pub fn show(&mut self, ui: &mut Ui, m: &Model) {
+    /// The settings sections; returns true when the activity zones row was clicked (the page opens the editor).
+    pub fn show(&mut self, ui: &mut Ui, m: &Model) -> bool {
         self.poll(ui.ctx());
         if !self.pending.is_empty() || self.signal.running || book().lock().unwrap().busy.contains(&self.sn) {
             ui.ctx().request_repaint_after(Duration::from_millis(250));
@@ -417,17 +444,23 @@ impl DeviceSettingsUi {
             } else if let Some(e) = self.error.clone() {
                 section_icon(ui, Some(Icon::Settings), "Settings", |ui| { pad(ui, |ui| para(ui, &format!("Couldn't read the settings: {e}"), 13.0, BAD)); });
             }
-            return;
+            return false;
         };
+        let mut open_zones = false;
         for g in GROUPS {
             let items: Vec<CameraSetting> = d.settings.iter().filter(|s| s.group == g).cloned().collect();
             let snooze = g == "Notifications" && d.can_snooze;
-            if items.is_empty() && !snooze { continue; }
+            let zones = if g == "Detection" { self.zones.as_ref().map(zones_summary) } else { None };
+            if items.is_empty() && !snooze && zones.is_none() { continue; }
             section_icon(ui, group_icon(g), g, |ui| {
                 if snooze { self.snooze_row(ui, m); }
                 for (i, s) in items.iter().enumerate() {
                     if i > 0 || snooze { row_divider(ui); }
                     self.setting_row(ui, s);
+                }
+                if let Some(sub) = &zones {
+                    if !items.is_empty() { row_divider(ui); }
+                    open_zones = self.zones_row(ui, sub);
                 }
             });
         }
@@ -437,6 +470,16 @@ impl DeviceSettingsUi {
         ui.add_space(10.0);
         para(ui, &format!("{} A change is sent to the camera through the HomeBase and kept in eufy's cloud too.",
             if d.from_station { "Values from the HomeBase." } else { "Values from eufy's cloud copy (the HomeBase's own table hasn't arrived)." }), 12.0, MUTED);
+        open_zones
+    }
+
+    /// "Activity zones" with the summary under it and a chevron; the whole row opens the editor.
+    fn zones_row(&self, ui: &mut Ui, sub: &str) -> bool {
+        let r = Self::label_row(ui, Some((Icon::Zone, MUTED)), "Activity zones", Some(sub), 0.0);
+        let resp = click(ui, r, Id::unique(("zones-row", &self.sn)));
+        if resp.hovered() { ui.painter().rect_filled(r.shrink(1.0), 14, white(0x08)); }
+        icons::paint_at(ui.painter(), Icon::Right, Pos2::new(r.right() - 22.0, r.center().y), 18.0, MUTED);
+        resp.clicked()
     }
 
     /// A label (and a line under it) on the left, `h` tall, after its 18 px icon in `tint` (the info rows' column);

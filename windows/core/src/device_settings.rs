@@ -1,6 +1,6 @@
-//! The camera page's settings, notification switches, snooze and the S4's Wi-Fi signal test (Kotlin
-//! `DeviceSettings.kt`; research/eufy-app-features.md 2.4, 3.6, 3.7; probes-2.md Q8, Q9). What each model offers and
-//! how it's written is in [`crate::device_specs`].
+//! The camera page's settings, notification switches, snooze, activity zones and the S4's Wi-Fi signal test (Kotlin
+//! `DeviceSettings.kt`; research/eufy-app-features.md 2.4, 3.6, 3.7; probes-2.md Q8, Q9; research/activity-zones.md).
+//! What each model offers and how it's written is in [`crate::device_specs`] and [`crate::zone_specs`].
 //!
 //! Values are read from the HomeBase's param table ([`crate::station_table`], pushed on every session), over eufy's
 //! cloud copy of the device's params. A write sends the plugin's frame, waits for the station's answer, and notes the
@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::api::Error;
+use crate::api::{ActivityZones, Error, ZoneList};
 use crate::backend::Core;
 use crate::bytes::{i32le, tail4};
 use crate::cloud::CloudParam;
@@ -21,6 +21,7 @@ use crate::json as j;
 use crate::p2p::{P2PFrame, P2PSession, STATION_TABLE_QUERY};
 use crate::station_table::StationTable;
 use crate::wire::{self, cmd};
+use crate::zone_specs;
 
 // ---- reading ----------------------------------------------------------------------------------------------------
 
@@ -84,7 +85,7 @@ async fn ctx(core: &Arc<Core>, sn: &str) -> Result<Ctx, Error> {
     let ch = core.camera_channel(sn).await?;
     // The current params too: a write that rewrites a stored JSON (the S4's 2730) keeps the rest of it.
     let params = params(core, sn, false).await.map(|p| p.0).unwrap_or_default();
-    Ok(Ctx { model: i.model().to_string(), channel: ch as i32, now_sec: now_sec(), params })
+    Ok(Ctx { model: i.model().to_string(), channel: ch as i32, now_sec: now_sec(), params, account: i.admin_user_id.clone() })
 }
 
 /// The result code in a station's answer frame: 4 bytes, or padded to 132 (as for 1035 / 1350 / 1700).
@@ -127,10 +128,10 @@ async fn run(core: &Arc<Core>, sn: &str, plan: &Plan, what: &str) -> Result<(), 
                 let body = wire::direct_binary_body(*value, &s.admin_user_id, Some(*channel)).ok_or_else(|| Error::Other("no account id".into()))?;
                 answered(&s, *c, ch, t10, || s.send_raw_level2(&body, ch, *c, 8, 0)).await?
             }
-            Wire::Json { cmd: c, fields, channel } => {
+            Wire::Json { cmd: c, fields, channel, account_key } => {
                 let ch = *channel as u8;
                 let mut o = serde_json::Map::new();
-                o.insert("account_id".into(), j::json!(s.admin_user_id));
+                o.insert((*account_key).into(), j::json!(s.admin_user_id));
                 if let Some(f) = fields.as_object() { o.extend(f.clone()); }
                 let json = serde_json::Value::Object(o).to_string();
                 answered(&s, *c, ch, Duration::from_secs(8), || s.send_raw_level2(json.as_bytes(), ch, *c, 8, 0)).await?
@@ -153,13 +154,15 @@ async fn run(core: &Arc<Core>, sn: &str, plan: &Plan, what: &str) -> Result<(), 
     Ok(())
 }
 
-/// Ask the station for its table again and check the values `plan` changes (1271 by whether a snooze is on).
+/// Ask the station for its table again and check the values `plan` changes (by its own check where it has one; 1271
+/// by whether a snooze is on).
 async fn confirmed_by_table(core: &Arc<Core>, sn: &str, plan: &Plan) -> bool {
     if plan.table.is_empty() { return false; }
     let Ok(i) = core.info(sn).await else { return false };
     let Some(ch) = i.channel else { return false };
     let Some(t) = table(core, sn, &i.station_sn, true).await else { return false };
     let t = t.of(ch);
+    if let Some(check) = &plan.check { return check(&t); }
     let now = now_sec();
     plan.table.iter().all(|(id, want)| {
         let got = t.get(id).map(|s| s.trim());
@@ -182,6 +185,31 @@ pub(crate) async fn snooze(core: &Arc<Core>, sn: &str, minutes: i64) -> Result<(
     let plan = specs::snooze_plan(&c, minutes)?;
     run(core, sn, &plan, &if minutes > 0 { format!("snooze {minutes} min") } else { "snooze cancelled".into() }).await?;
     Ok(((minutes > 0).then_some(Snooze { start_sec: c.now_sec, minutes }), plan.cloud))
+}
+
+// ---- activity zones ([`crate::zone_specs`]) ------------------------------------------------------------------------
+
+/// The camera's activity zones, or None when the model has none here (or it isn't on a HomeBase).
+pub(crate) async fn zones(core: &Arc<Core>, sn: &str, fresh: bool) -> Result<Option<ActivityZones>, Error> {
+    let i = core.info(sn).await?;
+    if zone_specs::limits(i.model()).is_none() || !i.attached() { return Ok(None); }
+    let (p, from_station) = params(core, sn, fresh).await?;
+    Ok(zone_specs::read(i.model(), &p, from_station))
+}
+
+/// Replace one list of zones; returns the params to store in the cloud.
+pub(crate) async fn set_zones(core: &Arc<Core>, sn: &str, list: &ZoneList) -> Result<Vec<CloudParam>, Error> {
+    // Read the table fresh: another app may have changed the zones, and the S4's cloud upload carries its other lens
+    // and positions as held. Those are only in the station's table (not the cloud copy), so an S4 write waits for it.
+    let from_station = params(core, sn, true).await.map(|p| p.1).unwrap_or(false);
+    if zone_specs::limits(core.info(sn).await?.model()).is_some_and(|l| l.per_position) && !from_station {
+        return Err(Error::Other("the HomeBase's own table hasn't arrived yet, so the S4's other lens can't be kept; try again in a moment".into()));
+    }
+    let c = ctx(core, sn).await?;
+    let plan = zone_specs::plan(&c, list)?;
+    let at = list.position.map(|p| format!(", position {p}")).unwrap_or_default();
+    run(core, sn, &plan, &format!("activity zones (lens {}{at}, {} zones)", list.lens as i32, list.zones.len())).await?;
+    Ok(plan.cloud)
 }
 
 // ---- Wi-Fi signal test (S4, read-only) ----------------------------------------------------------------------------

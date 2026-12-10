@@ -42,6 +42,8 @@
 //!     pub async fn set_camera_setting(&self, sn: &str, key: &str, value: i64) -> Result<()>;      // P2P, ack, cloud
 //!     pub async fn snooze(&self, sn: &str, minutes: i64) -> Result<Option<Snooze>>;              // 0 = cancel
 //!     pub async fn wifi_signal_test(&self, sn: &str, first: impl Fn(i64)) -> Result<i64>;        // S4 1405, read-only
+//!     pub async fn activity_zones(&self, sn: &str, fresh: bool) -> Result<Option<ActivityZones>>; // table, else cloud
+//!     pub async fn set_activity_zones(&self, sn: &str, list: ZoneList) -> Result<()>;            // P2P, ack, cloud
 //!     pub fn route(&self, sn: &str) -> Option<String>;
 //!     pub fn link_stats(&self, sn: &str) -> Option<LinkStats>;
 //!     pub fn link_stalled(&self, sn: &str);
@@ -96,6 +98,7 @@ mod station_info;
 mod station_table;
 mod stations;
 mod wire;
+mod zone_specs;
 
 pub use api::*;
 pub use auth::Auth;

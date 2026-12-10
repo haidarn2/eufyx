@@ -13,6 +13,7 @@
 //! The cloud upload is the plugin's `update` (plus `extUpdates`): `{param_type, param_value as text}`.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -79,17 +80,23 @@ pub(crate) enum Wire {
     Control { command_type: i32, data: Value, channel: i32 },
     /// `[channel][value][account_id]` under outer command `cmd` on `channel` (signCode 8), answered under `cmd`.
     Direct { cmd: u16, value: i32, channel: i32 },
-    /// Bare JSON `{account_id, …fields}` under outer command `cmd` on `channel`.
-    Json { cmd: u16, fields: Value, channel: i32 },
+    /// Bare JSON `{account_id, …fields}` under outer command `cmd` on `channel`; `account_key` names the account field
+    /// (1204's is `account`).
+    Json { cmd: u16, fields: Value, channel: i32, account_key: &'static str },
 }
 
-/// What a write sends, uploads to the cloud afterwards, and changes in the held station table.
-#[derive(Clone, Debug)]
-pub(crate) struct Plan { pub wires: Vec<Wire>, pub cloud: Vec<CloudParam>, pub table: Vec<(i32, String)> }
+/// Tells from a fresh station table (the camera's channel) whether a write took.
+pub(crate) type Check = Arc<dyn Fn(&BTreeMap<i32, String>) -> bool + Send + Sync>;
+
+/// What a write sends, uploads to the cloud afterwards, and changes in the held station table. `check` tells from a
+/// fresh table whether the write took, where the station keeps the value in another form than the one sent (zones);
+/// else the `table` values are compared as text.
+#[derive(Clone)]
+pub(crate) struct Plan { pub wires: Vec<Wire>, pub cloud: Vec<CloudParam>, pub table: Vec<(i32, String)>, pub check: Option<Check> }
 
 /// What a write needs to know besides the value; `params`: the camera's current ones (a write that rewrites a stored
-/// JSON, the S4's 2730, keeps the rest of it).
-pub(crate) struct Ctx { pub model: String, pub channel: i32, pub now_sec: i64, pub params: BTreeMap<i32, String> }
+/// JSON, the S4's 2730, keeps the rest of it); `account`: the admin user id, for a body that carries it.
+pub(crate) struct Ctx { pub model: String, pub channel: i32, pub now_sec: i64, pub params: BTreeMap<i32, String>, pub account: Option<String> }
 
 type Read = fn(&BTreeMap<i32, String>) -> Option<i64>;
 type Build = fn(&Ctx, i64) -> Plan;
@@ -123,7 +130,7 @@ fn on_off(p: &BTreeMap<i32, String>, id: i32) -> Option<i64> { num(p.get(&id)).m
 /// Stored inverted (0 = on): 1251 end clip early, 1288 record_mute.
 fn inverted(p: &BTreeMap<i32, String>, id: i32) -> Option<i64> { num(p.get(&id)).map(|v| (v == 0) as i64) }
 fn cp(id: i32, v: impl ToString) -> CloudParam { CloudParam { ty: id, value: v.to_string() } }
-fn one(w: Wire, cloud: Vec<CloudParam>, id: i32, v: i64) -> Plan { Plan { wires: vec![w], cloud, table: vec![(id, v.to_string())] } }
+fn one(w: Wire, cloud: Vec<CloudParam>, id: i32, v: i64) -> Plan { Plan { wires: vec![w], cloud, table: vec![(id, v.to_string())], check: None } }
 const fn o(value: i64, label: &'static str) -> SettingOption { SettingOption { value, label } }
 
 pub(crate) const MOTION_ENABLE: i32 = 6040; // INDOOR_MOTION_ENABLE (S4, Garage): 1700 {status}
@@ -188,19 +195,19 @@ pub(crate) fn quality_2730(v: Option<&String>) -> Option<i64> {
 /// The S4's 2730 write; the upload (and held value) is the stored JSON with only the active mode's quality changed.
 fn live_s4_plan(c: &Ctx, v: i64) -> Plan {
     let wire = Wire::Payload { cmd: LIVE_QUALITY_S4, payload: j::json!({"quality": v, "mode": -1, "primary_view": -1}), channel: c.channel, m_value3: 0 };
-    let Some(mut cur) = json_param(c.params.get(&LIVE_QUALITY_S4)) else { return Plan { wires: vec![wire], cloud: vec![], table: vec![] } };
+    let Some(mut cur) = json_param(c.params.get(&LIVE_QUALITY_S4)) else { return Plan { wires: vec![wire], cloud: vec![], table: vec![], check: None } };
     let mode = active_mode_2730(&cur);
     let mut inner = match cur.get(mode) { Some(Value::Object(m)) => m.clone(), _ => serde_json::Map::new() };
     inner.insert("quality".into(), j::json!(v));
     cur.insert(mode.into(), Value::Object(inner));
     let text = Value::Object(cur).to_string();
-    Plan { wires: vec![wire], cloud: vec![cp(LIVE_QUALITY_S4, b64(text.as_bytes()))], table: vec![(LIVE_QUALITY_S4, text)] }
+    Plan { wires: vec![wire], cloud: vec![cp(LIVE_QUALITY_S4, b64(text.as_bytes()))], table: vec![(LIVE_QUALITY_S4, text)], check: None }
 }
 
 fn snapshot_plan(c: &Ctx, v: i64) -> Plan {
     let body = j::json!({"enable": (v > 0) as i64, "interval": if v > 0 { v } else { 1800 }});
     let text = body.to_string();
-    Plan { wires: vec![Wire::Payload { cmd: SNAPSHOT, payload: body, channel: c.channel, m_value3: 0 }], cloud: vec![cp(SNAPSHOT, b64(text.as_bytes()))], table: vec![(SNAPSHOT, text)] }
+    Plan { wires: vec![Wire::Payload { cmd: SNAPSHOT, payload: body, channel: c.channel, m_value3: 0 }], cloud: vec![cp(SNAPSHOT, b64(text.as_bytes()))], table: vec![(SNAPSHOT, text)], check: None }
 }
 
 const MOTION_6040: Spec = Spec {
@@ -362,9 +369,10 @@ pub(crate) fn snooze_plan(c: &Ctx, minutes: i64) -> Result<Plan, Error> {
     };
     let held = if secs == 0 { String::new() } else { b64(j::json!({"snooze_time": secs, "startTime": c.now_sec}).to_string().as_bytes()) };
     Ok(Plan {
-        wires: vec![Wire::Json { cmd: SNOOZE as u16, fields, channel: c.channel }],
+        wires: vec![Wire::Json { cmd: SNOOZE as u16, fields, channel: c.channel, account_key: "account_id" }],
         cloud: vec![cp(SNOOZE, b64(format!("{{\"snooze_time\":{secs}}}").as_bytes()))],
         table: vec![(SNOOZE, held)],
+        check: None,
     })
 }
 
@@ -386,7 +394,7 @@ pub(crate) fn snooze_of(v: Option<&str>, now_sec: i64) -> Option<Snooze> {
 mod tests {
     use super::*;
 
-    fn ctx(model: &str, ch: i32) -> Ctx { Ctx { model: model.into(), channel: ch, now_sec: 1_700_000_000, params: BTreeMap::new() } }
+    fn ctx(model: &str, ch: i32) -> Ctx { Ctx { model: model.into(), channel: ch, now_sec: 1_700_000_000, params: BTreeMap::new(), account: None } }
     fn cloud(p: &Plan) -> Vec<(i32, String)> { p.cloud.iter().map(|c| (c.ty, c.value.clone())).collect() }
     fn params(pairs: &[(i32, &str)]) -> BTreeMap<i32, String> { pairs.iter().map(|(k, v)| (*k, v.to_string())).collect() }
 
@@ -462,7 +470,7 @@ mod tests {
     fn snooze_writes_and_reads() {
         let c = ctx("T8172", 6);
         let p = snooze_plan(&c, 60).unwrap();
-        let Wire::Json { cmd, fields, channel } = &p.wires[0] else { panic!() };
+        let Wire::Json { cmd, fields, channel, .. } = &p.wires[0] else { panic!() };
         assert_eq!((*cmd, *channel), (1271, 6));
         assert_eq!(fields.to_string(), r#"{"snooze_time":3600,"startTime":1700000000,"chime_onoff":0,"homebase_onoff":0,"motion_notify_onoff":1}"#);
         assert_eq!(cloud(&p), vec![(1271, b64(br#"{"snooze_time":3600}"#))]);
@@ -488,7 +496,7 @@ mod tests {
         // The S4's 2730 as it holds it: cur_mode 9 = the dual view, whose quality is mode_1's.
         let stored = b64(br#"{"mode_0":{"quality":0},"mode_1":{"quality":2},"cur_mode":9}"#);
         assert_eq!(value("T8172", &params(&[(2730, &stored)]), "liveResolution"), Some(2));
-        let c = Ctx { model: "T8172".into(), channel: 6, now_sec: 1_700_000_000, params: params(&[(2730, &stored)]) };
+        let c = Ctx { model: "T8172".into(), channel: 6, now_sec: 1_700_000_000, params: params(&[(2730, &stored)]), account: None };
         let p = plan("liveResolution", 3, &c).unwrap();
         assert_eq!(p.wires, vec![Wire::Payload { cmd: 2730, payload: j::json!({"quality": 3, "mode": -1, "primary_view": -1}), channel: 6, m_value3: 0 }]);
         // Only the active mode's quality changes in the upload.
