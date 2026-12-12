@@ -1,5 +1,6 @@
 //! Camera sound: AAC-LC (ADTS) and AAC-ELD through Fraunhofer's FDK decoder, G.711 A-law decoded here, out
-//! through WASAPI shared mode (event driven, small device buffer). A port of the Android AudioPlayer:
+//! through a small device buffer ([`crate::audio_out`]: WASAPI shared mode, event driven, on Windows; Core Audio's
+//! default output on macOS). A port of the Android AudioPlayer:
 //!
 //! It keeps about [`AudioPlayer::set_target_delay_ms`] of sound queued (the sound pacer's jitter estimate, at
 //! least 250 ms), steers the queue back to that level by playing slightly faster or slower (±2-8 %, linear
@@ -15,12 +16,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use eufy_core::api::AudioCodec;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_TIMEOUT};
-use windows::Win32::Media::Audio::*;
-use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
-use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
 
-use crate::util::{com_init, mmcss, now_ns};
+use crate::audio_out::{Output, POLL_MS};
+use crate::util::{now_ns, Wake};
 
 /// The sound's queue, rate and glitches (the fields of the Android app's `AudioPlayer.Stats`).
 #[derive(Clone, Debug, Default)]
@@ -53,7 +51,8 @@ enum Cmd {
 
 struct Shared {
     cmds: Mutex<VecDeque<Cmd>>,
-    event: HANDLE,
+    /// Something was queued, or (WASAPI) the device wants sound.
+    wake: Wake,
     muted: AtomicBool,
     /// Output gain (f32 bits): 1.0 normal, 0.0 silent while still decoding and queueing.
     volume: AtomicU32,
@@ -62,11 +61,8 @@ struct Shared {
     stats: Mutex<Option<AudioStats>>,
 }
 
-unsafe impl Send for Shared {}
-unsafe impl Sync for Shared {}
-
-/// Plays one stream's sound. All methods return at once; decoding and output run on the player's own
-/// ("Pro Audio" MMCSS) thread.
+/// Plays one stream's sound. All methods return at once; decoding and output run on the player's own thread
+/// ("Pro Audio" MMCSS on Windows, user-interactive on macOS).
 pub struct AudioPlayer {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
@@ -78,10 +74,9 @@ impl Default for AudioPlayer {
 
 impl AudioPlayer {
     pub fn new() -> AudioPlayer {
-        let event = unsafe { CreateEventW(None, false, false, None) }.expect("event");
         let shared = Arc::new(Shared {
             cmds: Mutex::new(VecDeque::new()),
-            event,
+            wake: Wake::new(),
             muted: AtomicBool::new(false),
             volume: AtomicU32::new(1f32.to_bits()),
             target_ms: AtomicU64::new(150f64.to_bits()),
@@ -105,7 +100,7 @@ impl AudioPlayer {
         }
         q.push_back(Cmd::Data(codec, data, timestamp_ms));
         drop(q);
-        unsafe { let _ = SetEvent(self.shared.event); }
+        self.shared.wake.set();
     }
 
     /// Forget queued sound (a seek, a pause, a new stream).
@@ -114,7 +109,7 @@ impl AudioPlayer {
         q.retain(|c| !matches!(c, Cmd::Data(..)));
         q.push_back(Cmd::Flush);
         drop(q);
-        unsafe { let _ = SetEvent(self.shared.event); }
+        self.shared.wake.set();
     }
 
     pub fn set_muted(&self, muted: bool) {
@@ -143,21 +138,11 @@ impl AudioPlayer {
 impl Drop for AudioPlayer {
     fn drop(&mut self) {
         self.shared.quit.store(true, Ordering::Relaxed);
-        unsafe { let _ = SetEvent(self.shared.event); }
+        self.shared.wake.set();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
-        unsafe { let _ = CloseHandle(self.shared.event); }
     }
-}
-
-struct Output {
-    client: IAudioClient,
-    render: IAudioRenderClient,
-    buffer_frames: u32,
-    rate: u32,
-    channels: u32,
-    device_id: String,
 }
 
 enum Dec {
@@ -230,11 +215,9 @@ impl Worker {
     }
 
     fn run(mut self) {
-        com_init();
-        mmcss("Pro Audio");
+        crate::audio_out::thread_init();
         loop {
-            let timeout = if self.out.is_some() { 500 } else { u32::MAX };
-            let r = unsafe { WaitForSingleObject(self.s.event, timeout) };
+            let woke = self.s.wake.wait_ms(self.out.is_some().then_some(POLL_MS));
             if self.s.quit.load(Ordering::Relaxed) {
                 break;
             }
@@ -249,14 +232,14 @@ impl Worker {
             if self.out.is_some() {
                 self.fill();
                 let now = ms_now();
-                if r == WAIT_TIMEOUT || now - self.last_device_check_ms > 2000 {
+                if !woke || now - self.last_device_check_ms > 2000 {
                     self.last_device_check_ms = now;
                     self.check_device();
                 }
             }
         }
         if let Some(o) = self.out.take() {
-            unsafe { let _ = o.client.Stop(); }
+            o.stop();
         }
     }
 
@@ -269,11 +252,7 @@ impl Worker {
         self.playing = false;
         self.dec = None;
         if let Some(o) = &self.out {
-            unsafe {
-                let _ = o.client.Stop();
-                let _ = o.client.Reset();
-                let _ = o.client.Start();
-            }
+            o.restart();
         }
     }
 
@@ -354,7 +333,7 @@ impl Worker {
 
     fn queued_ms(&self) -> f64 {
         let Some(o) = &self.out else { return 0.0 };
-        let pad = unsafe { o.client.GetCurrentPadding() }.unwrap_or(0) as f64;
+        let pad = o.padding().unwrap_or(0) as f64;
         let ours = self.queue.len() as f64 / o.channels as f64;
         (ours + pad) * 1000.0 / o.rate as f64
     }
@@ -469,51 +448,44 @@ impl Worker {
     fn fill(&mut self) {
         let Some(o) = &self.out else { return };
         let ch = o.channels as usize;
-        let r = unsafe {
-            let pad = match o.client.GetCurrentPadding() {
-                Ok(p) => p,
-                Err(_) => return self.lost(),
-            };
-            let avail = o.buffer_frames.saturating_sub(pad) as usize;
-            if avail == 0 {
-                return;
-            }
-            let p = match o.render.GetBuffer(avail as u32) {
-                Ok(p) => p as *mut i16,
-                Err(_) => return self.lost(),
-            };
-            let dst = std::slice::from_raw_parts_mut(p, avail * ch);
-            let have = self.queue.len() / ch;
-            let mut produced = 0usize;
-            if (self.speed - 1.0).abs() < 1e-6 {
+        let Some(pad) = o.padding() else { return self.lost() };
+        let avail = o.buffer_frames.saturating_sub(pad) as usize;
+        if avail == 0 {
+            return;
+        }
+        let (queue, frac, speed) = (&mut self.queue, &mut self.frac, self.speed);
+        let gain = f32::from_bits(self.s.volume.load(Ordering::Relaxed));
+        let mut produced = 0usize;
+        let r = o.write(avail as u32, |dst| {
+            let have = queue.len() / ch;
+            if (speed - 1.0).abs() < 1e-6 {
                 produced = have.min(avail);
-                for (d, s) in dst[..produced * ch].iter_mut().zip(self.queue.drain(..produced * ch)) {
+                for (d, s) in dst[..produced * ch].iter_mut().zip(queue.drain(..produced * ch)) {
                     *d = s;
                 }
             } else {
-                let step = self.speed as f64;
+                let step = speed as f64;
                 while produced < avail {
-                    let i = self.frac as usize;
+                    let i = *frac as usize;
                     if i + 1 >= have {
                         break;
                     }
-                    let t = self.frac - i as f64;
+                    let t = *frac - i as f64;
                     for c in 0..ch {
-                        let a = self.queue[i * ch + c] as f64;
-                        let b = self.queue[(i + 1) * ch + c] as f64;
+                        let a = queue[i * ch + c] as f64;
+                        let b = queue[(i + 1) * ch + c] as f64;
                         dst[produced * ch + c] = (a + (b - a) * t) as i16;
                     }
                     produced += 1;
-                    self.frac += step;
+                    *frac += step;
                 }
-                let used = (self.frac as usize).min(have);
-                self.queue.drain(..used * ch);
-                self.frac -= used as f64;
+                let used = (*frac as usize).min(have);
+                queue.drain(..used * ch);
+                *frac -= used as f64;
             }
             for d in &mut dst[produced * ch..] {
                 *d = 0;
             }
-            let gain = f32::from_bits(self.s.volume.load(Ordering::Relaxed));
             let silent = gain <= 0.0;
             if silent {
                 dst.fill(0);
@@ -522,18 +494,18 @@ impl Worker {
                     *d = (*d as f32 * gain) as i16;
                 }
             }
-            if produced < avail && self.playing {
-                if !self.dry {
-                    self.underruns += 1;
-                }
-                self.dry = true;
-            } else if produced > 0 {
-                self.dry = false;
-            }
-            o.render.ReleaseBuffer(avail as u32, if produced == 0 || silent { AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 } else { 0 })
-        };
+            produced == 0 || silent
+        });
         if r.is_err() {
-            self.lost();
+            return self.lost();
+        }
+        if produced < avail && self.playing {
+            if !self.dry {
+                self.underruns += 1;
+            }
+            self.dry = true;
+        } else if produced > 0 {
+            self.dry = false;
         }
     }
 
@@ -547,10 +519,10 @@ impl Worker {
 
     fn check_device(&mut self) {
         let Some(o) = &self.out else { return };
-        if default_device_id().is_some_and(|id| id != o.device_id) {
+        if o.moved() {
             crate::decoder::log("audio: default output changed; moving to it");
             if let Some(o) = self.out.take() {
-                unsafe { let _ = o.client.Stop(); }
+                o.stop();
             }
             self.queue.clear();
             self.need_lead = true;
@@ -562,13 +534,13 @@ impl Worker {
             if o.rate == rate && o.channels == channels {
                 return true;
             }
-            unsafe { let _ = o.client.Stop(); }
+            o.stop();
             self.out = None;
             self.queue.clear();
         }
-        match open_output(self.s.event, rate, channels) {
+        match Output::open(&self.s.wake, rate, channels) {
             Ok(o) => {
-                crate::decoder::log(&format!("audio: WASAPI {} Hz x {} (codec {}), device buffer {} frames", rate, channels, self.codec_label, o.buffer_frames));
+                crate::decoder::log(&format!("audio: {} {} Hz x {} (codec {}), device buffer {} frames", Output::NAME, rate, channels, self.codec_label, o.buffer_frames));
                 self.out = Some(o);
                 self.started_ms = ms_now();
                 self.speed = 1.0;
@@ -583,52 +555,6 @@ impl Worker {
                 false
             }
         }
-    }
-}
-
-fn default_device() -> windows::core::Result<IMMDevice> {
-    unsafe {
-        let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        en.GetDefaultAudioEndpoint(eRender, eConsole)
-    }
-}
-
-fn device_id(d: &IMMDevice) -> String {
-    unsafe {
-        match d.GetId() {
-            Ok(p) => {
-                let s = p.to_string().unwrap_or_default();
-                CoTaskMemFree(Some(p.0 as _));
-                s
-            }
-            Err(_) => String::new(),
-        }
-    }
-}
-
-fn default_device_id() -> Option<String> { default_device().ok().map(|d| device_id(&d)) }
-
-fn open_output(event: HANDLE, rate: u32, channels: u32) -> windows::core::Result<Output> {
-    unsafe {
-        let dev = default_device()?;
-        let client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
-        let wfx = WAVEFORMATEX {
-            wFormatTag: WAVE_FORMAT_PCM as u16,
-            nChannels: channels as u16,
-            nSamplesPerSec: rate,
-            nAvgBytesPerSec: rate * channels * 2,
-            nBlockAlign: (channels * 2) as u16,
-            wBitsPerSample: 16,
-            cbSize: 0,
-        };
-        // 20 ms device buffer: the queue (and its policy) lives on our side.
-        let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-        client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 200_000, 0, &wfx, None)?;
-        client.SetEventHandle(event)?;
-        let buffer_frames = client.GetBufferSize()?;
-        let render: IAudioRenderClient = client.GetService()?;
-        client.Start()?;
-        Ok(Output { client, render, buffer_frames, rate, channels, device_id: device_id(&dev) })
     }
 }
 

@@ -1,14 +1,19 @@
 //! The decoded video in the UI (Android's VideoSurface.kt): fitted into the space given, one lens of a dual-lens
 //! camera ("wide" top / "ptz" bottom) or both (stacked, or side by side when that's clearly larger), mouse-wheel zoom
 //! (up to 8×, around the cursor) and drag to pan. The picture is drawn in place by eufy-media's renderer from an egui
-//! paint callback: the newest frame, straight from its GPU texture.
+//! paint callback: the newest frame, straight from its GPU texture (on macOS, from the view's textures, which take
+//! each new picture's planes once).
 
 use std::sync::{Arc, Mutex};
 
 use egui::{Pos2, Rect, Sense, Ui, Vec2};
-use eufy_media::{Rect as VRect, StreamPlayer, VideoFrame, VideoRenderer};
+use eufy_media::{Rect as VRect, StreamPlayer, VideoRenderer};
+#[cfg(windows)]
+use eufy_media::VideoFrame;
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext;
 
+#[cfg(windows)]
 use crate::painter::{CustomPaint, VideoCallback};
 
 /// One draw: the part of the frame (0..1) and where it goes, as fractions of the callback's rect.
@@ -19,22 +24,62 @@ struct Draw {
 }
 
 /// Holds the last frame drawn until a newer one is (its texture mustn't be reused while the GPU may still read it).
+/// On macOS: the view's own textures, which hold a copy of the picture.
 pub struct Surface {
     player: StreamPlayer,
     renderer: Arc<VideoRenderer>,
+    #[cfg(windows)]
     last: Mutex<Option<VideoFrame>>,
+    #[cfg(target_os = "macos")]
+    target: Mutex<eufy_media::VideoTarget>,
 }
 
 struct Paint {
     surface: Arc<Surface>,
     draws: Vec<Draw>,
+    /// The callback's rectangle (points).
+    #[cfg(target_os = "macos")]
+    rect: Rect,
 }
 
 // SAFETY: the renderer's COM objects are used only on the UI thread (the painter calls this from there); the D3D11
 // device is multithread-protected.
+#[cfg(windows)]
 unsafe impl Send for Paint {}
+#[cfg(windows)]
 unsafe impl Sync for Paint {}
 
+#[cfg(target_os = "macos")]
+impl egui_wgpu::CallbackTrait for Paint {
+    fn prepare(
+        &self,
+        device: &egui_wgpu::wgpu::Device,
+        queue: &egui_wgpu::wgpu::Queue,
+        screen: &egui_wgpu::ScreenDescriptor,
+        _encoder: &mut egui_wgpu::wgpu::CommandEncoder,
+        _resources: &mut egui_wgpu::CallbackResources,
+    ) -> Vec<egui_wgpu::wgpu::CommandBuffer> {
+        let frame = self.surface.player.latest_frame();
+        let (ppp, r) = (screen.pixels_per_point, self.rect);
+        let draws: Vec<(VRect, VRect)> = self
+            .draws
+            .iter()
+            .map(|d| {
+                let at = |fx: f32, fy: f32| ((r.left() + fx * r.width()) * ppp, (r.top() + fy * r.height()) * ppp);
+                let ((x0, y0), (x1, y1)) = (at(d.dst[0], d.dst[1]), at(d.dst[2], d.dst[3]));
+                (d.src, VRect::new(x0, y0, x1, y1))
+            })
+            .collect();
+        self.surface.target.lock().unwrap().prepare(&self.surface.renderer, device, queue, frame.as_ref(), &draws, screen.size_in_pixels);
+        Vec::new()
+    }
+
+    fn paint(&self, info: egui::PaintCallbackInfo, pass: &mut egui_wgpu::wgpu::RenderPass<'static>, _resources: &egui_wgpu::CallbackResources) {
+        self.surface.target.lock().unwrap().paint(&self.surface.renderer, pass, info.screen_size_px);
+    }
+}
+
+#[cfg(windows)]
 impl CustomPaint for Paint {
     fn paint(&self, ctx: &ID3D11DeviceContext, rect_px: [f32; 4], clip_px: [f32; 4], target_px: [f32; 2]) {
         let Some(frame) = self.surface.player.latest_frame() else { return };
@@ -101,7 +146,11 @@ pub struct VideoView {
 
 impl VideoView {
     pub fn new(player: StreamPlayer, renderer: Arc<VideoRenderer>) -> VideoView {
-        VideoView { surface: Arc::new(Surface { player, renderer, last: Mutex::new(None) }), zoom: 1.0, tx: 0.0, ty: 0.0, key: (String::new(), 0, 0) }
+        #[cfg(windows)]
+        let surface = Surface { player, renderer, last: Mutex::new(None) };
+        #[cfg(target_os = "macos")]
+        let surface = Surface { player, renderer, target: Mutex::new(eufy_media::VideoTarget::new()) };
+        VideoView { surface: Arc::new(surface), zoom: 1.0, tx: 0.0, ty: 0.0, key: (String::new(), 0, 0) }
     }
 
     pub fn zoomed(&self) -> bool { self.zoom > 1.001 }
@@ -205,7 +254,10 @@ impl VideoView {
                     wide_hole = hole.map(at);
                 }
             }
+            #[cfg(windows)]
             let cb = egui::PaintCallback { rect, callback: Arc::new(VideoCallback(Arc::new(Paint { surface: self.surface.clone(), draws }))) };
+            #[cfg(target_os = "macos")]
+            let cb = egui_wgpu::Callback::new_paint_callback(rect, Paint { surface: self.surface.clone(), draws, rect });
             ui.painter().with_clip_rect(rect.intersect(ui.clip_rect())).add(cb);
         }
         let picture = Rect::from_min_size(Pos2::new(rect.left() + bx, rect.top() + by), Vec2::new(bw, bh));

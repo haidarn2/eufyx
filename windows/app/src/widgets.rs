@@ -291,7 +291,7 @@ pub fn page_header(ui: &mut Ui, title: &str, back: bool, refresh: bool) -> (bool
     text(ui, Pos2::new(x, rect.center().y), Align2::LEFT_CENTER, title, bold(if back { 18.0 } else { 20.0 }), TEXT);
     let mut r = false;
     if refresh {
-        r = icon_button(ui, Pos2::new(rect.right() - 28.0, rect.center().y), 40.0, Icon::Refresh, 20.0, TEXT, Id::unique(("hdr-refresh", title)), true).on_hover_text("Refresh (F5)").clicked();
+        r = icon_button(ui, Pos2::new(rect.right() - 28.0, rect.center().y), 40.0, Icon::Refresh, 20.0, TEXT, Id::unique(("hdr-refresh", title)), true).on_hover_text(crate::util::REFRESH_HINT).clicked();
     }
     (b, r)
 }

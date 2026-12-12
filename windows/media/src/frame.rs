@@ -1,13 +1,21 @@
-//! A decoded picture: an NV12 texture (array slice) on the shared device, ready to draw.
+//! A decoded picture, ready to draw: on Windows an NV12 texture (array slice) on the shared device, on macOS an NV12
+//! Core Video pixel buffer.
 
 use std::sync::Arc;
 
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D::D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D11::*;
+#[cfg(windows)]
 use windows::Win32::Graphics::Dxgi::Common::*;
+#[cfg(windows)]
 use windows::Win32::Media::MediaFoundation::IMFSample;
 
+#[cfg(windows)]
 use crate::util::SendCom;
+#[cfg(target_os = "macos")]
+pub(crate) use crate::vt::Surface;
 
 /// YCbCr → RGB matrix of a stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -25,6 +33,29 @@ pub struct ColorSpace {
     pub full_range: bool,
 }
 
+/// The YCbCr → RGB rows for a colour space (with the range expansion folded in): R = dot(row 0, (Y, Cb, Cr, 1)), …
+pub(crate) fn matrix(c: ColorSpace) -> [[f32; 4]; 3] {
+    let (kr, kb) = match c.matrix {
+        Matrix::Bt601 => (0.299, 0.114),
+        Matrix::Bt709 => (0.2126, 0.0722),
+        Matrix::Bt2020 => (0.2627, 0.0593),
+    };
+    let kg = 1.0 - kr - kb;
+    let (ys, yo, cs) = if c.full_range { (1.0, 0.0, 1.0) } else { (255.0 / 219.0, 16.0 / 255.0, 255.0 / 224.0) };
+    let co = 128.0 / 255.0;
+    let r_cr = 2.0 * (1.0 - kr) * cs;
+    let b_cb = 2.0 * (1.0 - kb) * cs;
+    let g_cb = 2.0 * kb * (1.0 - kb) / kg * cs;
+    let g_cr = 2.0 * kr * (1.0 - kr) / kg * cs;
+    let yoff = -ys * yo;
+    [
+        [ys, 0.0, r_cr, yoff - r_cr * co],
+        [ys, -g_cb, -g_cr, yoff + (g_cb + g_cr) * co],
+        [ys, b_cb, 0.0, yoff - b_cb * co],
+    ]
+    .map(|r| r.map(|v: f64| v as f32))
+}
+
 impl ColorSpace {
     /// From H.26x VUI `matrix_coeffs` (None: not signalled: BT.601 below 720 lines, else BT.709).
     pub fn from_vui(matrix_coeffs: Option<u8>, full_range: bool, height: u32) -> Self {
@@ -40,6 +71,7 @@ impl ColorSpace {
 
 /// One NV12 picture in GPU memory: an array slice of a texture, with shader views of its two planes. Held by
 /// the decoder (as a reference picture) and by frames (on screen); it's reused only once nobody holds it.
+#[cfg(windows)]
 pub struct Surface {
     pub(crate) texture: ID3D11Texture2D,
     pub(crate) slice: u32,
@@ -51,6 +83,7 @@ pub struct Surface {
     pub(crate) _sample: Option<SendCom<IMFSample>>,
 }
 
+#[cfg(windows)]
 impl Surface {
     /// Shader views of a texture's slice: R8 (luma) and R8G8 (chroma), as Texture2DArray views of one slice.
     pub(crate) fn views(device: &ID3D11Device, texture: &ID3D11Texture2D, slice: u32) -> windows::core::Result<(ID3D11ShaderResourceView, ID3D11ShaderResourceView)> {
@@ -119,6 +152,7 @@ pub struct VideoFrame {
     pub decoder: &'static str,
 }
 
+#[cfg(windows)]
 impl VideoFrame {
     /// The NV12 texture and its array slice (for apps that draw it their own way).
     pub fn texture(&self) -> (&ID3D11Texture2D, u32) { (&self.surface.texture, self.surface.slice) }
@@ -127,6 +161,7 @@ impl VideoFrame {
     pub fn uv_rect(&self) -> [f32; 4] { self.uv_rect }
 }
 
+#[cfg(windows)]
 impl VideoFrame {
     /// Copy the picture back to the CPU as tightly packed NV12 (width x height, then the interleaved chroma).
     /// Slow (waits for the GPU): for tests and snapshots only.
@@ -177,10 +212,12 @@ impl VideoFrame {
 
 /// Measures when a decoded picture is really in its texture: copies a 2x2 corner of it into a staging texture and
 /// maps that, which waits for the decode (and the copy) to finish. Timing diagnostics only.
+#[cfg(windows)]
 pub(crate) struct ReadyProbe {
     staging: ID3D11Texture2D,
 }
 
+#[cfg(windows)]
 impl ReadyProbe {
     pub(crate) fn new(device: &ID3D11Device) -> windows::core::Result<ReadyProbe> {
         let desc = D3D11_TEXTURE2D_DESC {

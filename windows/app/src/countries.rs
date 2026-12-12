@@ -45,7 +45,12 @@ pub fn search(q: &str) -> Vec<(&'static str, &'static str)> {
     scored.into_iter().map(|s| s.1).collect()
 }
 
+/// The region set in macOS (System Settings → General → Language & Region), when it's a country.
+#[cfg(target_os = "macos")]
+pub fn detected() -> Option<String> { crate::mac::image::region().filter(|s| is_valid(s)).map(|s| s.to_uppercase()) }
+
 /// The region set in Windows (Settings → Time & language → Region), when it's a country.
+#[cfg(windows)]
 pub fn detected() -> Option<String> {
     let mut buf = [0u16; 16];
     let n = unsafe { windows::Win32::Globalization::GetUserDefaultGeoName(&mut buf) };

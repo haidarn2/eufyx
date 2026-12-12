@@ -77,14 +77,25 @@ pub fn settings_sections(c: &mut Ui, m: &mut Model, alerts: &Alerts) -> Option<N
             nav = Some(Nav::Notifications);
         }
     });
-    section_icon(c, Some(Icon::Panel), "Windows", |ui| {
+    let mac = cfg!(target_os = "macos");
+    section_icon(c, Some(Icon::Panel), if mac { "macOS" } else { "Windows" }, |ui| {
         let tray = m.settings.tray_on_close();
-        if toggle_row(ui, Icon::Collapse, "Keep running in the tray when closed", "Closing the window leaves eufyX in the notification area, so notifications keep coming.", tray, Id::unique("set-tray")) {
+        let (title, sub) = if mac {
+            ("Keep running in the menu bar when closed", "Closing the window leaves eufyX in the menu bar, so notifications keep coming.")
+        } else {
+            ("Keep running in the tray when closed", "Closing the window leaves eufyX in the notification area, so notifications keep coming.")
+        };
+        if toggle_row(ui, Icon::Collapse, title, sub, tray, Id::unique("set-tray")) {
             m.settings.set_tray_on_close(!tray);
         }
         row_divider(ui);
         let auto = m.settings.start_with_windows();
-        if toggle_row(ui, Icon::Power, "Start with Windows (in the tray)", "Sign in to Windows and eufyX starts, hidden in the notification area.", auto, Id::unique("set-autostart")) {
+        let (title, sub) = if mac {
+            ("Open at login (in the menu bar)", "Log in to your Mac and eufyX starts, hidden in the menu bar.")
+        } else {
+            ("Start with Windows (in the tray)", "Sign in to Windows and eufyX starts, hidden in the notification area.")
+        };
+        if toggle_row(ui, Icon::Power, title, sub, auto, Id::unique("set-autostart")) {
             m.settings.set_start_with_windows(!auto);
             crate::tray::set_autostart(!auto);
         }
@@ -116,7 +127,7 @@ pub fn show(ui: &mut Ui, m: &mut Model, alerts: &Alerts) -> Option<Nav> {
             }
             row_divider(ui);
             let msg: Option<String> = ui.ctx().data(|d| d.get_temp(msg_id));
-            let sub = msg.unwrap_or_else(|| "Shows what an event looks like. Windows' own settings decide whether it pops up.".into());
+            let sub = msg.unwrap_or_else(|| if cfg!(target_os = "macos") { "Shows what an event looks like. macOS's own settings decide whether it pops up." } else { "Shows what an event looks like. Windows' own settings decide whether it pops up." }.into());
             if action_row(ui, Icon::Bell, "Send a test notification", &sub, false, Id::unique("notify-test")) {
                 let cam = m.home.cameras.first().map(|d| (d.sn.clone(), d.name.clone()));
                 let pic = cam.as_ref().filter(|_| m.settings.notify_picture()).and_then(|(sn, _)| m.cache.picture(sn)).map(|p| p.0);

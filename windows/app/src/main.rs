@@ -1,5 +1,6 @@
-//! eufyX for Windows: a native app (no runtime). One Direct3D 11 device draws the UI (egui, our own painter) and the
-//! video (decoded on the GPU into textures on the same device by eufy-media), so a frame never leaves the GPU.
+//! eufyX for Windows and macOS: a native app (no runtime). On Windows one Direct3D 11 device draws the UI (egui, our
+//! own painter) and the video (decoded on the GPU into textures on the same device by eufy-media), so a frame never
+//! leaves the GPU. On macOS wgpu (Metal) draws both; VideoToolbox decodes.
 //!
 //! Redraws happen only on input, a background result, an animation, or a new video frame: idle, it does nothing.
 #![windows_subsystem = "windows"]
@@ -19,6 +20,7 @@ mod events;
 mod files;
 mod flags;
 mod fps_log;
+#[cfg_attr(target_os = "macos", path = "mac/gfx.rs")]
 mod gfx;
 mod grid;
 mod grid_layout;
@@ -30,6 +32,9 @@ mod lock_page;
 mod model;
 mod notify;
 mod notify_page;
+#[cfg(target_os = "macos")]
+mod mac;
+#[cfg(windows)]
 mod painter;
 mod people;
 mod player;
@@ -44,10 +49,14 @@ mod signin;
 mod store;
 mod theme;
 mod timeline;
+#[cfg_attr(target_os = "macos", path = "mac/toast.rs")]
+mod toast;
+#[cfg_attr(target_os = "macos", path = "mac/tray.rs")]
 mod tray;
 mod updates;
 mod util;
 mod video;
+#[cfg(windows)]
 mod window_style;
 mod wheel;
 mod widgets;
@@ -56,7 +65,9 @@ mod zones;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+#[cfg(windows)]
 use windows::Win32::Foundation::HWND;
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
@@ -77,6 +88,8 @@ pub enum UserEvent {
     Open(String),
     /// The PC woke from sleep: reconnect what lives on a connection (the notifications' link to Google).
     Wake,
+    /// Close the window as its close button does (macOS: ⌘W).
+    Close,
 }
 
 /// How long the window may be minimised before streams and HomeBase sessions are dropped (as on Android).
@@ -85,6 +98,7 @@ const BACKGROUND_GRACE: Duration = Duration::from_secs(3);
 struct Running {
     window: Arc<Window>,
     gfx: gfx::Gfx,
+    #[cfg(windows)]
     painter: painter::Painter,
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
@@ -101,6 +115,8 @@ struct Running {
     /// The frame-rate test (`EUFYX_FPS_TEST`, see fps_log): when it starts and ends.
     fps_test: Option<(Instant, Instant)>,
     fps_test_began: Option<Instant>,
+    /// The keyboard's modifiers now (for the window's own shortcuts).
+    mods: winit::keyboard::ModifiersState,
 }
 
 struct App {
@@ -110,6 +126,8 @@ struct App {
     start_hidden: bool,
     /// Maximise when first shown (a hidden window can't be created maximised: that would show it).
     maximize_on_show: bool,
+    /// Quitting has saved and closed everything (macOS also quits from its own menu, through `exiting`).
+    closed: bool,
 }
 
 impl App {
@@ -146,14 +164,20 @@ impl App {
         let built = Instant::now();
         r.gfx.begin(bg);
         let waited = Instant::now();
-        r.painter.update_textures(&r.gfx.ctx, &textures);
-        if let Err(e) = r.painter.paint(&r.gfx.ctx, r.gfx.size, ppp, &prims) {
-            eprintln!("paint: {e}");
+        #[cfg(windows)]
+        {
+            r.painter.update_textures(&r.gfx.ctx, &textures);
+            if let Err(e) = r.painter.paint(&r.gfx.ctx, r.gfx.size, ppp, &prims) {
+                eprintln!("paint: {e}");
+            }
+            r.gfx.present(true);
         }
-        r.gfx.present(true);
+        #[cfg(target_os = "macos")]
+        r.gfx.paint(&textures, &prims, ppp);
         if let Some(f) = r.fps.as_mut() {
             f.frame(fps_log::Marks { start: started, built, waited, end: Instant::now() });
         }
+        #[cfg(windows)]
         r.painter.free_textures(&textures);
         textures.clear();
         // egui asks for the next frame after a delay (animations, timers), or not at all (idle: no work).
@@ -191,6 +215,15 @@ impl App {
     }
 
     fn quit(&mut self, el: &ActiveEventLoop) {
+        self.close();
+        el.exit();
+    }
+
+    /// Save the window's size, stop everything and take the tray icon away (once).
+    fn close(&mut self) {
+        if std::mem::replace(&mut self.closed, true) {
+            return;
+        }
         if let Some(r) = self.running.as_mut() {
             App::save_window(r);
             r.app.close();
@@ -198,7 +231,31 @@ impl App {
         tray::remove();
         // Let the settings writer finish.
         std::thread::sleep(Duration::from_millis(50));
-        el.exit();
+    }
+
+    /// The window's close button (or ⌘W): into the tray while it keeps notifications coming, else quit.
+    fn close_window(&mut self, el: &ActiveEventLoop) {
+        let Some(r) = self.running.as_mut() else { return };
+        if r.app.model.settings.tray_on_close() && tray::installed() {
+            // Into the tray: the app keeps running (notifications). Closing means done watching: streams stop
+            // now (not after the grace period a minimise gets), so nothing plays on behind the taskbar.
+            App::save_window(r);
+            #[cfg(target_os = "macos")]
+            mac::window::hide(&r.window);
+            #[cfg(windows)]
+            r.window.set_visible(false);
+            App::set_hidden(r, true);
+            if !r.backgrounded {
+                r.backgrounded = true;
+                r.app.on_background();
+            }
+            if !r.app.model.settings.tray_hint_shown() {
+                r.app.model.settings.set_tray_hint_shown();
+                r.app.alerts.tray_hint();
+            }
+        } else {
+            self.quit(el);
+        }
     }
 
     fn set_hidden(r: &mut Running, hidden: bool) {
@@ -225,11 +282,20 @@ impl ApplicationHandler<UserEvent> for App {
         let saved = settings::Settings::load().window();
         let (w, h, max) = saved.unwrap_or((1280.0, 820.0, false));
         // The app icon embedded by build.rs (resource 1): title bar (small) and taskbar / Alt+Tab (large).
+        #[cfg(windows)]
         use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
+        #[cfg(windows)]
         let icon = |px: u32| winit::window::Icon::from_resource(1, Some(winit::dpi::PhysicalSize::new(px, px))).ok();
-        let attrs = Window::default_attributes()
-            .with_window_icon(icon(32))
-            .with_taskbar_icon(icon(256))
+        let attrs = Window::default_attributes();
+        #[cfg(windows)]
+        let attrs = attrs.with_window_icon(icon(32)).with_taskbar_icon(icon(256));
+        // (macOS: the title bar takes the app's colour, the title drawn over it; the Dock icon is the bundle's.)
+        #[cfg(target_os = "macos")]
+        let attrs = {
+            use winit::platform::macos::WindowAttributesExtMacOS;
+            attrs.with_titlebar_transparent(true)
+        };
+        let attrs = attrs
             .with_title("eufyX")
             .with_theme(Some(winit::window::Theme::Dark))
             .with_inner_size(winit::dpi::LogicalSize::new(w.max(480.0), h.max(360.0)))
@@ -238,22 +304,36 @@ impl ApplicationHandler<UserEvent> for App {
             .with_maximized(max && !self.start_hidden);
         self.maximize_on_show = max && self.start_hidden;
         let window = Arc::new(el.create_window(attrs).expect("window"));
-        // Again once the window exists: the attribute alone left the taskbar showing Windows' generic icon.
-        {
-            use winit::platform::windows::WindowExtWindows;
-            window.set_taskbar_icon(icon(256));
-        }
-        let hwnd = match window.window_handle().expect("handle").as_raw() {
-            RawWindowHandle::Win32(h) => HWND(h.hwnd.get() as _),
-            _ => unreachable!(),
-        };
-        window_style::apply(hwnd);
         let size = window.inner_size();
-        // One device for UI and video: the media crate's (hardware, video support, multithread protected).
-        let gpu = eufy_media::Gpu::new().expect("Direct3D 11 device");
-        let gfx = gfx::Gfx::new(hwnd, gpu.device().clone(), gpu.context().clone(), [size.width, size.height]).expect("swap chain");
-        let painter = painter::Painter::new(gpu.device()).expect("painter");
-        let renderer = Arc::new(eufy_media::VideoRenderer::new(gpu.device()).expect("video renderer"));
+        #[cfg(windows)]
+        let (gpu, gfx, painter, renderer) = {
+            // Again once the window exists: the attribute alone left the taskbar showing Windows' generic icon.
+            {
+                use winit::platform::windows::WindowExtWindows;
+                window.set_taskbar_icon(icon(256));
+            }
+            let hwnd = match window.window_handle().expect("handle").as_raw() {
+                RawWindowHandle::Win32(h) => HWND(h.hwnd.get() as _),
+                _ => unreachable!(),
+            };
+            window_style::apply(hwnd);
+            // One device for UI and video: the media crate's (hardware, video support, multithread protected).
+            let gpu = eufy_media::Gpu::new().expect("Direct3D 11 device");
+            let gfx = gfx::Gfx::new(hwnd, gpu.device().clone(), gpu.context().clone(), [size.width, size.height]).expect("swap chain");
+            let painter = painter::Painter::new(gpu.device()).expect("painter");
+            let renderer = Arc::new(eufy_media::VideoRenderer::new(gpu.device()).expect("video renderer"));
+            (gpu, gfx, painter, renderer)
+        };
+        #[cfg(target_os = "macos")]
+        let (gpu, gfx, renderer) = {
+            mac::window::style(&window);
+            // The menu-bar icon, the Dock icon's click and waking from sleep need the running application.
+            tray::install();
+            let gpu = eufy_media::Gpu::new().expect("media");
+            let gfx = gfx::Gfx::new(window.clone(), [size.width, size.height]).expect("Metal");
+            let renderer = gfx.video.clone();
+            (gpu, gfx, renderer)
+        };
         let egui_ctx = egui::Context::default();
         theme::apply(&egui_ctx);
         let proxy = self.proxy.clone();
@@ -273,13 +353,14 @@ impl ApplicationHandler<UserEvent> for App {
         let app = app::App::new(&egui_ctx, app::Media { gpu, renderer, repaint });
         window.request_redraw();
         let hidden_since = self.start_hidden.then(Instant::now);
-        self.running = Some(Running { window, gfx, painter, egui_ctx, egui_state, app, repaint_at: None, hidden_since, backgrounded: false, autoscroll: Default::default(), wheel: Default::default(), fps: fps_log::FpsLog::from_env(), refresh: (1.0 / 60.0, None), fps_test: fps_log::test_window(), fps_test_began: None });
+        self.running = Some(Running { window, gfx, #[cfg(windows)] painter, egui_ctx, egui_state, app, repaint_at: None, hidden_since, backgrounded: false, autoscroll: Default::default(), wheel: Default::default(), fps: fps_log::FpsLog::from_env(), refresh: (1.0 / 60.0, None), fps_test: fps_log::test_window(), fps_test_began: None, mods: Default::default() });
     }
 
     fn user_event(&mut self, el: &ActiveEventLoop, ev: UserEvent) {
         match ev {
             UserEvent::Show => self.show_window(),
             UserEvent::Quit => self.quit(el),
+            UserEvent::Close => self.close_window(el),
             UserEvent::Open(link) => {
                 self.show_window();
                 if let Some(r) = self.running.as_mut() {
@@ -311,26 +392,11 @@ impl ApplicationHandler<UserEvent> for App {
         let resp = r.egui_state.on_window_event(&r.window, &event);
         match event {
             WindowEvent::CloseRequested => {
-                if r.app.model.settings.tray_on_close() && tray::installed() {
-                    // Into the tray: the app keeps running (notifications). Closing means done watching: streams stop
-                    // now (not after the grace period a minimise gets), so nothing plays on behind the taskbar.
-                    App::save_window(r);
-                    r.window.set_visible(false);
-                    App::set_hidden(r, true);
-                    if !r.backgrounded {
-                        r.backgrounded = true;
-                        r.app.on_background();
-                    }
-                    if !r.app.model.settings.tray_hint_shown() {
-                        r.app.model.settings.set_tray_hint_shown();
-                        r.app.alerts.tray_hint();
-                    }
-                } else {
-                    self.quit(el);
-                }
+                self.close_window(el);
                 return;
             }
             WindowEvent::Resized(s) => {
+                #[allow(clippy::let_unit_value)]
                 let _ = r.gfx.resize([s.width, s.height]);
                 // (Hidden in the tray counts as minimised.)
                 let minimized = s.width == 0 || s.height == 0 || r.window.is_visible() == Some(false);
@@ -338,11 +404,19 @@ impl ApplicationHandler<UserEvent> for App {
                 r.window.request_redraw();
             }
             WindowEvent::Occluded(o) => App::set_hidden(r, o || r.window.is_visible() == Some(false)),
+            WindowEvent::ModifiersChanged(m) => r.mods = m.state(),
             WindowEvent::KeyboardInput { event: ref k, .. } if k.state.is_pressed() => {
                 use winit::keyboard::{Key, NamedKey};
-                if k.logical_key == Key::Named(NamedKey::F11) {
+                // (macOS: also ⌃⌘F, its usual full-screen keys.)
+                let mods = r.mods;
+                let mac_fs = cfg!(target_os = "macos") && mods.super_key() && mods.control_key() && k.logical_key == Key::Character("f".into());
+                if k.logical_key == Key::Named(NamedKey::F11) || mac_fs {
                     let fs = if r.window.fullscreen().is_some() { None } else { Some(Fullscreen::Borderless(None)) };
                     r.window.set_fullscreen(fs);
+                }
+                // ⌘W closes the window, as the close button does (later: this frame's input is still being taken in).
+                if cfg!(target_os = "macos") && mods.super_key() && !mods.control_key() && k.logical_key == Key::Character("w".into()) {
+                    let _ = self.proxy.send_event(UserEvent::Close);
                 }
                 // Esc leaves full screen first (when not in the player, where Esc also goes back).
                 if k.logical_key == Key::Named(NamedKey::Escape) && r.window.fullscreen().is_some() && !r.app.in_player() {
@@ -359,6 +433,9 @@ impl ApplicationHandler<UserEvent> for App {
             r.window.request_redraw();
         }
     }
+
+    /// macOS quits from its own menu (⌘Q) or at log-out without asking us first: save and close here too.
+    fn exiting(&mut self, _el: &ActiveEventLoop) { self.close(); }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         let Some(r) = self.running.as_mut() else { return };
@@ -415,7 +492,9 @@ fn main() {
     let start_hidden = std::env::args().any(|a| a == "--tray");
     // One copy: a second launch shows the first one's window (unless it's Windows starting us again) and exits.
     // (Started by an update: wait for the old copy to quit first.)
+    // (macOS: a second copy of the app bundle is never started; one run outside it just leaves.)
     if !updates::wait_for_old_copy(tray::claim_single_instance) {
+        #[cfg(windows)]
         if !start_hidden {
             tray::show_other_instance();
         }
@@ -423,6 +502,7 @@ fn main() {
     }
     updates::after_start();
     // Before any window: the identity toasts and the taskbar go by.
+    #[cfg(windows)]
     tray::register_app_id();
     if settings::Settings::load().start_with_windows() {
         // (Again each start: the exe may have moved.)
@@ -430,8 +510,10 @@ fn main() {
     }
     let event_loop = EventLoop::<UserEvent>::with_user_event().build().expect("event loop");
     tray::set_proxy(event_loop.create_proxy());
+    // (macOS: the menu-bar icon comes with the window, once the application runs; it's always there.)
+    #[cfg(windows)]
     tray::install();
-    let start_hidden = start_hidden && tray::installed();
-    let mut app = App { proxy: event_loop.create_proxy(), running: None, start_hidden, maximize_on_show: false };
+    let start_hidden = start_hidden && (cfg!(target_os = "macos") || tray::installed());
+    let mut app = App { proxy: event_loop.create_proxy(), running: None, start_hidden, maximize_on_show: false, closed: false };
     event_loop.run_app(&mut app).expect("run");
 }

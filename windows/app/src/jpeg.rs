@@ -1,18 +1,24 @@
-//! Camera pictures: JPEG → an egui image at about the size it's shown, decoded by Windows (WIC). WIC's JPEG decoder
-//! scales in the DCT when asked for a smaller size, so a 4K snapshot costs a fraction of a full decode. A stacked
-//! dual-lens picture (taller than wide: wide lens on top, PTZ lens below) can keep just one lens. Runs off the UI
-//! thread.
+//! Camera pictures: JPEG → an egui image at about the size it's shown, decoded by the system (WIC on Windows, ImageIO
+//! on macOS: `mac/image.rs`). Both scale in the decoder when asked for a smaller size, so a 4K snapshot costs a
+//! fraction of a full decode. A stacked dual-lens picture (taller than wide: wide lens on top, PTZ lens below) can keep
+//! just one lens. Runs off the UI thread.
 
+#[cfg(windows)]
 use std::cell::RefCell;
 
+#[cfg(windows)]
 use windows::core::GUID;
+#[cfg(windows)]
 use windows::Win32::Graphics::Imaging::*;
+#[cfg(windows)]
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 
+#[cfg(windows)]
 thread_local! {
     static FACTORY: RefCell<Option<IWICImagingFactory>> = const { RefCell::new(None) };
 }
 
+#[cfg(windows)]
 fn factory() -> Option<IWICImagingFactory> {
     FACTORY.with(|f| {
         let mut f = f.borrow_mut();
@@ -39,6 +45,12 @@ pub enum Keep {
 
 /// Decode `jpeg` to at most `max_w` pixels wide (never upscaled), cropped to one lens by `keep` when it's stacked
 /// ([crate::video::stacked]).
+#[cfg(target_os = "macos")]
+pub fn decode(jpeg: &[u8], max_w: u32, keep: Keep) -> Option<egui::ColorImage> { crate::mac::image::decode(jpeg, max_w, keep) }
+
+/// Decode `jpeg` to at most `max_w` pixels wide (never upscaled), cropped to one lens by `keep` when it's stacked
+/// ([crate::video::stacked]).
+#[cfg(windows)]
 pub fn decode(jpeg: &[u8], max_w: u32, keep: Keep) -> Option<egui::ColorImage> {
     let f = factory()?;
     unsafe {
@@ -77,7 +89,7 @@ pub fn decode(jpeg: &[u8], max_w: u32, keep: Keep) -> Option<egui::ColorImage> {
     }
 }
 
-/// Decode at full size (captcha pictures: small, any format WIC reads, PNG included).
+/// Decode at full size (captcha pictures: small, any format the system reads, PNG included).
 pub fn decode_any(bytes: &[u8]) -> Option<egui::ColorImage> { decode(bytes, 4096, Keep::Whole) }
 
 #[cfg(test)]

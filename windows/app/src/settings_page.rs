@@ -70,15 +70,19 @@ pub fn show(ui: &mut Ui, m: &mut Model, alerts: &crate::notify::Alerts, updates:
             key_row(ui, "M", "Sound on or off");
             key_row(ui, "L", "Go live");
             key_row(ui, "Esc", "Back");
-            key_row(ui, "F5", "Refresh");
-            key_row(ui, "F11", "Full screen");
-            key_row(ui, "Wheel / drag", "Zoom and pan the picture");
+            let mac = cfg!(target_os = "macos");
+            key_row(ui, if mac { "⌘R or F5" } else { "F5" }, "Refresh");
+            key_row(ui, if mac { "⌃⌘F or F11" } else { "F11" }, "Full screen");
+            if mac {
+                key_row(ui, "⌘W", "Close the window");
+            }
+            key_row(ui, if mac { "Scroll, pinch / drag" } else { "Wheel / drag" }, "Zoom and pan the picture");
             ui.add_space(6.0);
         });
         section_icon(&mut c, Some(Icon::Info), "About", |ui| {
             let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 50.0), Sense::hover());
             icons::paint_at(ui.painter(), Icon::Info, Pos2::new(r.left() + 23.0, r.center().y), 18.0, MUTED);
-            text(ui, Pos2::new(r.left() + 42.0, r.center().y), Align2::LEFT_CENTER, "eufyX for Windows", font(15.0), TEXT);
+            text(ui, Pos2::new(r.left() + 42.0, r.center().y), Align2::LEFT_CENTER, if cfg!(target_os = "macos") { "eufyX for macOS" } else { "eufyX for Windows" }, font(15.0), TEXT);
             text(ui, Pos2::new(r.right() - 16.0, r.center().y), Align2::RIGHT_CENTER, format!("Version {}", env!("CARGO_PKG_VERSION")), font(13.0), MUTED);
             updates.settings_rows(ui, m);
         });

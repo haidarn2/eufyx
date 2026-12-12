@@ -1,14 +1,19 @@
 //! Where saved pictures and videos go (the user's Pictures\eufyX and Videos\eufyX, wherever Windows keeps those
-//! folders), their names, and a decoded frame → JPEG (Windows' own encoder, WIC). `EUFYX_SAVE_DIR` puts both in one
-//! folder instead (tests).
+//! folders; Pictures/eufyX and Movies/eufyX on macOS), their names, and a decoded frame → JPEG (the system's own
+//! encoder: WIC, or ImageIO). `EUFYX_SAVE_DIR` puts both in one folder instead (tests).
 
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
 use windows::core::{GUID, HSTRING};
+#[cfg(windows)]
 use windows::Win32::Graphics::Imaging::*;
+#[cfg(windows)]
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
+#[cfg(windows)]
 use windows::Win32::UI::Shell::{SHGetKnownFolderPath, FOLDERID_Pictures, FOLDERID_Videos, KF_FLAG_DEFAULT};
 
+#[cfg(windows)]
 fn known(id: &GUID, fallback: &str) -> PathBuf {
     unsafe {
         if let Ok(p) = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) {
@@ -22,16 +27,40 @@ fn known(id: &GUID, fallback: &str) -> PathBuf {
     PathBuf::from(std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into())).join(fallback)
 }
 
-fn dir(id: &GUID, fallback: &str) -> std::io::Result<PathBuf> {
-    let d = match std::env::var_os("EUFYX_SAVE_DIR") { Some(d) => PathBuf::from(d), None => known(id, fallback).join("eufyX") };
+/// The user's own folder of that name (macOS keeps them in the home folder, under fixed names).
+#[cfg(target_os = "macos")]
+fn known(name: &str) -> PathBuf { PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| ".".into())).join(name) }
+
+fn dir(base: PathBuf) -> std::io::Result<PathBuf> {
+    let d = match std::env::var_os("EUFYX_SAVE_DIR") { Some(d) => PathBuf::from(d), None => base.join("eufyX") };
     std::fs::create_dir_all(&d)?;
     Ok(d)
 }
 
 /// Pictures\eufyX (made if needed).
-pub fn pictures_dir() -> std::io::Result<PathBuf> { dir(&FOLDERID_Pictures, "Pictures") }
+#[cfg(windows)]
+pub fn pictures_dir() -> std::io::Result<PathBuf> { dir(known(&FOLDERID_Pictures, "Pictures")) }
 /// Videos\eufyX (made if needed).
-pub fn videos_dir() -> std::io::Result<PathBuf> { dir(&FOLDERID_Videos, "Videos") }
+#[cfg(windows)]
+pub fn videos_dir() -> std::io::Result<PathBuf> { dir(known(&FOLDERID_Videos, "Videos")) }
+/// Pictures/eufyX (made if needed).
+#[cfg(target_os = "macos")]
+pub fn pictures_dir() -> std::io::Result<PathBuf> { dir(known("Pictures")) }
+/// Movies/eufyX (made if needed).
+#[cfg(target_os = "macos")]
+pub fn videos_dir() -> std::io::Result<PathBuf> { dir(known("Movies")) }
+
+/// Show a saved file in Explorer / the Finder, selected.
+pub fn reveal(p: &Path) {
+    #[cfg(windows)]
+    {
+        // (Explorer wants /select,"path" as is: a whole quoted argument, as .arg() makes one, opens Documents.)
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", p.display())).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("/usr/bin/open").arg("-R").arg(p).spawn();
+}
 
 /// A file name from a camera name and a moment ("yyyy-MM-dd HH.mm.ss"), safe for Windows.
 pub fn clean_name(s: &str) -> String {
@@ -61,7 +90,7 @@ pub fn stamp_of(s: &str) -> String { s.replace(':', ".") }
 pub fn short(p: &Path) -> String {
     let parent = p.parent().unwrap_or(p);
     let names: Vec<String> = parent.iter().rev().take(2).map(|s| s.to_string_lossy().to_string()).collect();
-    format!("{}\\{}", names.get(1).cloned().unwrap_or_default(), names.first().cloned().unwrap_or_default())
+    format!("{}{}{}", names.get(1).cloned().unwrap_or_default(), std::path::MAIN_SEPARATOR, names.first().cloned().unwrap_or_default())
 }
 
 /// Tightly packed NV12 (`w`×`h`) → BGR24 rows, keeping rows `y0..y0+rows` (a lens of a stacked dual-lens picture).
@@ -90,7 +119,12 @@ pub fn nv12_to_bgr(nv12: &[u8], w: usize, h: usize, y0: usize, rows: usize, bt70
     out
 }
 
+/// Write BGR24 rows as a JPEG (ImageIO's encoder).
+#[cfg(target_os = "macos")]
+pub fn write_jpeg(path: &Path, w: u32, h: u32, bgr: &[u8]) -> Result<(), String> { crate::mac::image::write_jpeg(path, w, h, bgr) }
+
 /// Write BGR24 rows as a JPEG (WIC's encoder, its default quality).
+#[cfg(windows)]
 pub fn write_jpeg(path: &Path, w: u32, h: u32, bgr: &[u8]) -> windows::core::Result<()> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -123,7 +157,8 @@ mod tests {
         assert_eq!(clean_name("Front: door/1?"), "Front_ door_1_");
         assert_eq!(clean_name("  "), "camera");
         assert_eq!(stamp_of("2026-12-06 14:03:22"), "2026-12-06 14.03.22");
-        assert_eq!(short(Path::new("C:\\Users\\x\\Pictures\\eufyX\\a.jpg")), "Pictures\\eufyX");
+        let p: PathBuf = ["Users", "x", "Pictures", "eufyX", "a.jpg"].iter().collect();
+        assert_eq!(short(&p), format!("Pictures{}eufyX", std::path::MAIN_SEPARATOR));
     }
 
     #[test]

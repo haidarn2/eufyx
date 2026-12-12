@@ -482,7 +482,7 @@ fn brand(ui: &mut Ui, center: bool, subtitle: Option<&str>) {
 
 fn privacy(ui: &mut Ui) {
     let w = ui.available_width().min(420.0);
-    let g = ui.painter().layout("Your password goes straight from this computer to eufy and is never stored. The session is kept encrypted for your Windows account (DPAPI). This app signs in on eufy's web-portal slot, so your phones stay signed in.".to_string(), font(12.0), MUTED, w - 22.0);
+    let g = ui.painter().layout(if cfg!(target_os = "macos") { "Your password goes straight from this computer to eufy and is never stored. The session is kept encrypted for your Mac account (its key is in your Keychain). This app signs in on eufy's web-portal slot, so your phones stay signed in." } else { "Your password goes straight from this computer to eufy and is never stored. The session is kept encrypted for your Windows account (DPAPI). This app signs in on eufy's web-portal slot, so your phones stay signed in." }.to_string(), font(12.0), MUTED, w - 22.0);
     let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), g.size().y), Sense::hover());
     let x0 = r.left() + (r.width() - w) / 2.0;
     icons::paint_at(ui.painter(), Icon::Lock, Pos2::new(x0 + 7.0, r.top() + 8.0), 14.0, MUTED);

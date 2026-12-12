@@ -1,5 +1,7 @@
 //! The Android app's palette and type (ui/Theme.kt), as egui style.
 
+use std::sync::Arc;
+
 use egui::{Color32, CornerRadius, FontFamily, FontId, Stroke, TextStyle, Visuals};
 
 pub const BG: Color32 = Color32::from_rgb(0x0C, 0x0E, 0x12);
@@ -53,29 +55,53 @@ pub fn apply(ctx: &egui::Context) {
         s.spacing.item_spacing = egui::vec2(10.0, 8.0);
         s.spacing.button_padding = egui::vec2(12.0, 6.0);
     });
-    // Segoe UI Variable / Segoe UI (Windows' own) when present, for native-looking text.
+    // The system's own faces when present, for native-looking text: Segoe UI on Windows, San Francisco on macOS.
     let mut fonts = egui::FontDefinitions::default();
-    for (name, path) in [("segoe", r"C:\Windows\Fonts\segoeui.ttf"), ("segoe-sb", r"C:\Windows\Fonts\seguisb.ttf"), ("consolas", r"C:\Windows\Fonts\consola.ttf")] {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts.font_data.insert(name.into(), egui::FontData::from_owned(bytes).into());
+    let mut files: Vec<(&str, Arc<Vec<u8>>)> = Vec::new();
+    for (name, path, weight) in SYSTEM_FONTS {
+        let bytes = match files.iter().find(|f| f.0 == path) {
+            Some(f) => f.1.clone(),
+            None => match std::fs::read(path) {
+                Ok(b) => {
+                    files.push((path, Arc::new(b)));
+                    files.last().unwrap().1.clone()
+                }
+                Err(_) => continue,
+            },
+        };
+        let mut data = egui::FontData::from_blob(bytes, 0);
+        if let Some(w) = weight {
+            data.tweak.coords = egui::epaint::text::VariationCoords::new([("wght", w)]);
         }
+        fonts.font_data.insert(name.into(), data.into());
     }
-    if fonts.font_data.contains_key("segoe") {
-        fonts.families.get_mut(&FontFamily::Proportional).unwrap().insert(0, "segoe".into());
+    if fonts.font_data.contains_key("ui") {
+        fonts.families.get_mut(&FontFamily::Proportional).unwrap().insert(0, "ui".into());
     }
-    // Monospace (raw values, ids): Consolas, then Segoe for anything it lacks. Without a face of its own that family
-    // drew every character as a box.
+    // Monospace (raw values, ids): Consolas / SF Mono, then the UI face for anything it lacks. Without a face of its
+    // own that family drew every character as a box.
     let mono = fonts.families.entry(FontFamily::Monospace).or_default();
-    for (i, f) in ["consolas", "segoe"].into_iter().filter(|f| fonts.font_data.contains_key(*f)).enumerate() {
+    for (i, f) in ["mono", "ui"].into_iter().filter(|f| fonts.font_data.contains_key(*f)).enumerate() {
         mono.insert(i, f.into());
     }
-    if fonts.font_data.contains_key("segoe-sb") {
-        fonts.families.insert(FontFamily::Name("semibold".into()), vec!["segoe-sb".into(), "segoe".into()]);
+    if fonts.font_data.contains_key("ui-semibold") {
+        fonts.families.insert(FontFamily::Name("semibold".into()), vec!["ui-semibold".into(), "ui".into()]);
     } else {
         fonts.families.insert(FontFamily::Name("semibold".into()), fonts.families[&FontFamily::Proportional].clone());
     }
     ctx.set_fonts(fonts);
 }
+
+/// The system's faces: (name, file, weight for a variable font).
+#[cfg(windows)]
+const SYSTEM_FONTS: [(&str, &str, Option<f32>); 3] =
+    [("ui", r"C:\Windows\Fonts\segoeui.ttf", None), ("ui-semibold", r"C:\Windows\Fonts\seguisb.ttf", None), ("mono", r"C:\Windows\Fonts\consola.ttf", None)];
+#[cfg(target_os = "macos")]
+const SYSTEM_FONTS: [(&str, &str, Option<f32>); 3] = [
+    ("ui", "/System/Library/Fonts/SFNS.ttf", None),
+    ("ui-semibold", "/System/Library/Fonts/SFNS.ttf", Some(590.0)),
+    ("mono", "/System/Library/Fonts/SFNSMono.ttf", None),
+];
 
 /// The semibold face (titles).
 pub fn semibold(size: f32) -> FontId {

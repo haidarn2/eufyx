@@ -16,6 +16,7 @@ There are three apps, and features are expected in all three unless the user say
 | Web | `server.mjs`, `lib/`, `public/` | Node 24 server on `@mega-yfue/eufy-sdk` 0.6.0, plain-JS browser UI (no framework, no bundler) |
 | Android | `android/` | Kotlin, Jetpack Compose, MediaCodec; its own protocol core (no server) |
 | Windows | `windows/` | Rust, egui + winit on Direct3D 11, Media Foundation decoding; one `eufyx.exe` |
+| macOS | `windows/` (same crates) | The Windows app built for the Mac: wgpu on Metal, VideoToolbox, Core Audio; `eufyX.app` |
 
 All three talk to the HomeBase directly over eufy's P2P protocol (UDP). eufy's cloud handles sign-in, the device
 list, keys and push. Android and Windows also connect away from home (lookup servers, hole punching, relay).
@@ -43,6 +44,7 @@ android/app             Compose UI (ui/), media (decoder, pacer, recorder, Media
 windows/core            eufy-core: the protocol core, a Rust port of android/core; bin eufy-probe for the PC
 windows/media           eufy-media: decoding (Media Foundation / D3D11), presentation, WASAPI sound, MP4 recorder
 windows/app             eufyx: the app (one file per screen/feature: player_ui, grid, events, downloads, ptz_more, updates, zones, …)
+                        app/src/mac/, media/src/mac/: the macOS system layer; app/macos/: bundle.sh, Info.plist, icon.swift
 research/               measurements: eufy app features, HomeBase capabilities, probe results
 tools/                  diagnostic scripts for the web server (tools/README.md)
 reference/eufy-plugins/ eufy's device plugin scripts, local only and git-ignored (eufy's code: never commit)
@@ -102,8 +104,14 @@ screen), `EUFYX_SELFTEST` (`capture`, `ptzmore`, `lens`, `presets`, `download`, 
 (`%LOCALAPPDATA%\eufyX\log.txt`), `EUFYX_SAVE_DIR`, `EUFYX_IMPORT_SESSION`, `EUFYX_FPS_LOG` / `EUFYX_FPS_TEST`.
 For a signed-out run, point `APPDATA` / `LOCALAPPDATA` at a throwaway folder for that process.
 
+**macOS** (from `windows/`, on a Mac): `RUSTUP_TOOLCHAIN=stable cargo check -p eufyx` / `cargo test` (the pinned
+toolchain is Windows' MSVC one); `app/macos/bundle.sh` builds the universal `target/macos/eufyX.app` and
+`eufyx-<ver>-macos.zip` (ad-hoc signed, home folder remapped, debug map stripped). Code shared with Windows must
+still check for `x86_64-pc-windows-msvc`; OS-specific code goes behind `cfg(windows)` / `cfg(target_os = "macos")`.
+For a signed-out run point `HOME` at a throwaway folder. A notification needs the app run from its bundle.
+
 **Releases**: GitHub Releases on the public repo `haidarn2/eufyx`. Assets: `eufyx-<ver>-android.apk`,
-`eufyx-<ver>-windows-x64.zip` (exe + NOTICE), `eufyx-<ver>-windows-x64.exe` (the same exe, for the in-app updater),
+`eufyx-<ver>-windows-x64.zip` (exe + NOTICE), `eufyx-<ver>-windows-x64.exe` (the same exe, for the in-app updater), `eufyx-<ver>-macos.zip` (from `bundle.sh`),
 `eufyx-<ver>-web.zip` (git archive of the web files), `SHA256SUMS.txt`. The apps update from the latest release
 (`windows/app/src/updates.rs`, `android/.../Updates.kt`, `lib/updates.mjs`): they need those asset names and every
 asset listed in `SHA256SUMS.txt`. A re-published same version reaches the native apps (a different file uploaded

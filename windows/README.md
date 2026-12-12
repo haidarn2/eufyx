@@ -1,7 +1,10 @@
-# eufyx for Windows
+# eufyx for Windows (and macOS)
 
 A native Windows app for eufy cameras on a HomeBase 3. One `eufyx.exe`, no runtime and no installer. It signs in
 to eufy and talks to the HomeBase itself over P2P, on the LAN or from anywhere, the same way the Android app does.
+
+The same code builds a native macOS app, `eufyX.app` (see [macOS](#macos) below): everything but the system layer
+(drawing, decoding, sound, tray, notifications, the session's encryption) is shared, so the two stay in step.
 
 Written in Rust: egui 0.38 for the UI and winit 0.30 for the window, all drawn with Direct3D 11. Video is decoded on
 the GPU (Media Foundation, or the GPU's own HEVC decoder through D3D11 video) into textures on the same device the UI
@@ -213,5 +216,55 @@ Command line: `--tray` starts hidden in the tray (what "Start with Windows" uses
 
 - The protocol notes live in [`android/core/PROTOCOL.md`](../android/core/PROTOCOL.md) and
   [`research/`](../research/); module docs in each `.rs` file say which Kotlin file it ports.
+
 - eufy keeps one push registration per sign-in, so the Windows app registers under its own sign-in. Sign in to
   each app separately.
+
+## macOS
+
+`eufyX.app` is this app built for macOS 11 or later, one universal binary (Apple silicon and Intel). The screens,
+the protocol core, the player and its pacing are the same code; what differs is the system layer:
+
+| | Windows | macOS |
+| --- | --- | --- |
+| Drawing | Direct3D 11, our own egui painter (`painter.rs`, `gfx.rs`) | wgpu on Metal through egui-wgpu (`mac/gfx.rs`) |
+| Video decoding | D3D11 video / Media Foundation, into the UI's textures | VideoToolbox (hardware, then its software decoder) into Core Video buffers (`media/src/mac/vt.rs`); each view uploads a new picture's planes once and draws them with the same NV12 shader (`media/src/mac/renderer.rs`) |
+| Sound | WASAPI (`media/src/audio_out.rs`) | Core Audio's default output unit (`media/src/mac/audio_out.rs`); FDK and the queue policy are shared |
+| Tray | Notification-area icon | Menu-bar icon (Open eufyX / Quit); clicking the Dock icon brings a hidden window back |
+| Notifications | Toasts | UserNotifications, with the event's picture and a Live button (`mac/toast.rs`); macOS asks for permission once |
+| Start at sign-in | HKCU Run entry | "Open at login": a launch agent, `~/Library/LaunchAgents/dev.eufyfix.eufyx.plist` |
+| Session encryption | DPAPI | AES-256-GCM with a key in the login Keychain (`mac/keychain.rs`), written and read through `/usr/bin/security`, so updates read it without a prompt |
+| Pictures | WIC | ImageIO (`mac/image.rs`) |
+| Fonts | Segoe UI, Consolas | San Francisco (regular and semibold from the variable font), SF Mono |
+| Updates | `eufyx-<ver>-windows-x64.exe` | `eufyx-<ver>-macos.zip`: unpacked beside the app, the old bundle moved to `eufyX.app.old` (removed at the next start), the new one started. Only a higher version counts as new (a bundle can't be compared with a zip). |
+
+**Install.** Download `eufyx-<ver>-macos.zip`, unzip it and move `eufyX.app` to Applications. The app is signed ad
+hoc, not by an Apple Developer ID, so the first time macOS says it can't check it: right-click the app → Open (or
+System Settings → Privacy & Security → Open Anyway). Updates from inside the app don't ask again. On macOS 15 and
+later, allow eufyX on the local network when asked (System Settings → Privacy & Security → Local Network): live view
+at home talks to the HomeBase directly.
+
+**Keyboard.** As on Windows, plus ⌘R refresh, ⌃⌘F full screen, ⌘W close the window (to the menu bar, like the close
+button) and ⌘Q quit.
+
+**Where it keeps things.** `~/Library/Application Support/eufyX` (settings.json, session.bin, remote-keys.bin,
+push.bin, log.txt with `EUFYX_LOG=1`, notifications' pictures), `~/Library/Caches/eufyX` (the cache),
+`~/Pictures/eufyX` and `~/Movies/eufyX` (snapshots, recordings, clips), the Keychain item "eufyX" (the session's key).
+The test hooks above work the same; for a signed-out run, point `HOME` at a throwaway folder.
+
+**Build** (on a Mac with the Xcode command line tools and rustup):
+
+```sh
+cd windows
+RUSTUP_TOOLCHAIN=stable cargo build --release -p eufyx   # target/release/eufyx (runs outside a bundle: no notifications)
+RUSTUP_TOOLCHAIN=stable cargo test                       # unit tests (core, media, app)
+app/macos/bundle.sh                                      # target/macos/eufyX.app and eufyx-<ver>-macos.zip (universal)
+app/macos/bundle.sh --icon                               # draws assets/eufyx.icns again (icon.swift)
+```
+
+`RUSTUP_TOOLCHAIN=stable` overrides `rust-toolchain.toml`, which names Windows' MSVC toolchain. The media crate's
+`decode_check` and `audio_check` examples run on macOS too (VideoToolbox against an ffmpeg reference; sound at
+volume 0). The `demo`, `probe_aac` and `record_check` examples are Windows only.
+
+**Not on macOS yet.** The window's own title bar colours are macOS's (transparent over the app's background); the
+app isn't notarised (see Install).
