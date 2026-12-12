@@ -1,13 +1,15 @@
 //! Updates from the public GitHub releases: a check at start and twice a day (Settings can turn that off), then
-//! one click downloads the release's `eufyx-<ver>-windows-x64.exe`, checks it against the release's
-//! `SHA256SUMS.txt`, puts it in place of the running exe (Windows lets a running exe be renamed out of the way) and
-//! starts it. The new copy waits for this one to let go of the single-instance lock (`EUFYX_UPDATED`).
+//! one click downloads the release's `eufyx-<ver>-windows-x64.exe` (macOS: `eufyx-<ver>-macos.zip`, the app bundle),
+//! checks it against the release's `SHA256SUMS.txt`, puts it in place of the running exe (Windows lets a running exe
+//! be renamed out of the way; on macOS the bundle is moved aside the same way) and starts it. The new copy waits for
+//! this one to let go of the single-instance lock (`EUFYX_UPDATED`).
 //!
-//! A release counts as newer when its version is higher, or when it's the same version re-published: a different exe
-//! uploaded after this one was built (a build made here after the release is never "updated" back to it).
+//! A release counts as newer when its version is higher, or (Windows) when it's the same version re-published: a
+//! different exe uploaded after this one was built (a build made here after the release is never "updated" back to
+//! it). macOS can't compare its bundle with a zip, so only a higher version counts there.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use egui::{Align2, Id, Pos2, Rect, Ui, Vec2};
 use sha2::{Digest, Sha256};
@@ -19,7 +21,10 @@ use crate::widgets::*;
 
 const LATEST: &str = "https://api.github.com/repos/haidarn2/eufyx/releases/latest";
 pub const RELEASES_PAGE: &str = "https://github.com/haidarn2/eufyx/releases/latest";
+#[cfg(windows)]
 const ASSET_SUFFIX: &str = "-windows-x64.exe";
+#[cfg(target_os = "macos")]
+const ASSET_SUFFIX: &str = "-macos.zip";
 const EVERY: Duration = Duration::from_secs(12 * 3600);
 const FIRST_AFTER: Duration = Duration::from_secs(20);
 
@@ -202,8 +207,13 @@ impl Updater {
 
 /// At start: a previous update's leftover, and (after an update) wait for the old copy to quit before taking over.
 pub fn after_start() {
+    #[cfg(windows)]
     if let Ok(exe) = std::env::current_exe() {
         let _ = std::fs::remove_file(old_path(&exe));
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(b) = bundle() {
+        let _ = std::fs::remove_dir_all(old_path(&b));
     }
 }
 
@@ -222,11 +232,22 @@ pub fn wait_for_old_copy(claim: impl Fn() -> bool) -> bool {
     false
 }
 
+/// Where the running exe (macOS: app bundle) is moved aside to while its update goes in.
+#[cfg(windows)]
 fn old_path(exe: &Path) -> PathBuf { exe.with_extension("exe.old") }
+#[cfg(target_os = "macos")]
+fn old_path(bundle: &Path) -> PathBuf { bundle.with_extension("app.old") }
+
+/// The app bundle this copy runs from (None: run outside one).
+#[cfg(target_os = "macos")]
+fn bundle() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    exe.ancestors().nth(3).filter(|p| p.extension().is_some_and(|x| x == "app")).map(Path::to_path_buf)
+}
 
 fn client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
-        .user_agent(concat!("eufyX/", env!("CARGO_PKG_VERSION"), " (Windows)"))
+        .user_agent(if cfg!(target_os = "macos") { concat!("eufyX/", env!("CARGO_PKG_VERSION"), " (macOS)") } else { concat!("eufyX/", env!("CARGO_PKG_VERSION"), " (Windows)") })
         .timeout(Duration::from_secs(120))
         .build()
         .map_err(|e| e.to_string())
@@ -249,15 +270,19 @@ async fn latest() -> Result<Option<Release>, String> {
     let sums = c.get(sums["browser_download_url"].as_str().unwrap_or("")).send().await.map_err(|e| e.to_string())?.text().await.map_err(|e| e.to_string())?;
     let Some(sha256) = checksum_for(&sums, &name) else { return Err("the release's checksums don't list the exe".into()) };
     let rel = Release { version, url, sha256 };
+    #[cfg(windows)]
     let mine = rt::blocking(|| own_exe()).await.flatten();
+    #[cfg(target_os = "macos")]
+    let mine: Option<(String, i64)> = None;
     Ok(if is_newer(env!("CARGO_PKG_VERSION"), &rel.version, mine.as_ref().map(|(h, t)| (h.as_str(), *t)), &rel.sha256, uploaded) { Some(rel) } else { None })
 }
 
 /// This exe's SHA-256 and when it was written (unix seconds).
+#[cfg(windows)]
 fn own_exe() -> Option<(String, i64)> {
     let exe = std::env::current_exe().ok()?;
     let bytes = std::fs::read(&exe).ok()?;
-    let t = std::fs::metadata(&exe).ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
+    let t = std::fs::metadata(&exe).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
     Some((hex(&Sha256::digest(&bytes)), t))
 }
 
@@ -308,6 +333,12 @@ async fn download_and_swap(rel: &Release, tx: &Tx<Msg>) -> Result<(), String> {
     if hex(&Sha256::digest(&bytes)) != rel.sha256 {
         return Err("the download doesn't match the release's checksum".into());
     }
+    rt::blocking(move || swap(&bytes)).await.unwrap_or_else(|| Err("the update stopped".into()))
+}
+
+/// Put the new exe in place of this one and start it.
+#[cfg(windows)]
+fn swap(bytes: &[u8]) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let new = exe.with_extension("exe.new");
     let old = old_path(&exe);
@@ -319,6 +350,41 @@ async fn download_and_swap(rel: &Release, tx: &Tx<Msg>) -> Result<(), String> {
         let _ = std::fs::rename(&old, &exe);
         return Err(place(e));
     }
+    std::process::Command::new(&exe).env("EUFYX_UPDATED", "1").spawn().map_err(|e| format!("the new version didn't start ({e})"))?;
+    Ok(())
+}
+
+/// Unpack the new bundle beside this one, move this one aside, put the new one in its place and start it.
+#[cfg(target_os = "macos")]
+fn swap(zip: &[u8]) -> Result<(), String> {
+    let bundle = bundle().ok_or("this copy isn't in eufyX.app; download it from the releases page")?;
+    let dir = bundle.parent().ok_or("no folder")?;
+    let place = |e: std::io::Error| format!("can't replace {} ({e}); download it from the releases page", bundle.display());
+    let work = dir.join(".eufyX-update");
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).map_err(place)?;
+    let done = (|| {
+        let file = work.join("update.zip");
+        std::fs::write(&file, zip).map_err(place)?;
+        let unpacked = work.join("app");
+        let ok = std::process::Command::new("/usr/bin/ditto").args(["-x", "-k"]).arg(&file).arg(&unpacked).status().is_ok_and(|s| s.success());
+        let new = std::fs::read_dir(&unpacked)
+            .ok()
+            .and_then(|mut d| d.find_map(|e| e.ok().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "app"))))
+            .filter(|_| ok)
+            .ok_or("the download has no app in it")?;
+        let old = old_path(&bundle);
+        let _ = std::fs::remove_dir_all(&old);
+        std::fs::rename(&bundle, &old).map_err(place)?;
+        if let Err(e) = std::fs::rename(&new, &bundle) {
+            let _ = std::fs::rename(&old, &bundle);
+            return Err(place(e));
+        }
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&work);
+    done?;
+    let exe = bundle.join("Contents/MacOS/eufyx");
     std::process::Command::new(&exe).env("EUFYX_UPDATED", "1").spawn().map_err(|e| format!("the new version didn't start ({e})"))?;
     Ok(())
 }

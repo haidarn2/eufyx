@@ -285,7 +285,7 @@ impl EventsUi {
                     self.selecting = true;
                     self.chosen.clear();
                 }
-                icon_button(ui, Pos2::new(x0 + col - 28.0, hr.center().y), 40.0, Icon::Refresh, 20.0, TEXT, Id::unique("ev-refresh"), true).on_hover_text("Refresh (F5)").clicked()
+                icon_button(ui, Pos2::new(x0 + col - 28.0, hr.center().y), 40.0, Icon::Refresh, 20.0, TEXT, Id::unique("ev-refresh"), true).on_hover_text(crate::util::REFRESH_HINT).clicked()
             }
         };
         if refresh {

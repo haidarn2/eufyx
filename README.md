@@ -31,6 +31,7 @@ From [GitHub Releases](https://github.com/haidarn2/eufyx/releases), release
 | `eufyx-0.5.0-android.apk` | Android 10 or newer |
 | `eufyx-0.5.0-windows-x64.zip` | Windows 10 / 11, 64-bit |
 | `eufyx-0.5.0-windows-x64.exe` | The same Windows exe on its own (what the Windows app's updater downloads) |
+| `eufyx-0.5.0-macos.zip` | macOS 11 or newer, Apple silicon and Intel (`eufyX.app`) |
 | `eufyx-0.5.0-web.zip` | The web app (needs Node; see below) |
 | `SHA256SUMS.txt` | Each file's SHA-256 (the apps' updaters check against it) |
 
@@ -39,7 +40,7 @@ PTZ lens, per preset) and a new logo. Event favourites stay hidden: the HomeBase
 yet (it answers, changes nothing and stalls its event list).
 
 **Updates.** Each app shows its version at the top, beside the name. The Android and Windows apps look for a new
-release on GitHub when they start and twice a day; when there is one, an **Update to …** button appears there (and in
+release on GitHub when they start and twice a day (the Mac app too); when there is one, an **Update to …** button appears there (and in
 Settings → About) and installs it after checking its SHA-256 (Android asks before installing). The web app's button
 leads to Settings, which says how: replace its files with the new web zip. The Android and Windows apps can turn
 the check off.
@@ -53,6 +54,10 @@ account. Notifications need Google Play services. To build it yourself, see [and
 choose More info → Run anyway. Closing the window keeps it running in the tray (for notifications); quit from the
 tray icon. To build it yourself (`cargo build --release -p eufyx` in `windows/`), see
 [windows/README.md](windows/README.md).
+
+**macOS.** Unzip and move `eufyX.app` to Applications. It isn't signed by an Apple Developer ID, so the first time
+right-click it → Open (or System Settings → Privacy & Security → Open Anyway). It is the Windows app built for the
+Mac (same features), in the menu bar instead of the tray; see [windows/README.md](windows/README.md#macos).
 
 **Web.** From the zip or a clone of this repo:
 

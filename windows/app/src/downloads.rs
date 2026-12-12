@@ -150,7 +150,7 @@ impl Downloads {
     fn finish_run(&mut self) {
         let (n, ok) = (self.asked, self.saved.len());
         let last = self.saved.last().cloned();
-        let folder = last.as_deref().map(files::short).unwrap_or_else(|| "Videos\\eufyX".into());
+        let folder = last.as_deref().map(files::short).unwrap_or_else(|| if cfg!(target_os = "macos") { "Movies/eufyX" } else { "Videos\\eufyX" }.into());
         self.note = Some(match (ok, self.errors.first()) {
             (_, None) if n == 1 => (format!("Clip saved in {folder}: {}", last.as_ref().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().to_string()).unwrap_or_default()), TEXT, Instant::now(), last),
             (_, None) => (format!("{n} clips saved in {folder}"), TEXT, Instant::now(), last),
@@ -194,9 +194,7 @@ impl Downloads {
         text_clipped(ui, Pos2::new(tr.left() + 12.0, tr.center().y), Align2::LEFT_CENTER, s, font(13.0), *c, tw);
         text(ui, Pos2::new(tr.right() - 12.0, tr.center().y), Align2::RIGHT_CENTER, action, bold(13.0), ACCENT);
         if resp.clicked() {
-            // (Explorer wants /select,"path" as is: a whole quoted argument, as .arg() makes one, opens Documents.)
-            use std::os::windows::process::CommandExt;
-            let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", p.display())).spawn();
+            files::reveal(p);
             self.note = None;
         }
     }

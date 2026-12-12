@@ -11,6 +11,9 @@ pub fn now_sec() -> i64 { now_ms() / 1000 }
 
 pub const DAY: i32 = 86400;
 
+/// The refresh buttons' hint (with the key that does the same).
+pub const REFRESH_HINT: &str = if cfg!(target_os = "macos") { "Refresh (⌘R)" } else { "Refresh (F5)" };
+
 /// 12-hour clock for seconds since midnight: "5:53 AM", or "5:53:08 AM" with seconds.
 pub fn clock12(sec: i32, seconds: bool) -> String {
     let s = sec.rem_euclid(86400);

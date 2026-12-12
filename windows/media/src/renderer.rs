@@ -8,39 +8,9 @@ use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATIO
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 
-use crate::frame::{ColorSpace, Matrix, VideoFrame};
+use crate::frame::{matrix, VideoFrame};
+use crate::rect::Rect;
 use crate::util::fail;
-
-/// A rectangle: x0, y0 (top left) to x1, y1 (bottom right).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Rect {
-    pub x0: f32,
-    pub y0: f32,
-    pub x1: f32,
-    pub y1: f32,
-}
-
-impl Rect {
-    /// The whole frame (as a source rectangle).
-    pub const FULL: Rect = Rect { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 };
-    /// The top / bottom half of a frame: the S4's two lenses stacked in one picture.
-    pub const TOP: Rect = Rect { x0: 0.0, y0: 0.0, x1: 1.0, y1: 0.5 };
-    pub const BOTTOM: Rect = Rect { x0: 0.0, y0: 0.5, x1: 1.0, y1: 1.0 };
-
-    pub fn new(x0: f32, y0: f32, x1: f32, y1: f32) -> Rect { Rect { x0, y0, x1, y1 } }
-    pub fn width(&self) -> f32 { self.x1 - self.x0 }
-    pub fn height(&self) -> f32 { self.y1 - self.y0 }
-
-    /// The largest rectangle of aspect `w:h` centred in `self` (letterboxing).
-    pub fn fit(&self, w: f32, h: f32) -> Rect {
-        if w <= 0.0 || h <= 0.0 { return *self; }
-        let s = (self.width() / w).min(self.height() / h);
-        let (fw, fh) = (w * s, h * s);
-        let x = self.x0 + (self.width() - fw) / 2.0;
-        let y = self.y0 + (self.height() - fh) / 2.0;
-        Rect { x0: x, y0: y, x1: x + fw, y1: y + fh }
-    }
-}
 
 const HLSL: &str = r#"
 cbuffer C : register(b0) {
@@ -79,29 +49,6 @@ struct Constants {
     clamp_y: [f32; 4],
     clamp_c: [f32; 4],
     m: [[f32; 4]; 3],
-}
-
-/// The YCbCr → RGB rows for a colour space (with the range expansion folded in).
-fn matrix(c: ColorSpace) -> [[f32; 4]; 3] {
-    let (kr, kb) = match c.matrix {
-        Matrix::Bt601 => (0.299, 0.114),
-        Matrix::Bt709 => (0.2126, 0.0722),
-        Matrix::Bt2020 => (0.2627, 0.0593),
-    };
-    let kg = 1.0 - kr - kb;
-    let (ys, yo, cs) = if c.full_range { (1.0, 0.0, 1.0) } else { (255.0 / 219.0, 16.0 / 255.0, 255.0 / 224.0) };
-    let co = 128.0 / 255.0;
-    let r_cr = 2.0 * (1.0 - kr) * cs;
-    let b_cb = 2.0 * (1.0 - kb) * cs;
-    let g_cb = 2.0 * kb * (1.0 - kb) / kg * cs;
-    let g_cr = 2.0 * kr * (1.0 - kr) / kg * cs;
-    let yoff = -ys * yo;
-    [
-        [ys, 0.0, r_cr, yoff - r_cr * co],
-        [ys, -g_cb, -g_cr, yoff + (g_cb + g_cr) * co],
-        [ys, b_cb, 0.0, yoff - b_cb * co],
-    ]
-    .map(|r| r.map(|v: f64| v as f32))
 }
 
 /// Draws [`VideoFrame`]s. Make one per device (cheap to keep; shaders are compiled once in `new`).

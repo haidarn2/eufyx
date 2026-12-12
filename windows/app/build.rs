@@ -1,11 +1,15 @@
-// Embeds the app icon (assets/eufyx.ico) as resource 1: Explorer, the taskbar and the window use it. Compiled with the
-// Windows SDK's rc.exe (installed with the MSVC Build Tools) and handed to the linker as a .res.
+// Windows: embeds the app icon (assets/eufyx.ico) as resource 1: Explorer, the taskbar and the window use it. Compiled
+// with the Windows SDK's rc.exe (installed with the MSVC Build Tools) and handed to the linker as a .res. (macOS: the
+// icon is the app bundle's, see macos/bundle.sh.)
 use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=assets/eufyx.rc");
     println!("cargo:rerun-if-changed=assets/eufyx.ico");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
     let Some(rc) = find_rc() else {
         println!("cargo:warning=rc.exe not found (Windows SDK): the exe is built without its icon");
         return;

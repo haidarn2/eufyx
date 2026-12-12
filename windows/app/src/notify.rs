@@ -1,25 +1,18 @@
 //! Event notifications (Android's push/Alerts.kt): the core's push receiver (Google's MCS connection, under this
-//! app's own eufy sign-in) while they're on and signed in, and each event as a Windows toast: the camera's name,
-//! what happened, the event's picture (unless text only is chosen). A click brings the window back and opens the event in the player.
-//!
-//! Toasts come from an unpackaged app (the AppUserModelID registered by `tray::register_app_id`); clicks arrive via
-//! each toast's Activated event while the app runs (it keeps running in the tray), so no COM activator is needed.
+//! app's own eufy sign-in) while they're on and signed in, and each event as a notification ([`crate::toast`]: a
+//! Windows toast, or a macOS notification): the camera's name, what happened, the event's picture (unless text only is
+//! chosen). A click brings the window back and opens the event in the player.
 
-use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use eufy_core::push::{PushDevice, PushEvent, PushHandler, PushService, PushState};
 use eufy_core::{Log, SessionStore};
-use windows::core::{Interface, HSTRING};
-use windows::Data::Xml::Dom::XmlDocument;
-use windows::Foundation::TypedEventHandler;
-use windows::UI::Notifications::{ToastActivatedEventArgs, ToastNotification, ToastNotificationManager};
 
 use crate::settings::Settings;
-use crate::store::{self, DpapiStore};
-use crate::UserEvent;
+use crate::store::{self, SealedStore};
+use crate::toast::show as show_toast;
 
 /// The event kinds the settings page lists: (setting key, label).
 pub const KINDS: [(&str, &str); 7] = [
@@ -86,7 +79,7 @@ impl PushHandler for Handler {
             None => "show".into(),
         };
         let pic = picture.filter(|_| self.wants_picture()).and_then(|p| save_picture(&p));
-        if let Err(err) = show_toast(&name, &what, e.sent_ms, pic.as_ref(), sn.as_deref(), &launch, sn.is_some()) {
+        if let Err(err) = show_toast(&name, &what, e.sent_ms, pic.as_deref(), sn.as_deref(), &launch, sn.is_some()) {
             (self.0.log)(&format!("[push] toast failed: {err}"));
         }
     }
@@ -117,18 +110,18 @@ fn describe(e: &PushEvent) -> String {
 pub struct Alerts {
     shared: Arc<Shared>,
     service: Option<PushService>,
-    creds: Arc<DpapiStore>,
+    creds: Arc<SealedStore>,
     signed_in: bool,
 }
 
 impl Alerts {
     pub fn new(ctx: &egui::Context, log: Log) -> Alerts {
         let shared = Arc::new(Shared { state: Mutex::new(PushState::Off), filter: RwLock::new(Filter::default()), enabled: AtomicBool::new(false), ctx: ctx.clone(), log });
-        Alerts { shared, service: None, creds: Arc::new(DpapiStore::new(store::data_dir().join("push.bin"))), signed_in: false }
+        Alerts { shared, service: None, creds: Arc::new(SealedStore::new(store::data_dir().join("push.bin"))), signed_in: false }
     }
 
     /// Match the setting and the sign-in (called every frame: cheap). Signing out forgets the Google registration.
-    pub fn sync(&mut self, signed_in: bool, s: &Settings, session: &Arc<DpapiStore>) {
+    pub fn sync(&mut self, signed_in: bool, s: &Settings, session: &Arc<SealedStore>) {
         if self.signed_in && !signed_in {
             self.service = None;
             PushService::forget(self.creds.as_ref());
@@ -137,6 +130,9 @@ impl Alerts {
         let want = signed_in && s.notify_enabled();
         self.shared.enabled.store(want, Ordering::Relaxed);
         if want && self.service.is_none() {
+            // (macOS asks the user once, now rather than at the first event.)
+            #[cfg(target_os = "macos")]
+            crate::toast::prepare();
             self.apply_filter(s);
             let session: Arc<dyn SessionStore> = session.clone();
             let creds: Arc<dyn SessionStore> = self.creds.clone();
@@ -173,12 +169,13 @@ impl Alerts {
             None => ("eufyX".to_string(), "show".to_string(), None),
         };
         let pic = picture.and_then(|p| save_picture(&p));
-        show_toast(&name, "Someone has been spotted (a test notification)", crate::util::now_ms(), pic.as_ref(), sn, &launch, sn.is_some())
+        show_toast(&name, "Someone has been spotted (a test notification)", crate::util::now_ms(), pic.as_deref(), sn, &launch, sn.is_some())
     }
 
     /// Said once, the first time closing the window leaves the app running.
     pub fn tray_hint(&self) {
-        let _ = show_toast("eufyX is still running", "It keeps notifications coming from the notification area. Change this in Settings.", crate::util::now_ms(), None, None, "show", false);
+        let where_ = if cfg!(target_os = "macos") { "the menu bar" } else { "the notification area" };
+        let _ = show_toast("eufyX is still running", &format!("It keeps notifications coming from {where_}. Change this in Settings."), crate::util::now_ms(), None, None, "show", false);
     }
 }
 
@@ -186,56 +183,8 @@ impl Drop for Alerts {
     fn drop(&mut self) { self.service = None; }
 }
 
-// ---- toasts -----------------------------------------------------------------------------------------------
-
-fn xml_escape(s: &str) -> String { s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;") }
-
-/// The toasts shown lately, kept alive: a toast's Activated event only fires while its object lives.
-fn shown() -> &'static Mutex<VecDeque<ToastNotification>> {
-    static S: std::sync::OnceLock<Mutex<VecDeque<ToastNotification>>> = std::sync::OnceLock::new();
-    S.get_or_init(Default::default)
-}
-
-fn toast_xml(title: &str, text: &str, at_ms: i64, picture: Option<&PathBuf>, launch: &str, live: Option<&str>) -> String {
-    let ts = chrono::DateTime::from_timestamp_millis(at_ms).map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string()).unwrap_or_default();
-    let img = picture.map(|p| format!(r#"<image src="{}"/>"#, xml_escape(&format!("file:///{}", p.display().to_string().replace('\\', "/"))))).unwrap_or_default();
-    let actions = live.map(|sn| format!(r#"<actions><action content="Live" arguments="{}" activationType="foreground"/></actions>"#, xml_escape(&format!("live|{sn}")))).unwrap_or_default();
-    format!(
-        r#"<toast launch="{}" activationType="foreground" displayTimestamp="{ts}"><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text>{img}</binding></visual>{actions}</toast>"#,
-        xml_escape(launch),
-        xml_escape(title),
-        xml_escape(text)
-    )
-}
-
-fn show_toast(title: &str, text: &str, at_ms: i64, picture: Option<&PathBuf>, group: Option<&str>, launch: &str, live: bool) -> Result<(), String> {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let xml = toast_xml(title, text, at_ms, picture, launch, if live { group } else { None });
-    let doc = XmlDocument::new().map_err(|e| e.to_string())?;
-    doc.LoadXml(&HSTRING::from(xml)).map_err(|e| e.to_string())?;
-    let toast = ToastNotification::CreateToastNotification(&doc).map_err(|e| e.to_string())?;
-    // One group per camera (Windows replaces / clears them together); a tag per toast.
-    if let Some(g) = group {
-        let _ = toast.SetGroup(&HSTRING::from(g.chars().take(64).collect::<String>()));
-    }
-    let _ = toast.SetTag(&HSTRING::from(format!("e{}", SEQ.fetch_add(1, Ordering::Relaxed))));
-    let _ = toast.Activated(&TypedEventHandler::<ToastNotification, windows::core::IInspectable>::new(|_, args| {
-        // The button's arguments, or the toast's launch string.
-        let a = args.ok().ok().and_then(|i| i.cast::<ToastActivatedEventArgs>().ok()).and_then(|a| a.Arguments().ok()).map(|h| h.to_string()).unwrap_or_default();
-        crate::tray::post(UserEvent::Open(a));
-        Ok(())
-    }));
-    let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(crate::tray::AUMID)).map_err(|e| e.to_string())?;
-    notifier.Show(&toast).map_err(|e| e.to_string())?;
-    let mut s = shown().lock().unwrap();
-    s.push_back(toast);
-    while s.len() > 50 {
-        s.pop_front();
-    }
-    Ok(())
-}
-
-/// The picture in a file for the toast (%LOCALAPPDATA%\eufyX\toasts; the last 50 kept). JPEGs only.
+/// The picture in a file for the toast (%LOCALAPPDATA%\eufyX\toasts, or eufyX's Application Support folder on macOS;
+/// the last 50 kept). JPEGs only.
 fn save_picture(jpeg: &[u8]) -> Option<PathBuf> {
     if !jpeg.starts_with(&[0xFF, 0xD8]) {
         return None;
@@ -288,24 +237,6 @@ mod tests {
         assert!(matches!(parse_link("live|T1"), Link::Live(s) if s == "T1"));
         assert!(matches!(parse_link("latest|T1"), Link::Latest(_)));
         assert!(matches!(parse_link(""), Link::Show));
-    }
-
-    #[test]
-    fn xml_is_escaped() {
-        let x = toast_xml("Front <door>", "Tom & \"Jerry\"", 0, None, "ev|T1|5", Some("T1"));
-        assert!(x.contains("Front &lt;door&gt;"));
-        assert!(x.contains("Tom &amp; &quot;Jerry&quot;"));
-        assert!(x.contains(r#"arguments="live|T1""#));
-        assert!(x.contains("1970-01-01T00:00:00Z"));
-    }
-
-    /// The XML is one Windows takes (built, not shown).
-    #[test]
-    fn toast_builds() {
-        let pic = std::env::temp_dir().join("x y.jpg");
-        let doc = XmlDocument::new().unwrap();
-        doc.LoadXml(&HSTRING::from(toast_xml("Front & back", "Someone has been spotted", 1_796_744_912_000, Some(&pic), "ev|T1|5", Some("T1")))).unwrap();
-        ToastNotification::CreateToastNotification(&doc).unwrap();
     }
 
     #[test]

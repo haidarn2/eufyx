@@ -15,7 +15,7 @@ use egui::TextureHandle;
 use crate::cache::Cache;
 use crate::rt::{self, Job, Tx};
 use crate::settings::Settings;
-use crate::store::{self, DpapiStore};
+use crate::store::{self, SealedStore};
 use crate::util::{self, now_ms, tail4};
 
 /// eufy allows 2 phones + 1 tablet + 1 web portal per account; the phone app and the eufy-fix server are phones, the
@@ -90,8 +90,8 @@ pub struct Model {
     pub settings: Settings,
     pub backend: Arc<Backend>,
     epoch: u64,
-    store: Arc<DpapiStore>,
-    remote_keys: Arc<DpapiStore>,
+    store: Arc<SealedStore>,
+    remote_keys: Arc<SealedStore>,
     log: Log,
     auth: Arc<Auth>,
     pub auth_state: Option<AuthState>,
@@ -225,7 +225,7 @@ impl Model {
     pub fn log_fn(&self) -> Log { self.log.clone() }
 
     /// The signed-in session's store (shared with the push receiver: it registers under this sign-in).
-    pub fn session_store(&self) -> Arc<DpapiStore> { self.store.clone() }
+    pub fn session_store(&self) -> Arc<SealedStore> { self.store.clone() }
 
     pub fn device(&self, sn: &str) -> Option<&Device> { self.home.cameras.iter().chain(self.home.others.iter()).find(|d| d.sn == sn) }
 

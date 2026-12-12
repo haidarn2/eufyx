@@ -5,9 +5,10 @@
 //! decoded surfaces: little memory, and the decoder's surface pool never runs dry however much is buffered.
 //!
 //! Backends, best first:
-//! - H.265: the GPU's video decoder driven directly ([`crate::hevc_dxva`]), then an HEVC decoder MFT (hardware,
-//!   then software) if one is installed (the HEVC Video Extensions);
-//! - H.264: Microsoft's H.264 decoder MFT with D3D11 acceleration, then the same MFT in software.
+//! - Windows, H.265: the GPU's video decoder driven directly ([`crate::hevc_dxva`]), then an HEVC decoder MFT
+//!   (hardware, then software) if one is installed (the HEVC Video Extensions);
+//! - Windows, H.264: Microsoft's H.264 decoder MFT with D3D11 acceleration, then the same MFT in software;
+//! - macOS: VideoToolbox (hardware, then its software decoder), both codecs.
 //!
 //! A new codec, a decoder error or a hardware failure rebuilds the backend at the next keyframe. After a flush or
 //! an error, frames are skipped until a keyframe. The queue is bounded: past 90 frames it drops to the next
@@ -22,15 +23,7 @@ use eufy_core::api::VideoCodec;
 
 use crate::frame::VideoFrame;
 use crate::gpu::Gpu;
-use crate::hevc_dxva::HevcDxva;
-use crate::mft::MftDecoder;
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
-use windows::Win32::System::Threading::{
-    CreateEventW, CreateWaitableTimerExW, SetEvent, SetWaitableTimer, WaitForMultipleObjects, WaitForSingleObject, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-    INFINITE, TIMER_ALL_ACCESS,
-};
-
-use crate::util::now_ns;
+use crate::util::{now_ns, Wake};
 
 pub(crate) enum DecodeError {
     /// This picture can't be decoded (missing references, bad headers): skip to the next keyframe.
@@ -98,9 +91,10 @@ struct Queue {
 
 struct Shared {
     q: Mutex<Queue>,
-    /// Auto-reset: something was queued (or a flush / quit).
-    wake: HANDLE,
+    /// Something was queued (or a flush / quit).
+    wake: Wake,
     listener: Arc<dyn DecoderListener>,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     gpu: Arc<Gpu>,
     measure: AtomicBool,
     frames_in: AtomicU64,
@@ -110,20 +104,8 @@ struct Shared {
     last_out_ns: AtomicI64,
 }
 
-// The event handle is used from any thread.
-unsafe impl Send for Shared {}
-unsafe impl Sync for Shared {}
-
 impl Shared {
-    fn notify(&self) {
-        unsafe { let _ = SetEvent(self.wake); }
-    }
-}
-
-impl Drop for Shared {
-    fn drop(&mut self) {
-        unsafe { let _ = CloseHandle(self.wake); }
-    }
+    fn notify(&self) { self.wake.set() }
 }
 
 pub struct VideoDecoder {
@@ -137,7 +119,7 @@ impl VideoDecoder {
     pub fn new(gpu: Arc<Gpu>, listener: Arc<dyn DecoderListener>) -> VideoDecoder {
         let shared = Arc::new(Shared {
             q: Mutex::new(Queue::default()),
-            wake: unsafe { CreateEventW(None, false, false, None) }.expect("event"),
+            wake: Wake::new(),
             listener,
             gpu,
             measure: AtomicBool::new(false),
@@ -260,8 +242,13 @@ const MIN_LEAD_NS: i64 = 6_000_000;
 const MAX_LEAD_NS: i64 = 40_000_000;
 
 fn run(s: Arc<Shared>) {
-    crate::util::com_init();
-    crate::util::mmcss("Playback");
+    #[cfg(windows)]
+    {
+        crate::util::com_init();
+        crate::util::mmcss("Playback");
+    }
+    #[cfg(target_os = "macos")]
+    crate::util::interactive_thread();
     let mut w = Worker {
         s: s.clone(),
         backend: None,
@@ -278,11 +265,9 @@ fn run(s: Arc<Shared>) {
         worst_ns: 4_000_000.0,
         error_reported: false,
     };
-    let timer = unsafe { CreateWaitableTimerExW(None, windows::core::PCWSTR::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0) }.ok();
     let mut q = s.q.lock().unwrap();
     loop {
         if q.quit {
-            if let Some(t) = timer { unsafe { let _ = CloseHandle(t); } }
             break;
         }
         if q.flush {
@@ -319,27 +304,9 @@ fn run(s: Arc<Shared>) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        // Sleep until then (a high-resolution timer: the default 15.6 ms timer tick would show frames late) or
-        // until something is queued. The event is auto-reset and set after queueing, so no wake-up is lost.
+        // Sleep until then or until something is queued.
         drop(q);
-        unsafe {
-            match (wake, timer) {
-                (Some(t), Some(tm)) => {
-                    let due = -((t - now).clamp(50_000, 100_000_000) / 100);
-                    if SetWaitableTimer(tm, &due, 0, None, None, false).is_ok() {
-                        WaitForMultipleObjects(&[s.wake, tm], false, INFINITE);
-                    } else {
-                        WaitForSingleObject(s.wake, ((t - now) / 1_000_000).clamp(1, 100) as u32);
-                    }
-                }
-                (Some(t), None) => {
-                    WaitForSingleObject(s.wake, ((t - now) / 1_000_000).clamp(1, 100) as u32);
-                }
-                (None, _) => {
-                    WaitForSingleObject(s.wake, INFINITE);
-                }
-            }
-        }
+        s.wake.wait_until(wake);
         q = s.q.lock().unwrap();
     }
 }
@@ -347,7 +314,10 @@ fn run(s: Arc<Shared>) {
 impl Worker {
     fn lead(&self) -> i64 { ((self.worst_ns * 1.5) as i64 + 2_000_000).clamp(MIN_LEAD_NS, MAX_LEAD_NS) }
 
+    #[cfg(windows)]
     fn make_backend(&mut self, codec: VideoCodec, w: u32, h: u32) -> Option<Box<dyn Backend>> {
+        use crate::hevc_dxva::HevcDxva;
+        use crate::mft::MftDecoder;
         let gpu = self.s.gpu.clone();
         let measure = self.s.measure.load(Ordering::Relaxed);
         let ci = (codec == VideoCodec::H265) as usize;
@@ -377,6 +347,14 @@ impl Worker {
                 None
             }
         }
+    }
+
+    /// VideoToolbox in hardware, or in software once the hardware has failed twice in a row (its session is made at
+    /// the first keyframe, so a missing hardware decoder shows up there, as a decode failure).
+    #[cfg(target_os = "macos")]
+    fn make_backend(&mut self, codec: VideoCodec, _w: u32, _h: u32) -> Option<Box<dyn Backend>> {
+        let ci = (codec == VideoCodec::H265) as usize;
+        Some(Box::new(crate::vt::VtDecoder::new(codec, self.hw_failures[ci] < 2)))
     }
 
     fn decode(&mut self, au: Au, more: bool) {

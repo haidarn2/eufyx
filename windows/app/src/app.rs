@@ -353,7 +353,8 @@ impl App {
             }
         }
         let esc = root.input(|i| i.key_pressed(Key::Escape)) && !root.ctx().egui_wants_keyboard_input() && !self.edits.dialog_open();
-        let f5 = root.input(|i| i.key_pressed(Key::F5));
+        // (macOS: ⌘R too.)
+        let f5 = root.input(|i| i.key_pressed(Key::F5) || (cfg!(target_os = "macos") && i.modifiers.mac_cmd && i.key_pressed(Key::R)));
         let mut nav: Option<Nav>;
         // Only the Events tab keeps today's events fresh (not a player or page opened from it).
         if !matches!(self.screen, Screen::Home) {

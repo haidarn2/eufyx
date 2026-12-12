@@ -18,6 +18,8 @@ serde_json = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 sha2 = "0.10"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+[target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Globalization",
@@ -42,3 +44,20 @@ windows = { workspace = true, features = [
     "Data_Xml_Dom",
     "UI_Notifications",
 ] }
+
+# macOS: the window is drawn with wgpu (Metal) through egui-wgpu; the menu-bar icon, notifications (UserNotifications),
+# the Dock and the Keychain go through objc2 / the system tools.
+[target.'cfg(target_os = "macos")'.dependencies]
+egui-wgpu = { version = "0.38", default-features = false, features = ["winit"] }
+pollster = "0.4"
+core-foundation = "0.10"
+core-foundation-sys = "0.8"
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-app-kit = "0.3"
+objc2-user-notifications = "0.3"
+block2 = "0.6"
+tray-icon = { version = "0.21", default-features = false }
+aes-gcm = "0.10"
+rand = "0.8"
+libc = "0.2"

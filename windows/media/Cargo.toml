@@ -3,7 +3,7 @@ name = "eufy-media"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
-description = "eufyX for Windows: hardware video decoding (D3D11 video / Media Foundation), NV12 presentation, WASAPI sound, pacing"
+description = "eufyX for Windows and macOS: hardware video decoding (D3D11 video / Media Foundation; VideoToolbox), NV12 presentation, sound (WASAPI; Core Audio), pacing"
 
 [dependencies]
 eufy-core = { path = "../core" }
@@ -11,11 +11,18 @@ eufy-core = { path = "../core" }
 # (the C library, built from the crate's vendored sources).
 fdk-aac = "0.8"
 
+# macOS: VideoToolbox / CoreVideo / CoreMedia / AudioToolbox are linked directly (src/mac); the picture is drawn with wgpu
+# (Metal), the same wgpu egui-wgpu uses.
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+core-foundation-sys = "0.8"
+wgpu = { version = "30", default-features = false, features = ["metal", "wgsl"] }
+
 [dev-dependencies]
 # audio_check encodes eufy-style AAC-ELD (480-sample frames), which the safe wrapper can't configure.
 fdk-aac-sys = "0.5"
 
-[dependencies.windows]
+[target.'cfg(windows)'.dependencies.windows]
 workspace = true
 features = [
     "Win32_Foundation",

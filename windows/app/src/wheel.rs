@@ -117,7 +117,12 @@ impl Wheel {
     }
 }
 
+/// macOS has no such setting (its wheel speed applies before the app sees a notch): the default 3.
+#[cfg(target_os = "macos")]
+fn system_lines() -> f32 { 3.0 }
+
 /// Windows' "lines to scroll per notch" (Settings → Mouse), 3 unless set. "One screen at a time" counts as 3.
+#[cfg(windows)]
 fn system_lines() -> f32 {
     use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS};
     let mut n: u32 = 3;
